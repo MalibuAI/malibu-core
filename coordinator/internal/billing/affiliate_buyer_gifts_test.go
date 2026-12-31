@@ -106,8 +106,9 @@ func TestBuyerGiftUnlimitedRefund(t *testing.T) {
 	apCard(t, s, "u1", "pi1", 1_000_000, now)
 	bgPromo(t, s, "u1", 5_050_000, uMn(now, 1))
 	apSpendPromo(t, s, "u1", "r1", 2_000_000, uMn(now, 2))
-	if g := bgSummary(t, s, "u1", uMn(now, 3)); g.UsedCredits != 2_000_000 {
-		t.Fatalf("used %d", g.UsedCredits)
+	// $3.05 is unused, which covers either gift for the most part.
+	if g := bgSummary(t, s, "u1", uMn(now, 3)); g.Gifts[1].UsedCredits+g.Gifts[0].UsedCredits != 1_950_000 {
+		t.Fatalf("%+v", g.Gifts)
 	}
 	uRev(t, s, "ev1", "p1", uDy(now, 2))
 	// $3.05 is unused, so $3.05 goes and the paid balance stays untouched.

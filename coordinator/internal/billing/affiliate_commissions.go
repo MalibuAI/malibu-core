@@ -56,6 +56,12 @@ CREATE INDEX IF NOT EXISTS idx_acl_card_usage ON affiliate_commission_ledger(ref
 CREATE INDEX IF NOT EXISTS idx_acl_referrer_status ON affiliate_commission_ledger(referrer_account_id, status, id);
 CREATE INDEX IF NOT EXISTS idx_acl_pending_mature ON affiliate_commission_ledger(mature_at_utc) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_acl_owed ON affiliate_commission_ledger(referrer_account_id) WHERE owed_credits > 0;
+-- Card money taken back after it had paid an Unlimited fee from the balance.
+CREATE TABLE IF NOT EXISTS affiliate_fee_returns (
+    charge_id INTEGER PRIMARY KEY,
+    returned_credits INTEGER NOT NULL CHECK(returned_credits > 0),
+    updated_at_utc TEXT NOT NULL
+);
 `
 
 // affiliateSinceLayout sorts before every stored timestamp of its second.
@@ -64,7 +70,7 @@ const affiliateSinceLayout = "2006-01-02T15:04:05"
 // affiliateTermGrace is taken off the end of the earning term so a
 // renewal due on the anniversary (or the 13th 30-day period) never earns a
 // thirteenth monthly commission.
-const affiliateTermGrace = 5 * 24 * time.Hour
+const affiliateTermGrace = 6 * 24 * time.Hour
 
 // AffiliateCommissionEntry is one limited-term commission row.
 type AffiliateCommissionEntry struct {
@@ -81,17 +87,18 @@ type AffiliateCommissionEntry struct {
 	MatureAtUTC       string `json:"mature_at_utc"`
 }
 
-// settleAffiliateCommissionsTx reverses, settles buyer gifts, accrues, matures
-// and collects, in that order, so a refunded fee never matures and a debt is taken from commission as
-// soon as it becomes available.
+// settleAffiliateCommissionsTx reverses, takes gifts back, settles new purchases,
+// matures and collects, in that order, so a debt is taken from commission as
+// soon as it becomes available. It runs every few seconds under the write lock,
+// so each step works through a bounded batch.
 func settleAffiliateCommissionsTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, now time.Time) (int64, error) {
 	if err := reverseAffiliateCommissionsTx(ctx, conn, now); err != nil {
 		return 0, err
 	}
-	if err := settleBuyerGiftsTx(ctx, conn, cfg, now); err != nil {
+	if err := returnBuyerGiftsTx(ctx, conn, now); err != nil {
 		return 0, err
 	}
-	if err := accrueUnlimitedCommissionsTx(ctx, conn, cfg, now); err != nil {
+	if err := runAffiliateQueueTx(ctx, conn, cfg, now); err != nil {
 		return 0, err
 	}
 	res, err := conn.ExecContext(ctx, `UPDATE affiliate_commission_ledger SET status = 'available' WHERE status = 'pending' AND mature_at_utc <= ?`, now.Format(unlimTSFmt))
@@ -102,60 +109,23 @@ func settleAffiliateCommissionsTx(ctx context.Context, conn *sql.Conn, cfg confi
 	return matured, collectAffiliateDebtTx(ctx, conn, "", now)
 }
 
-type unlimitedCommissionCharge struct {
-	id, fee, startMs         int64
-	account, referrer        string
-	attributedAt, chargedRaw string
-}
-
-func accrueUnlimitedCommissionsTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, now time.Time) error {
-	if !cfg.Enabled || cfg.UnlimitedBps <= 0 || strings.TrimSpace(cfg.NewTermsSinceUTC) == "" {
+// accrueUnlimitedChargeTx decides one plan fee once: it either earns commission
+// now or never.
+func accrueUnlimitedChargeTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, chargeID int64, now time.Time) error {
+	c := struct {
+		id, fee, startMs         int64
+		account, referrer        string
+		attributedAt, chargedRaw string
+	}{id: chargeID}
+	// Enrolled partners are paid through their statement, never twice.
+	err := conn.QueryRowContext(ctx, unlimitedAccrualSQL, chargeID, UnlimitedTrialFeeCents).
+		Scan(&c.fee, &c.startMs, &c.account, &c.referrer, &c.attributedAt, &c.chargedRaw)
+	if errors.Is(err, sql.ErrNoRows) || cfg.UnlimitedBps <= 0 {
 		return nil
 	}
-	since, ok := parseStamp(cfg.NewTermsSinceUTC)
-	if !ok {
-		return errors.New("affiliate commission: invalid new_terms_since_utc")
-	}
-	// Enrolled partners are paid through their statement, never twice.
-	rows, err := conn.QueryContext(ctx, `
-SELECT p.id, p.price_credits, p.period_start_ms, p.account_id, aa.referrer_account_id, aa.attributed_at_utc, p.created_at_utc
-  FROM affiliate_attributions aa
-  JOIN plan_fee_charges p ON p.account_id = aa.referred_account_id
- WHERE aa.blocked_reason = ''
-   AND aa.attributed_at_utc >= ?
-   AND p.funding <> 'operator_grant'
-   AND p.period_start_ms <= ?
-   AND NOT EXISTS (SELECT 1 FROM affiliate_commission_ledger l WHERE l.charge_id = p.id)
-   AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = p.id)
-   AND NOT EXISTS (SELECT 1 FROM unlimited_subscription_invoices i WHERE `+unlimitedTrialInvoiceMatchSQL+`)
-   AND NOT EXISTS (SELECT 1 FROM partners pt WHERE pt.account_id = aa.referrer_account_id)
-   AND NOT EXISTS (SELECT 1 FROM partner_attributions pa WHERE pa.account_id = p.account_id AND pa.blocked_reason = '')
-   AND NOT (`+unlimitedChargePaymentVoidSQL+`)
- ORDER BY p.period_start_ms, p.id`, since.UTC().Format(affiliateSinceLayout), now.UnixMilli(), UnlimitedTrialFeeCents)
 	if err != nil {
-		return fmt.Errorf("affiliate commission: list charges: %w", err)
+		return fmt.Errorf("affiliate commission: load charge: %w", err)
 	}
-	var charges []unlimitedCommissionCharge
-	for rows.Next() {
-		var c unlimitedCommissionCharge
-		if err := rows.Scan(&c.id, &c.fee, &c.startMs, &c.account, &c.referrer, &c.attributedAt, &c.chargedRaw); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		charges = append(charges, c)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return fmt.Errorf("affiliate commission: iterate charges: %w", err)
-	}
-	for _, c := range charges {
-		if err := accrueUnlimitedChargeTx(ctx, conn, cfg, c, now); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func accrueUnlimitedChargeTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, c unlimitedCommissionCharge, now time.Time) error {
 	attributed, ok1 := parseStamp(c.attributedAt)
 	charged, ok2 := parseStamp(c.chargedRaw)
 	if !ok1 || !ok2 || charged.Before(attributed) {
@@ -202,9 +172,23 @@ ON CONFLICT(charge_id) DO NOTHING`,
 	return nil
 }
 
+const unlimitedAccrualSQL = `
+SELECT p.price_credits, p.period_start_ms, p.account_id, aa.referrer_account_id, aa.attributed_at_utc, p.created_at_utc
+  FROM plan_fee_charges p
+  JOIN affiliate_attributions aa ON aa.referred_account_id = p.account_id
+ WHERE p.id = ?
+   AND aa.blocked_reason = ''
+   AND p.funding <> 'operator_grant'
+   AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = p.id)
+   AND NOT EXISTS (SELECT 1 FROM unlimited_subscription_invoices i WHERE ` + unlimitedTrialInvoiceMatchSQL + `)
+   AND NOT EXISTS (SELECT 1 FROM partners pt WHERE pt.account_id = aa.referrer_account_id)
+   AND NOT EXISTS (SELECT 1 FROM partner_attributions pa WHERE pa.account_id = p.account_id AND pa.blocked_reason = '')
+   AND NOT (` + unlimitedChargePaymentVoidSQL + `)`
+
 // unlimitedChargePaymentVoidSQL matches a plan_fee_charges alias p whose own
-// payment was refunded (even in part) or disputed. It covers payments returned
-// after the period ended, which revoke no charge.
+// payment was refunded (even in part) or disputed, or that was paid from a balance
+// whose card money was taken back later. It covers payments returned after the
+// period ended, which revoke no charge.
 const unlimitedChargePaymentVoidSQL = `
 EXISTS (
     SELECT 1 FROM unlimited_subscription_invoices v
@@ -212,31 +196,64 @@ EXISTS (
        AND (v.charge_id = p.id
             OR p.idempotency_key = 'stripe:' || v.stripe_invoice_id
             OR substr(p.idempotency_key, 1, length(v.stripe_invoice_id) + 8) = 'stripe:' || v.stripe_invoice_id || ':')
-       AND (EXISTS (SELECT 1 FROM prepaid_stripe_events e WHERE e.payment_intent_id = v.payment_intent_id AND e.event_type IN ('charge.refunded', 'charge.dispute.created'))
-            OR EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.payment_intent_id = v.payment_intent_id))
+       AND (EXISTS (SELECT 1 FROM prepaid_stripe_events e WHERE e.payment_intent_id = v.payment_intent_id AND e.payment_intent_id <> '' AND e.event_type IN ('charge.refunded', 'charge.dispute.created'))
+            OR EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id = v.account_id AND d.payment_intent_id = v.payment_intent_id))
 )
 OR EXISTS (
     SELECT 1 FROM prepaid_stripe_payments sp
      WHERE sp.account_id = p.account_id
        AND p.idempotency_key = '` + unlimitedPaymentKeyPrefix + `' || sp.payment_intent_id
        AND (sp.refunded_credits > 0
-            OR EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.payment_intent_id = sp.payment_intent_id))
-)`
+            OR EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id = sp.account_id AND d.payment_intent_id = sp.payment_intent_id))
+)
+OR EXISTS (SELECT 1 FROM affiliate_fee_returns fr WHERE fr.charge_id = p.id)`
 
-// reverseAffiliateCommissionsTx cancels commission on fees that were refunded,
-// disputed or revoked, and on blocked attributions. A part already settled is
-// owed back, except on a blocked attribution, which only stops further payout
-// as in blockAttributionTx.
-func reverseAffiliateCommissionsTx(ctx context.Context, conn *sql.Conn, now time.Time) error {
-	rows, err := conn.QueryContext(ctx, `
-SELECT l.id, l.kind,
-       EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = l.charge_id) OR (`+unlimitedChargePaymentVoidSQL+`),
-       EXISTS (SELECT 1 FROM affiliate_attributions aa WHERE aa.referred_account_id = l.referred_account_id AND aa.blocked_reason <> '')
+// affiliateReversalSQL lists commission rows and whether their payment came back
+// or their referral was blocked.
+const affiliateReversalSQL = `
+SELECT l.id, l.kind = 'unlimited' AND (EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = l.charge_id) OR (` + unlimitedChargePaymentVoidSQL + `)),
+       EXISTS (SELECT 1 FROM affiliate_attributions aa WHERE aa.referred_account_id = l.referred_account_id AND aa.blocked_reason <> ''),
+       l.settled_credits, l.commission_credits
   FROM affiliate_commission_ledger l
   LEFT JOIN plan_fee_charges p ON p.id = l.charge_id
- WHERE l.reversed_at_utc = ''`)
+ WHERE l.reversed_at_utc = '' `
+
+const (
+	affiliateReversalBatchSQL    = affiliateReversalSQL + `AND l.id > ? ORDER BY l.id LIMIT ?`
+	affiliateReversalReferrerSQL = affiliateReversalSQL + `AND l.referrer_account_id = ? AND l.status = 'available' ORDER BY l.id`
+)
+
+// reverseAffiliateCommissionsTx checks the next batch of commission rows and
+// starts over after the last one. Money only leaves after
+// reverseReferrerCommissionsTx, so a row waiting for its turn is never paid out.
+func reverseAffiliateCommissionsTx(ctx context.Context, conn *sql.Conn, now time.Time) error {
+	after, err := affiliateCursorTx(ctx, conn, affiliateCursorReversal)
 	if err != nil {
-		return fmt.Errorf("affiliate commission: list reversals: %w", err)
+		return err
+	}
+	last, n, err := reverseCommissionRowsTx(ctx, conn, now, affiliateReversalBatchSQL, after, affiliateBatchRows)
+	if err != nil {
+		return err
+	}
+	if n < affiliateBatchRows {
+		last = 0
+	}
+	return setAffiliateCursorTx(ctx, conn, affiliateCursorReversal, after, last)
+}
+
+// reverseReferrerCommissionsTx checks everything one affiliate could be paid now.
+func reverseReferrerCommissionsTx(ctx context.Context, conn *sql.Conn, referrerID string, now time.Time) error {
+	_, _, err := reverseCommissionRowsTx(ctx, conn, now, affiliateReversalReferrerSQL, referrerID)
+	return err
+}
+
+// reverseCommissionRowsTx cancels commission on fees that were refunded,
+// disputed or revoked, and on blocked attributions. A part already settled is
+// owed back. A block alone only stops further payout, as in blockAttributionTx.
+func reverseCommissionRowsTx(ctx context.Context, conn *sql.Conn, now time.Time, query string, args ...any) (last int64, n int, err error) {
+	rows, err := conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		return 0, 0, fmt.Errorf("affiliate commission: list reversals: %w", err)
 	}
 	type reversal struct {
 		id       int64
@@ -245,36 +262,38 @@ SELECT l.id, l.kind,
 	var revs []reversal
 	for rows.Next() {
 		var r reversal
-		var kind string
 		var blocked bool
-		if err := rows.Scan(&r.id, &kind, &r.returned, &blocked); err != nil {
+		var settled, commission int64
+		if err := rows.Scan(&r.id, &r.returned, &blocked, &settled, &commission); err != nil {
 			_ = rows.Close()
-			return err
+			return 0, 0, err
 		}
-		if r.returned = r.returned && kind == "unlimited"; r.returned || blocked {
+		last, n = r.id, n+1
+		if r.returned || (blocked && settled < commission) {
 			revs = append(revs, r)
 		}
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return fmt.Errorf("affiliate commission: iterate reversals: %w", err)
+		return 0, 0, fmt.Errorf("affiliate commission: iterate reversals: %w", err)
 	}
 	for _, r := range revs {
 		if r.returned {
 			if _, err := returnCommissionSpendTx(ctx, conn, r.id, math.MaxInt64, now); err != nil {
-				return err
+				return 0, 0, err
 			}
 			continue
 		}
+		// A settled part stays open, so it is still owed if its payment comes back.
 		if _, err := conn.ExecContext(ctx, `
 UPDATE affiliate_commission_ledger
    SET status = CASE WHEN settled_credits > 0 THEN 'converted' ELSE 'void' END,
        commission_credits = CASE WHEN settled_credits > 0 THEN settled_credits ELSE commission_credits END,
-       reversed_at_utc = ?, settlement_ref = 'blocked_attribution'
+       reversed_at_utc = CASE WHEN settled_credits > 0 THEN '' ELSE ? END, settlement_ref = 'blocked_attribution'
  WHERE id = ?`, now.Format(unlimTSFmt), r.id); err != nil {
-			return fmt.Errorf("affiliate commission: block commission: %w", err)
+			return 0, 0, fmt.Errorf("affiliate commission: block commission: %w", err)
 		}
 	}
-	return nil
+	return last, n, nil
 }
 
 // returnCommissionSpendTx takes up to returned of the row's spend back out of
@@ -315,28 +334,73 @@ UPDATE affiliate_commission_ledger
 	return take, nil
 }
 
-// returnCardUsageCommissionTx cancels commission on card-funded usage whose
-// payment was taken back. usedCredits is the returned amount the buyer had
-// already spent, so returning an unspent balance cancels nothing. The newest
-// usage is cancelled first.
-func returnCardUsageCommissionTx(ctx context.Context, conn *sql.Conn, accountID string, usedCredits int64, now time.Time) error {
+// spentBeyondOwnPeriodTx is the part of a card return that hits other spending.
+// before and after are the totals taken back from the payment, and shortfall is
+// what the balance no longer covered. The fee of an Unlimited period bought with
+// this very payment is cancelled on its own (unlimitedChargePaymentVoidSQL).
+func spentBeyondOwnPeriodTx(ctx context.Context, conn *sql.Conn, accountID, paymentIntentID string, before, after, shortfall int64) (int64, error) {
+	var fee int64
+	if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT price_credits FROM plan_fee_charges WHERE account_id = ? AND idempotency_key = ? AND idempotency_key <> ''), 0)`,
+		accountID, unlimitedPaymentKeyPrefix+paymentIntentID).Scan(&fee); err != nil {
+		return 0, fmt.Errorf("affiliate commission: own period: %w", err)
+	}
+	return min(shortfall, max(after-fee, 0)-max(before-fee, 0)), nil
+}
+
+const affiliateNewestFeeSQL = `
+SELECT c.id, c.created_at_utc, c.price_credits - COALESCE(r.restore_credits, 0) - COALESCE(fr.returned_credits, 0) AS unreturned
+  FROM plan_fee_charges c
+  LEFT JOIN plan_fee_revocations r ON r.charge_id = c.id
+  LEFT JOIN affiliate_fee_returns fr ON fr.charge_id = c.id
+ WHERE c.account_id = ? AND c.funding = 'balance' AND substr(c.idempotency_key, 1, length('` + unlimitedPaymentKeyPrefix + `')) <> '` + unlimitedPaymentKeyPrefix + `'
+   AND c.price_credits > COALESCE(r.restore_credits, 0) + COALESCE(fr.returned_credits, 0)
+ ORDER BY c.id DESC LIMIT 1`
+
+// returnCardSpendCommissionTx cancels commission on spending whose card payment
+// was taken back: card-funded usage and Unlimited fees paid from the balance,
+// newest first. usedCredits is the returned amount the buyer had already spent,
+// so returning an unspent balance cancels nothing.
+func returnCardSpendCommissionTx(ctx context.Context, conn *sql.Conn, accountID string, usedCredits int64, now time.Time) error {
+	if usedCredits <= 0 {
+		return nil
+	}
+	if referred, err := hasRow(ctx, conn, "affiliate referral", `SELECT EXISTS(SELECT 1 FROM affiliate_attributions WHERE referred_account_id = ?)`, accountID); err != nil || !referred {
+		return err
+	}
+	stamp := now.UTC().Format(unlimTSFmt)
 	for usedCredits > 0 {
-		var id int64
-		err := conn.QueryRowContext(ctx, `
-SELECT id FROM affiliate_commission_ledger
+		var usageID, feeID, feeLeft int64
+		var usageAt, feeAt string
+		if err := conn.QueryRowContext(ctx, `
+SELECT id, accrued_at_utc FROM affiliate_commission_ledger
  WHERE kind = 'card_usage' AND referred_account_id = ? AND reversed_at_utc = '' AND spend_credits > 0
- ORDER BY id DESC LIMIT 1`, accountID).Scan(&id)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
+ ORDER BY id DESC LIMIT 1`, accountID).Scan(&usageID, &usageAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("affiliate commission: find card usage: %w", err)
 		}
-		took, err := returnCommissionSpendTx(ctx, conn, id, usedCredits, now.UTC())
-		if err != nil {
-			return err
+		if err := conn.QueryRowContext(ctx, affiliateNewestFeeSQL, accountID).Scan(&feeID, &feeAt, &feeLeft); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("affiliate commission: find balance fee: %w", err)
 		}
-		usedCredits -= took
+		if usageID == 0 && feeID == 0 {
+			return nil
+		}
+		usageTime, _ := parseStamp(usageAt)
+		feeTime, _ := parseStamp(feeAt)
+		if feeID == 0 || (usageID != 0 && usageTime.After(feeTime)) {
+			took, err := returnCommissionSpendTx(ctx, conn, usageID, usedCredits, now.UTC())
+			if err != nil {
+				return err
+			}
+			usedCredits -= took
+			continue
+		}
+		take := min(usedCredits, feeLeft)
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO affiliate_fee_returns (charge_id, returned_credits, updated_at_utc) VALUES (?, ?, ?)
+ON CONFLICT(charge_id) DO UPDATE SET returned_credits = returned_credits + excluded.returned_credits, updated_at_utc = excluded.updated_at_utc`, feeID, take, stamp); err != nil {
+			return fmt.Errorf("affiliate commission: return balance fee: %w", err)
+		}
+		usedCredits -= take
 	}
 	return nil
 }
@@ -423,13 +487,18 @@ VALUES ('card_usage', ?, ?, ?, ?, ?, 'pending', ?, ?)`,
 	return nil
 }
 
+// affiliateDebtSQL lists debts that can be collected now.
+const affiliateDebtSQL = `
+SELECT l.id, l.referrer_account_id, l.owed_credits FROM affiliate_commission_ledger l INDEXED BY idx_acl_owed
+ WHERE l.owed_credits > 0 AND (?1 = '' OR l.referrer_account_id = ?1)
+   AND (EXISTS (SELECT 1 FROM affiliate_commission_ledger a WHERE a.referrer_account_id = l.referrer_account_id AND a.status = 'available')
+        OR EXISTS (SELECT 1 FROM affiliate_ledger a WHERE a.referrer_account_id = l.referrer_account_id AND a.status = 'available'))
+ ORDER BY l.id LIMIT ?2`
+
 // collectAffiliateDebtTx takes owed commission from the referrer's
 // available commission. An empty accountID collects from every referrer.
 func collectAffiliateDebtTx(ctx context.Context, conn *sql.Conn, accountID string, now time.Time) error {
-	rows, err := conn.QueryContext(ctx, `
-SELECT id, referrer_account_id, owed_credits FROM affiliate_commission_ledger
- WHERE owed_credits > 0 AND (?1 = '' OR referrer_account_id = ?1)
- ORDER BY id`, strings.TrimSpace(accountID))
+	rows, err := conn.QueryContext(ctx, affiliateDebtSQL, strings.TrimSpace(accountID), affiliateBatchRows)
 	if err != nil {
 		return fmt.Errorf("affiliate commission: list debts: %w", err)
 	}

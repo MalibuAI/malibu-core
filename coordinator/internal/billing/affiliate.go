@@ -346,7 +346,7 @@ func (s *Store) AffiliateConfig() config.AffiliateConfig {
 }
 
 func (s *Store) ensureAffiliateTables(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, affiliateSchema+affiliateCommissionSchema+affiliateBuyerGiftSchema+affiliatePayoutSchema); err != nil {
+	if _, err := s.db.ExecContext(ctx, affiliateSchema+affiliateCommissionSchema+affiliateQueueSchema+affiliateBuyerGiftSchema+affiliatePayoutSchema); err != nil {
 		return fmt.Errorf("affiliate schema: %w", err)
 	}
 	return nil
@@ -431,7 +431,11 @@ func newTermsStarted(cfg config.AffiliateConfig, now time.Time) bool {
 
 // officialLookingName reports whether a new custom name could pass as ours.
 func officialLookingName(slug string) bool {
-	plain := strings.NewReplacer("-", "", "_", "").Replace(slug)
+	plain := strings.NewReplacer("-", "", "_", "", "0", "o", "1", "i", "l", "i", "3", "e", "4", "a", "5", "s").Replace(slug)
+	if strings.Contains(plain, "maiibu") || strings.Contains(plain, "officiai") || strings.Contains(plain, "support") {
+		return true
+	}
+	plain = strings.NewReplacer("-", "", "_", "").Replace(slug)
 	return strings.Contains(plain, "malibu") || strings.Contains(plain, "official") || reservedReferralSlugs[plain] || officialNames[plain]
 }
 
@@ -737,7 +741,9 @@ SELECT DISTINCT lower(payer) FROM prepaid_payments
 UNION
 SELECT DISTINCT lower(wallet_address) FROM account_payout_wallets WHERE account_id = ?
 UNION
-SELECT DISTINCT wallet_key FROM account_wallet_links WHERE account_id = ?`, accountID, accountID, accountID)
+SELECT DISTINCT wallet_key FROM account_wallet_links WHERE account_id = ?
+UNION
+SELECT wallet_key FROM account_payer_wallets WHERE account_id = ?`, accountID, accountID, accountID, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("affiliate: query account wallets: %w", err)
 	}
@@ -1265,6 +1271,9 @@ SELECT EXISTS(
 		if err != nil || !open {
 			return 0, false, err
 		}
+		if payer, err := buyerGiftPayerQ(ctx, conn, accountID, referrerID, buyerGiftTopup, now); err != nil || payer.refused {
+			return 0, false, err
+		}
 		limit = room
 	}
 	bonus = min(bonus, limit)
@@ -1303,7 +1312,11 @@ func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, 
 		if newTerms, _, err := affiliateNewTermsTx(ctx, conn, cfg, referrerID, accountID, attributedAt, now.UTC()); err != nil {
 			return 0, err
 		} else if newTerms {
-			if err := insertBuyerGiftTx(ctx, conn, accountID, buyerGiftTopup, bonus, cfg.FirstDepositBonusBps, 0, "", now, now); err != nil {
+			payer, err := buyerGiftPayerQ(ctx, conn, accountID, referrerID, buyerGiftTopup, now)
+			if err != nil {
+				return 0, err
+			}
+			if err := insertBuyerGiftTx(ctx, conn, accountID, buyerGiftTopup, bonus, cfg.FirstDepositBonusBps, 0, "", payer.sharedRef, now, now); err != nil {
 				return 0, err
 			}
 		}
@@ -1592,7 +1605,7 @@ UPDATE affiliate_ledger
 }
 
 type affiliateLedgerAlloc struct {
-	ledgerID int64
+	referred string
 	amount   int64
 }
 
@@ -1644,13 +1657,13 @@ func (s *Store) LookupProviderHardwareClass(ctx context.Context, providerID stri
 
 func consumeAvailableCommissionsTx(ctx context.Context, conn *sql.Conn, accountID string, amountCredits int64, targetStatus, settlementRef string, now time.Time) (int64, []affiliateLedgerAlloc, error) {
 	rows, err := conn.QueryContext(ctx, `
-SELECT 'affiliate_ledger' AS src, id, commission_credits, settled_credits
+SELECT 'affiliate_ledger' AS src, id, commission_credits, settled_credits, referred_account_id
   FROM affiliate_ledger
  WHERE referrer_account_id = ?1
    AND status = 'available'
    AND settled_credits < commission_credits
 UNION ALL
-SELECT 'affiliate_commission_ledger', id, commission_credits, settled_credits
+SELECT 'affiliate_commission_ledger', id, commission_credits, settled_credits, referred_account_id
   FROM affiliate_commission_ledger
  WHERE referrer_account_id = ?1
    AND status = 'available'
@@ -1664,12 +1677,13 @@ SELECT 'affiliate_commission_ledger', id, commission_credits, settled_credits
 		id         int64
 		commission int64
 		settled    int64
+		referred   string
 	}
 	var avail []availRow
 	var totalAvail int64
 	for rows.Next() {
 		var r availRow
-		if err := rows.Scan(&r.table, &r.id, &r.commission, &r.settled); err != nil {
+		if err := rows.Scan(&r.table, &r.id, &r.commission, &r.settled, &r.referred); err != nil {
 			_ = rows.Close()
 			return 0, nil, err
 		}
@@ -1714,7 +1728,7 @@ UPDATE `+r.table+`
  WHERE id = ?`, newSettled, newStatus, settledAt, settlementRef, settlementRef, r.id); err != nil {
 			return 0, nil, fmt.Errorf("affiliate: settle ledger row: %w", err)
 		}
-		allocs = append(allocs, affiliateLedgerAlloc{ledgerID: r.id, amount: take})
+		allocs = append(allocs, affiliateLedgerAlloc{referred: r.referred, amount: take})
 		remaining -= take
 	}
 	return amountCredits, allocs, nil
@@ -1742,7 +1756,7 @@ func (s *Store) ConvertAffiliateToCredit(ctx context.Context, accountID string, 
 			return fmt.Errorf("affiliate: conversion id: %w", err)
 		}
 		// Cancel commission on returned payments before any of it is converted.
-		if err := reverseAffiliateCommissionsTx(ctx, conn, now.UTC()); err != nil {
+		if err := reverseReferrerCommissionsTx(ctx, conn, accountID, now.UTC()); err != nil {
 			return err
 		}
 		if err := collectAffiliateDebtTx(ctx, conn, accountID, now.UTC()); err != nil {

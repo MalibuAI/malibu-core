@@ -131,7 +131,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "9995ead3b9bb872762704a2280d09a96d815f9c7b53a888d68a34ca4e64291ff",
+      "spec_sha256": "b38237bd16e1e0ec337ad9bce78a260092c5987fa3c0caf362d1607505f09995",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -139,6 +139,7 @@
         "coordinator/internal/billing/affiliate_buyer_gifts.go",
         "coordinator/internal/billing/affiliate_commissions.go",
         "coordinator/internal/billing/affiliate_payouts.go",
+        "coordinator/internal/billing/affiliate_queue.go",
         "coordinator/internal/plansapi/affiliate_payouts_admin.go",
         "coordinator/internal/billing/affiliate_wallet.go",
         "coordinator/internal/billing/formula.go",
@@ -331,7 +332,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "2aebb4406b6a6c84c6361448d742d3235a50550e3111f4c819819da67478db67",
+      "spec_sha256": "09a8dbc12e8e39199b6fa7dcfdf3a4077d46c889355e143bff5cbc39cdfacb46",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "606a45a1ce9b527d6de189da85df4bddfe7bf6641f10821750a65af3dba8643e",
       "modeled_files": [

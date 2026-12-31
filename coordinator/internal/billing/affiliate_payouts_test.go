@@ -76,13 +76,13 @@ func TestAffiliatePayoutLifecycle(t *testing.T) {
 	if r := apoReason(t, s, "a", now); r != "no_wallet" {
 		t.Fatal(r)
 	}
-	ok(t, e2(s.PrepareAffiliatePayout(ctx, "a", "nuo", now)), ErrAffiliatePayoutNotDue)
+	ok(t, e2(s.PrepareAffiliatePayout(ctx, "a", "operator", now)), ErrAffiliatePayoutNotDue)
 	apoBind(t, s, "a", apoWallet)
 	if r := apoReason(t, s, "a", now); r != "due" {
 		t.Fatal(r)
 	}
 	ok(t, e2(s.PrepareAffiliatePayout(ctx, "a", "", now)), ErrAffiliatePayoutInvalid)
-	p, err := s.PrepareAffiliatePayout(ctx, "a", "nuo", now)
+	p, err := s.PrepareAffiliatePayout(ctx, "a", "operator", now)
 	ok(t, err)
 	if p.AmountCredits != 50_000_000 || p.AmountUSDC != "50.00" || p.WalletAddress != apoWallet || p.Month != "2027-03" {
 		t.Fatalf("%+v", p)
@@ -94,11 +94,11 @@ func TestAffiliatePayoutLifecycle(t *testing.T) {
 	if r := apoReason(t, s, "a", now); r != "open_payout" {
 		t.Fatal(r)
 	}
-	ok(t, e2(s.PrepareAffiliatePayout(ctx, "a", "nuo", now)), ErrAffiliatePayoutNotDue)
+	ok(t, e2(s.PrepareAffiliatePayout(ctx, "a", "operator", now)), ErrAffiliatePayoutNotDue)
 
 	good := apoVerifier{amount: 50_000_000, to: apoWallet}
 	paid := func(id, tx string, v BaseTransferVerifier) error {
-		return e2(s.MarkAffiliatePayoutPaid(ctx, id, tx, apoFrom, "nuo", v, now))
+		return e2(s.MarkAffiliatePayoutPaid(ctx, id, tx, apoFrom, "operator", v, now))
 	}
 	ok(t, paid(p.ID, "0x12", good), ErrAffiliatePayoutInvalid)
 	ok(t, paid("apo_none", apoTx, good), ErrAffiliatePayoutNotFound)
@@ -110,7 +110,7 @@ func TestAffiliatePayoutLifecycle(t *testing.T) {
 	ok(t, paid(p.ID, apoTx, good))
 	ok(t, paid(p.ID, apoTx, good)) // repeating it changes nothing
 	ok(t, paid(p.ID, apoTx2, good), ErrAffiliatePayoutClosed)
-	ok(t, e2(s.CancelAffiliatePayout(ctx, p.ID, "nuo", "oops", now)), ErrAffiliatePayoutClosed)
+	ok(t, e2(s.CancelAffiliatePayout(ctx, p.ID, "operator", "oops", now)), ErrAffiliatePayoutClosed)
 
 	d, err := s.GetAffiliateDashboard(ctx, "a", 0, 10, now)
 	ok(t, err)
@@ -124,7 +124,7 @@ func TestAffiliatePayoutLifecycle(t *testing.T) {
 		t.Fatal(r)
 	}
 	now = now.AddDate(0, 1, 0)
-	p, err = s.PrepareAffiliatePayout(ctx, "a", "nuo", now)
+	p, err = s.PrepareAffiliatePayout(ctx, "a", "operator", now)
 	ok(t, err)
 	good.amount = p.AmountCredits
 	ok(t, paid(p.ID, apoTx, good), ErrAffiliatePayoutTxUsed)
@@ -135,7 +135,7 @@ func TestAffiliatePayoutCancelReturnsMoney(t *testing.T) {
 	s, ctx, now := auSetup(t)
 	apoBind(t, s, "a", apoWallet)
 	apoEarn(t, s, "a", 80_000_000, now)
-	p, err := s.PrepareAffiliatePayout(ctx, "a", "nuo", now)
+	p, err := s.PrepareAffiliatePayout(ctx, "a", "operator", now)
 	ok(t, err)
 	// $10 of the commission turns out to be on a returned payment.
 	mx(t, s, `UPDATE affiliate_commission_ledger SET reversed_credits = 10000000, owed_credits = 10000000 WHERE referrer_account_id = 'a'`)
@@ -144,9 +144,9 @@ func TestAffiliatePayoutCancelReturnsMoney(t *testing.T) {
 	if len(l.Prepared) != 1 || l.Prepared[0].OwedCredits != 10_000_000 {
 		t.Fatalf("%+v", l.Prepared)
 	}
-	ok(t, e2(s.CancelAffiliatePayout(ctx, p.ID, "nuo", "", now)), ErrAffiliatePayoutInvalid)
-	ok(t, e2(s.CancelAffiliatePayout(ctx, p.ID, "nuo", "not sent", now)))
-	ok(t, e2(s.CancelAffiliatePayout(ctx, p.ID, "nuo", "not sent", now))) // only once
+	ok(t, e2(s.CancelAffiliatePayout(ctx, p.ID, "operator", "", now)), ErrAffiliatePayoutInvalid)
+	ok(t, e2(s.CancelAffiliatePayout(ctx, p.ID, "operator", "not sent", now)))
+	ok(t, e2(s.CancelAffiliatePayout(ctx, p.ID, "operator", "not sent", now))) // only once
 	d, err := s.GetAffiliateDashboard(ctx, "a", 0, 10, now)
 	ok(t, err)
 	if d.AvailableCredits != 70_000_000 || d.LifetimeEarnedCredits != 70_000_000 || d.WithdrawnCredits != 0 || len(d.Payouts) != 0 || len(d.CommissionLedger) != 1 {
@@ -158,7 +158,7 @@ func TestAffiliatePayoutCancelReturnsMoney(t *testing.T) {
 		t.Fatalf("%+v", sum)
 	}
 	// It can be prepared again in the same month, for the smaller amount.
-	p, err = s.PrepareAffiliatePayout(ctx, "a", "nuo", now)
+	p, err = s.PrepareAffiliatePayout(ctx, "a", "operator", now)
 	ok(t, err)
 	if p.AmountCredits != 70_000_000 {
 		t.Fatal(p.AmountCredits)
@@ -175,7 +175,7 @@ func TestAffiliatePayoutBlockedCases(t *testing.T) {
 	if r := apoReason(t, s, "frozen", now); r != "under_review" {
 		t.Fatal(r)
 	}
-	ok(t, e2(s.PrepareAffiliatePayout(ctx, "frozen", "nuo", now)), ErrAffiliatePayoutNotDue)
+	ok(t, e2(s.PrepareAffiliatePayout(ctx, "frozen", "operator", now)), ErrAffiliatePayoutNotDue)
 
 	// Debt comes off before the minimum is checked.
 	mx(t, s, `INSERT INTO affiliate_commission_ledger (kind, referrer_account_id, referred_account_id, spend_credits, rate_bps, commission_credits, settled_credits, reversed_credits, owed_credits, status, accrued_at_utc, mature_at_utc)
@@ -183,10 +183,10 @@ VALUES ('card_usage', 'owes', 'buyer', 1, 500, 20000000, 20000000, 20000000, 200
 	if r := apoReason(t, s, "owes", now); r != "below" {
 		t.Fatal(r)
 	}
-	ok(t, e2(s.PrepareAffiliatePayout(ctx, "owes", "nuo", now)), ErrAffiliatePayoutNotDue)
+	ok(t, e2(s.PrepareAffiliatePayout(ctx, "owes", "operator", now)), ErrAffiliatePayoutNotDue)
 
 	// A payout on its way keeps the account from being closed.
-	ok(t, e2(s.PrepareAffiliatePayout(ctx, "closing", "nuo", now)))
+	ok(t, e2(s.PrepareAffiliatePayout(ctx, "closing", "operator", now)))
 	ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		unpaid, _, _, err := accountClosureBlockersTx(ctx, conn, "closing", now)
 		if unpaid != 60_000_000 {
@@ -199,5 +199,5 @@ VALUES ('card_usage', 'owes', 'buyer', 1, 500, 20000000, 20000000, 20000000, 200
 	cfg := s.AffiliateConfig()
 	cfg.NewTermsSinceUTC = now.Add(time.Hour).Format(time.RFC3339)
 	s.SetAffiliateConfig(cfg)
-	ok(t, e2(s.PrepareAffiliatePayout(ctx, "owes", "nuo", now)), ErrAffiliateDisabled)
+	ok(t, e2(s.PrepareAffiliatePayout(ctx, "owes", "operator", now)), ErrAffiliateDisabled)
 }

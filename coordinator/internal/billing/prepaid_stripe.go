@@ -679,6 +679,10 @@ UPDATE prepaid_stripe_auto_recharge
 			}
 		}
 
+		if err := enqueueTopupGiftTx(ctx, conn, in.AccountID, in.PaymentIntentID, now); err != nil {
+			return err
+		}
+
 		res.NetPaidCredits = netPaid
 		res.ClawbackOffset = offset
 		return nil
@@ -892,7 +896,11 @@ UPDATE prepaid_stripe_auto_recharge
  WHERE account_id = ?`, stamp, accountID); err != nil {
 				return fmt.Errorf("prepaid stripe: disable auto-recharge on shortfall: %w", err)
 			}
-			if err := returnCardUsageCommissionTx(ctx, conn, accountID, shortfall, now); err != nil {
+			used, err := spentBeyondOwnPeriodTx(ctx, conn, accountID, paymentIntentID, alreadyTaken, max(capped, alreadyTaken), shortfall)
+			if err != nil {
+				return err
+			}
+			if err := returnCardSpendCommissionTx(ctx, conn, accountID, used, now); err != nil {
 				return err
 			}
 		}
@@ -1070,7 +1078,11 @@ UPDATE prepaid_stripe_auto_recharge
  WHERE account_id = ?`, stamp, accountID); err != nil {
 			return fmt.Errorf("prepaid stripe: disable auto-recharge on dispute: %w", err)
 		}
-		if err := returnCardUsageCommissionTx(ctx, conn, accountID, shortfall, now); err != nil {
+		used, err := spentBeyondOwnPeriodTx(ctx, conn, accountID, paymentIntentID, alreadyTaken, alreadyTaken+target, shortfall)
+		if err != nil {
+			return err
+		}
+		if err := returnCardSpendCommissionTx(ctx, conn, accountID, used, now); err != nil {
 			return err
 		}
 		return reconcileStripePromoOnDisputeTx(ctx, conn, disputeID, paymentIntentID, accountID, now)

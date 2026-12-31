@@ -26,8 +26,8 @@ func TestAffiliatePayoutsAdminRoutes(t *testing.T) {
 		{"POST", p + "/apo_1", "op-secret", "{}", http.StatusNotFound, "not_found"},
 		{"POST", p + "/apo_1/refund", "op-secret", "{}", http.StatusNotFound, "not_found"},
 		{"POST", p, "op-secret", "{", http.StatusBadRequest, "invalid_json"},
-		{"POST", p, "op-secret", `{"by":"nuo"}`, http.StatusBadRequest, "invalid_payout"},
-		{"POST", p + "/apo_1/cancel", "op-secret", `{"by":"nuo","note":"not sent"}`, http.StatusNotFound, "payout_not_found"},
+		{"POST", p, "op-secret", `{"by":"operator"}`, http.StatusBadRequest, "invalid_payout"},
+		{"POST", p + "/apo_1/cancel", "op-secret", `{"by":"operator","note":"not sent"}`, http.StatusNotFound, "payout_not_found"},
 	} {
 		req := httptest.NewRequest(c.method, c.path, strings.NewReader(c.body))
 		if c.bearer != "" {

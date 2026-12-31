@@ -28,6 +28,7 @@ var planBoundedIndexes = map[string]string{
 	"idx_routed_holds_active_created": "WHERE status = 'active': open routed holds only",
 	"idx_plan_renewal_locks_active":   "WHERE released_at_utc = '': active plan locks only",
 	"idx_subscription_bans_active":    "WHERE released_at_utc = '': active bans only",
+	"idx_acl_owed":                    "WHERE owed_credits > 0: commission debts not collected yet",
 	"idx_saoj_pending":                "WHERE materialized_at_utc IS NULL AND poisoned_at_utc IS NULL: the unmaterialized backlog",
 	"idx_saoj_poisoned_all":           "WHERE poisoned_at_utc IS NOT NULL: poisoned journal rows only",
 	"idx_saoj_poisoned_open":          "WHERE poisoned and not acknowledged",
@@ -300,6 +301,31 @@ DELETE FROM prepaid_key_spend_alerts
 			// WHERE counted = 1, whose first build on a large table would hold the
 			// writer at startup, so it ships separately with a paced build.
 			allowScan: []string{"pool_proven_rollup_attempts"}},
+		// --- affiliate settlement (affiliate_queue.go, every few seconds) ---
+		{name: "affiliate reversal batch", src: "code", class: "periodic", sql: affiliateReversalBatchSQL, want: []string{"idx_prepaid_stripe_events_pi"}},
+		{name: "affiliate reversal of one referrer", src: "code", class: "periodic", sql: affiliateReversalReferrerSQL, want: []string{"idx_acl_referrer_status"}},
+		{name: "affiliate accrual of one fee", src: "code", class: "periodic", sql: unlimitedAccrualSQL, want: []string{"idx_prepaid_stripe_events_pi"}},
+		// p is the bounded batch of new fees, read by primary key.
+		{name: "affiliate new plan fees", src: "code", class: "periodic", sql: affiliateEnqueueCommissionsSQL, allowScan: []string{"p"}},
+		{name: "affiliate new gift fees", src: "code", class: "periodic", sql: affiliateEnqueueGiftsSQL, allowScan: []string{"p"}},
+		{name: "affiliate queue due", src: "code", class: "periodic", sql: affiliateDueSQL, want: []string{"idx_affiliate_queue_due"}},
+		{name: "affiliate queue finish", class: "periodic", src: "affiliate_queue.go", sql: `DELETE FROM affiliate_queue WHERE id = ?`},
+		{name: "affiliate debts", src: "code", class: "periodic", sql: affiliateDebtSQL, want: []string{"idx_al_referrer_status"}},
+		{name: "affiliate newest balance fee", src: "code", class: "periodic", sql: affiliateNewestFeeSQL},
+		{name: "affiliate card funds", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+SELECT COALESCE((SELECT SUM(credited_credits - clawback_offset_credits - refunded_credits) FROM prepaid_stripe_payments WHERE account_id = ?1), 0)
+     - COALESCE((SELECT SUM(clawed_back_credits + shortfall_credits) FROM prepaid_stripe_disputes WHERE account_id = ?1 AND status IN ('open', 'lost')), 0)
+     - COALESCE((SELECT SUM(spend_credits) FROM affiliate_commission_ledger WHERE kind = 'card_usage' AND referred_account_id = ?1), 0)`,
+			want: []string{"idx_acl_card_usage"}},
+		{name: "buyer gift returns", src: "code", class: "periodic", sql: buyerGiftReturnsSQL, want: []string{"idx_prepaid_stripe_events_pi"}},
+		{name: "buyer gift of one fee", src: "code", class: "periodic", sql: buyerGiftUnlimitedSQL},
+		{name: "buyer gift of one top-up", src: "code", class: "periodic", sql: buyerGiftTopupSQL},
+		{name: "buyer gift first top-up", src: "code", class: "periodic", sql: firstCardTopupSQL},
+		{name: "buyer gift payer reused", src: "code", class: "periodic", sql: buyerGiftPayerReusedSQL, args: []any{"a", "[]", "topup"},
+			// The CTEs hold the few payers of one account; json_each reads them.
+			allowScan: []string{"mine", "others", "json_each"}},
+		{name: "buyer gift emails", src: "code", class: "periodic", sql: buyerGiftEmailSQL, want: []string{"idx_affiliate_buyer_gifts_granted"}},
 		{name: "relay-blind unrecorded sweep", src: "code", class: "periodic", sql: unrecordedRelayBlindSweepSQL},
 	}
 }

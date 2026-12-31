@@ -999,6 +999,32 @@ func TestDisputedCardReuseIsLoggedInEitherOrder(t *testing.T) {
 	}
 }
 
+// A payment without a card notes the Alipay or WeChat Pay account that paid.
+func TestStripePayerWalletIsNoted(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/payment_methods/pm_1":
+			_, _ = w.Write([]byte(`{"type":"alipay","alipay":{}}`))
+		case r.URL.Path == "/v1/payment_intents/pi_1" && r.URL.Query().Get("expand[]") == "latest_charge":
+			_, _ = w.Write([]byte(`{"id":"pi_1","latest_charge":{"payment_method_details":{"type":"alipay","alipay":{"fingerprint":"AbC123"}}}}`))
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "cus_1"})
+		}
+	}))
+	t.Cleanup(srv.Close)
+	svc, _, now := newTestStripeService(t, srv.URL)
+	store, db := withTestDB(t, svc)
+	postTopUpWebhook(t, svc, `{"id":"evt_1","type":"payment_intent.succeeded","livemode":false,"data":{"object":{"id":"pi_1","customer":"cus_1","currency":"usd","amount_received":2500,"payment_method":"pm_1","metadata":{"account_id":"acct_1","credits":"25000000","source":"checkout","product":"balance_topup"}}}}`)
+	svc.reconcileCardLookups(context.Background(), store)
+	var wallet string
+	if err := db.QueryRow(`SELECT wallet_key FROM account_payer_wallets WHERE account_id = 'acct_1'`).Scan(&wallet); err != nil || wallet != "alipay:abc123" {
+		t.Fatalf("wallet %q err %v", wallet, err)
+	}
+	if rows, err := store.PendingStripeCardLookups(context.Background(), 10, now.Add(time.Hour)); err != nil || len(rows) != 0 {
+		t.Fatalf("still pending: %v %v", rows, err)
+	}
+}
+
 // A card lookup that failed when its payment was credited is repeated.
 func TestStripeCardLookupIsRepeated(t *testing.T) {
 	status := http.StatusInternalServerError

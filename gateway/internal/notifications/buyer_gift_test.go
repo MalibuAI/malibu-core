@@ -14,6 +14,7 @@ func TestRenderBuyerGiftEmail(t *testing.T) {
 		"nothing left": {nil, []string{"Open Malibu: https://malibu.tech/console/chat"}},
 		"top-up left": {&GiftOffer{Kind: "topup", MaxCredits: 15_000_000, CryptoBps: 1000, CardBps: 500, ExpiresAtUTC: "2027-02-01T10:00:00Z"},
 			[]string{"up to $15 more", "by February 1, 2027", "10% if you pay with crypto, or 5% by card", "https://malibu.tech/console/balance"}},
+		"crypto top-up left": {&GiftOffer{Kind: "topup", MaxCredits: 15_000_000, CryptoBps: 1000}, []string{"up to $15 more: top up with crypto and we add 10%."}},
 		"unlimited left": {&GiftOffer{Kind: "unlimited", MaxCredits: 2_500_000, ExpiresAtUTC: "2027-02-01T10:00:00Z"},
 			[]string{"$2.50 more", "first full month of Malibu Unlimited by February 1, 2027", "https://malibu.tech/unlimited/"}},
 	} {

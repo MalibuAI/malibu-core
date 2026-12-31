@@ -36,6 +36,13 @@ CREATE TABLE IF NOT EXISTS affiliate_payouts (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliate_payouts_month ON affiliate_payouts(account_id, month) WHERE status <> 'cancelled';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliate_payouts_open ON affiliate_payouts(account_id) WHERE status = 'prepared';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliate_payouts_tx ON affiliate_payouts(tx_hash, lower(wallet_address)) WHERE tx_hash <> '';
+-- The commission of each payout by the referral that earned it.
+CREATE TABLE IF NOT EXISTS affiliate_payout_items (
+    payout_id TEXT NOT NULL,
+    referred_account_id TEXT NOT NULL,
+    credits INTEGER NOT NULL CHECK(credits > 0),
+    PRIMARY KEY(payout_id, referred_account_id)
+);
 CREATE TRIGGER IF NOT EXISTS affiliate_payouts_closed
 BEFORE UPDATE ON affiliate_payouts
 WHEN OLD.status <> 'prepared' OR NEW.id <> OLD.id OR NEW.account_id <> OLD.account_id OR NEW.month <> OLD.month
@@ -85,6 +92,11 @@ type AffiliatePayout struct {
 	// OwedCredits is commission returned after it was prepared or paid. On a
 	// prepared payout it means: cancel it and prepare it again.
 	OwedCredits int64 `json:"owed_credits,omitempty"`
+	// BlockedCredits is commission of referrals blocked since it was prepared, and
+	// UnderReview an account frozen since. Both mean on a prepared payout: do not
+	// send it, cancel it.
+	BlockedCredits int64 `json:"blocked_credits,omitempty"`
+	UnderReview    bool  `json:"under_review,omitempty"`
 }
 
 // AffiliatePayoutCandidate is an account at or over the payout minimum.
@@ -93,8 +105,10 @@ type AffiliatePayoutCandidate struct {
 	AmountCredits int64  `json:"amount_credits"`
 	AmountUSDC    string `json:"amount_usdc"`
 	WalletAddress string `json:"wallet_address"`
+	// WalletBoundAtUTC tells staff to ask the affiliate about a new wallet.
+	WalletBoundAtUTC string `json:"wallet_bound_at_utc,omitempty"`
 	// Reason is empty when the payout can be prepared, else one of no_wallet,
-	// under_review, open_payout, paid_this_month.
+	// under_review, account_closed, open_payout, paid_this_month.
 	Reason string `json:"reason,omitempty"`
 	// Signals to look at before paying.
 	Referrals           int64 `json:"referrals"`
@@ -127,12 +141,15 @@ func usdcCents(credits int64) string {
 }
 
 const affiliatePayoutCols = `id, account_id, month, amount_credits, wallet_address, status, tx_hash, from_address, prepared_by, closed_by, note, prepared_at_utc, closed_at_utc,
-       COALESCE((SELECT SUM(owed_credits) FROM affiliate_commission_ledger l WHERE l.referrer_account_id = affiliate_payouts.account_id AND l.owed_credits > 0), 0)`
+       COALESCE((SELECT SUM(owed_credits) FROM affiliate_commission_ledger l WHERE l.referrer_account_id = affiliate_payouts.account_id AND l.owed_credits > 0), 0),
+       COALESCE((SELECT SUM(i.credits) FROM affiliate_payout_items i JOIN affiliate_attributions aa ON aa.referred_account_id = i.referred_account_id
+                  WHERE i.payout_id = affiliate_payouts.id AND aa.blocked_reason NOT IN ('', '` + affiliateBlockedReferrerClosed + `')), 0),
+       EXISTS (SELECT 1 FROM account_freezes f WHERE f.account_id = affiliate_payouts.account_id AND f.released_at_utc = '')`
 
 func scanAffiliatePayout(scan func(...any) error) (AffiliatePayout, error) {
 	var p AffiliatePayout
 	err := scan(&p.ID, &p.AccountID, &p.Month, &p.AmountCredits, &p.WalletAddress, &p.Status, &p.TxHash, &p.FromAddress,
-		&p.PreparedBy, &p.ClosedBy, &p.Note, &p.PreparedAtUTC, &p.ClosedAtUTC, &p.OwedCredits)
+		&p.PreparedBy, &p.ClosedBy, &p.Note, &p.PreparedAtUTC, &p.ClosedAtUTC, &p.OwedCredits, &p.BlockedCredits, &p.UnderReview)
 	p.AmountUSDC = usdcCents(p.AmountCredits)
 	return p, err
 }
@@ -178,7 +195,8 @@ WITH bal AS (
 ), due AS (
     SELECT account_id, SUM(credits) AS credits FROM bal GROUP BY account_id HAVING SUM(credits) >= ?2
 )
-SELECT d.account_id, d.credits, COALESCE(w.wallet_address, ''),
+SELECT d.account_id, d.credits, COALESCE(w.wallet_address, ''), COALESCE(w.bound_at_utc, ''),
+       EXISTS (SELECT 1 FROM account_closures x WHERE x.account_id = d.account_id),
        EXISTS (SELECT 1 FROM account_freezes f WHERE f.account_id = d.account_id AND f.released_at_utc = ''),
        EXISTS (SELECT 1 FROM affiliate_payouts p WHERE p.account_id = d.account_id AND p.status = 'prepared'),
        EXISTS (SELECT 1 FROM affiliate_payouts p WHERE p.account_id = d.account_id AND p.status = 'paid' AND p.month = ?3),
@@ -194,8 +212,8 @@ SELECT d.account_id, d.credits, COALESCE(w.wallet_address, ''),
 	var out []AffiliatePayoutCandidate
 	for rows.Next() {
 		var c AffiliatePayoutCandidate
-		var frozen, open, paid bool
-		if err := rows.Scan(&c.AccountID, &c.AmountCredits, &c.WalletAddress, &frozen, &open, &paid,
+		var closed, frozen, open, paid bool
+		if err := rows.Scan(&c.AccountID, &c.AmountCredits, &c.WalletAddress, &c.WalletBoundAtUTC, &closed, &frozen, &open, &paid,
 			&c.Referrals, &c.BlockedReferrals, &c.SameWalletAccounts, &c.PreviousPaidCredits); err != nil {
 			_ = rows.Close()
 			return nil, err
@@ -206,6 +224,8 @@ SELECT d.account_id, d.credits, COALESCE(w.wallet_address, ''),
 		switch {
 		case frozen:
 			c.Reason = "under_review"
+		case closed:
+			c.Reason = "account_closed"
 		case open:
 			c.Reason = "open_payout"
 		case paid:
@@ -270,7 +290,7 @@ func (s *Store) PrepareAffiliatePayout(ctx context.Context, accountID, by string
 	var out AffiliatePayout
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		// Settle returned payments first, so none of their commission is paid out.
-		if err := reverseAffiliateCommissionsTx(ctx, conn, now); err != nil {
+		if err := reverseReferrerCommissionsTx(ctx, conn, accountID, now); err != nil {
 			return err
 		}
 		if err := collectAffiliateDebtTx(ctx, conn, accountID, now); err != nil {
@@ -288,8 +308,16 @@ func (s *Store) PrepareAffiliatePayout(ctx context.Context, accountID, by string
 		if err != nil {
 			return fmt.Errorf("affiliate payout: id: %w", err)
 		}
-		if _, _, err := consumeAvailableCommissionsTx(ctx, conn, accountID, cands[0].AmountCredits, "converted", "payout:"+id, now); err != nil {
+		_, allocs, err := consumeAvailableCommissionsTx(ctx, conn, accountID, cands[0].AmountCredits, "converted", "payout:"+id, now)
+		if err != nil {
 			return err
+		}
+		for _, a := range allocs {
+			if _, err := conn.ExecContext(ctx, `
+INSERT INTO affiliate_payout_items (payout_id, referred_account_id, credits) VALUES (?, ?, ?)
+ON CONFLICT(payout_id, referred_account_id) DO UPDATE SET credits = credits + excluded.credits`, id, a.referred, a.amount); err != nil {
+				return fmt.Errorf("affiliate payout: record source: %w", err)
+			}
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO affiliate_payouts (id, account_id, month, amount_credits, wallet_address, status, prepared_by, prepared_at_utc)
@@ -340,6 +368,18 @@ SELECT EXISTS(SELECT 1 FROM affiliate_payouts WHERE tx_hash = ? AND lower(wallet
 		if err != nil {
 			return err
 		}
+		if !used {
+			// The same transfer may already have paid the account as a seller.
+			var sellers bool
+			if sellers, err = tableExistsTx(ctx, conn, "seller_payout_tx_attempts"); err == nil && sellers {
+				used, err = hasRow(ctx, conn, "seller payout transfer", `
+SELECT EXISTS(SELECT 1 FROM seller_payout_tx_attempts a JOIN seller_payouts sp ON sp.payout_id = a.payout_id
+               WHERE lower(a.tx_hash) = ? AND lower(sp.payout_address) = lower(?))`, hash, p.WalletAddress)
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if used {
 			return ErrAffiliatePayoutTxUsed
 		}
@@ -364,7 +404,7 @@ UPDATE affiliate_payouts SET status = 'paid', tx_hash = ?, from_address = ?, clo
 }
 
 // CancelAffiliatePayout gives a prepared payout that was never sent back to the
-// affiliate's available balance.
+// affiliate's available balance, except commission of referrals blocked since.
 func (s *Store) CancelAffiliatePayout(ctx context.Context, id, by, note string, now time.Time) (AffiliatePayout, error) {
 	now = utcNow(now)
 	id, by, note = strings.TrimSpace(id), strings.TrimSpace(by), strings.TrimSpace(note)
@@ -392,9 +432,18 @@ func (s *Store) CancelAffiliatePayout(ctx context.Context, id, by, note string, 
 UPDATE affiliate_payouts SET status = 'cancelled', closed_by = ?, note = ?, closed_at_utc = ? WHERE id = ?`, by, note, stamp, id); err != nil {
 			return fmt.Errorf("affiliate payout: cancel: %w", err)
 		}
+		// What a blocked referral already owes is given back too, because it is
+		// taken off again right below.
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO affiliate_commission_ledger (kind, referrer_account_id, referred_account_id, spend_credits, rate_bps, commission_credits, status, accrued_at_utc, mature_at_utc, settlement_ref)
-VALUES ('`+commissionPayoutReturn+`', ?, '', 0, 0, ?, 'available', ?, ?, ?)`, p.AccountID, p.AmountCredits, stamp, stamp, "payout:"+id); err != nil {
+SELECT '`+commissionPayoutReturn+`', ?1, referred_account_id, 0, 0, back, 'available', ?2, ?2, 'payout:' || ?3
+  FROM (SELECT i.referred_account_id,
+               CASE WHEN aa.blocked_reason IS NULL OR aa.blocked_reason IN ('', '`+affiliateBlockedReferrerClosed+`') THEN i.credits
+                    ELSE MIN(i.credits, COALESCE((SELECT SUM(l.owed_credits) FROM affiliate_commission_ledger l
+                                                   WHERE l.referrer_account_id = ?1 AND l.referred_account_id = i.referred_account_id AND l.owed_credits > 0), 0)) END AS back
+          FROM affiliate_payout_items i LEFT JOIN affiliate_attributions aa ON aa.referred_account_id = i.referred_account_id
+         WHERE i.payout_id = ?3)
+ WHERE back > 0`, p.AccountID, stamp, id); err != nil {
 			return fmt.Errorf("affiliate payout: return commission: %w", err)
 		}
 		// A payment returned in the meantime is taken off first.
@@ -418,6 +467,7 @@ SELECT COALESCE(SUM(CASE WHEN status = 'paid' THEN amount_credits ELSE 0 END), 0
 	list, err = affiliatePayoutsQ(ctx, q, `account_id = ? AND status <> 'cancelled' ORDER BY prepared_at_utc DESC, id LIMIT 24`, accountID)
 	for i := range list {
 		list[i].PreparedBy, list[i].ClosedBy, list[i].Note, list[i].OwedCredits = "", "", "", 0
+		list[i].BlockedCredits, list[i].UnderReview = 0, false
 	}
 	return paid, prepared, list, err
 }

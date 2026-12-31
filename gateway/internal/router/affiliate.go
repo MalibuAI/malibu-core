@@ -300,6 +300,20 @@ func (s *Server) handlePayoutAccountProxy(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	if route == "wallet" || route == "wallet-challenge" {
+		// The first wallet bound is where commission is paid, so a limited key
+		// must not choose it.
+		restricted, err := s.checkKeyRestricted(r.Context(), validation, requestID(r))
+		if err != nil {
+			writeKeyBudgetsUnavailable(w)
+			return
+		}
+		if restricted {
+			writeError(w, http.StatusForbidden, "permission_error", "payout_restricted_key",
+				"A key with spending, model or trust-tier restrictions cannot set the payout wallet; use an unrestricted key")
+			return
+		}
+	}
 	s.proxyInternalAccountRoute(w, r, validation.AccountID, method, payoutUpstreamPrefix, route, nil)
 }
 
@@ -501,7 +515,7 @@ func (s *Server) provisionAffiliateProfileBestEffort(ctx context.Context, accoun
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		return "", ""
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<10))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, stakeProxyMaxResult))
 	if err != nil {
 		return "", ""
 	}

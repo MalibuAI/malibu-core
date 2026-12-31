@@ -86,6 +86,8 @@ func giftOfferText(o *GiftOffer) string {
 		return fmt.Sprintf("You can get $%s more: pay for your first full month of Malibu Unlimited%s.", upTo, until)
 	case o.CryptoBps > 0 && o.CardBps > 0:
 		return fmt.Sprintf("You can get up to $%s more: make your first top-up%s and we add %s if you pay with crypto, or %s by card.", upTo, until, pct(o.CryptoBps), pct(o.CardBps))
+	case o.CryptoBps > 0:
+		return fmt.Sprintf("You can get up to $%s more: top up with crypto%s and we add %s.", upTo, until, pct(o.CryptoBps))
 	default:
 		return fmt.Sprintf("You can get up to $%s more with your first top-up%s.", upTo, until)
 	}

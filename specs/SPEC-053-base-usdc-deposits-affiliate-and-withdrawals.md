@@ -189,9 +189,15 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
 - Card-funded and Unlimited commission stays `pending` for `card_hold_days`
   (default 30). A refund, dispute, or revocation of an Unlimited fee cancels its
   commission. A refund or dispute of a card deposit cancels commission on the
-  returned amount that was already spent, newest usage first. A part already
-  converted is owed back and MUST be taken from later commission first. These
-  rows MUST NOT count as crypto-funded PAYG spend.
+  returned amount that was already spent, newest first: card-funded usage in
+  proportion, and any Unlimited fee paid from the balance that it reaches, also
+  after its period ended. A one-time Unlimited payment answers for its own period
+  first. A part already converted is owed back and MUST be taken from later
+  commission first. These rows MUST NOT count as crypto-funded PAYG spend.
+- Every purchase is decided once from `affiliate_queue`, in bounded batches.
+  Returned payments are found in bounded batches too, so an affiliate's available
+  commission MUST be checked again in the transaction that converts it or
+  prepares its payout. `new_terms_since_utc` MUST NOT be moved once it has passed.
 - An account on the limited-term program gets up to two buyer gifts as
   non-withdrawable credit: `buyer_unlimited_gift_credits` on its first paid
   Unlimited fee (never a trial, seat upgrade, or operator grant), and a share of
@@ -199,14 +205,18 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   by card). Each is given once, in either order. Both share
   `first_deposit_bonus_cap_credits`, and the second purchase MUST come within
   `buyer_gift_window_days` (default 30) of the first. A top-up with a promo code
-  gets no gift, and an account sharing a card with one that already got a gift
-  MUST NOT get the same gift.
+  gets no gift, and only the first card top-up counts. An account that shares a
+  card, Alipay or WeChat Pay account, or verified wallet with one that already
+  got a gift MUST NOT get the same gift. A sender that several people can share
+  (deposits to a personal address), or an unknown payer, brings at most 5 gifts
+  of a kind in 30 days to the buyers of one affiliate.
 - When the purchase behind a gift is refunded or disputed, its unused credit is
   removed. Used credit of a top-up gift is charged to the paid balance, then
   owed, once the refund or lost dispute is final. Used credit of an Unlimited
-  gift is reported as `buyer_gifts.used_credits` so the refund can be reduced by
-  it. A won dispute gives a top-up gift back.
+  gift is reported as `used_credits` of that gift so the refund of its purchase
+  can be reduced by it. A won dispute gives a top-up gift back.
 - `GET /v1/affiliate/gifts` tells a buyer which gifts it got and can still get.
+  It MUST NOT offer a gift or rate the next purchase would not bring.
   The first gift sends one email that also names the other gift and its last day;
   the second gift sends none. Staff read the same data, with the used amount to
   take off a refund, at `GET /admin/affiliate/payouts/gifts?account_id=`.
@@ -217,6 +227,8 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   payout address per account in `account_payout_wallets` using EIP-712
   `AccountPayoutWalletBinding(string accountId,address address,string chain,bytes32 nonce,uint64 tsUtc)`
   under SPEC-053's domain `(name="malibu-payout", version="1", chainId=8453, verifyingContract=<payout hot wallet>)`.
+- Keys with spending, model or trust-tier restrictions MUST NOT bind a wallet
+  (`403 payout_restricted_key`).
 - Binding MUST fail closed with `503` if `verifyingContract` is unset, and MUST
   reject the zero address and the Base USDC contract address.
 - An account's bound payout wallet is not replaced through these endpoints
@@ -405,7 +417,7 @@ USDC once per UTC month. The coordinator keeps the books and never sends money;
 
 - **Who:** accounts with at least `min_payout_credits` (default 50 USDC) of
   available commission after anything they owe back, a bound payout wallet, and
-  no active freeze. An account gets at most one payout per month.
+  no active freeze or closure. An account gets at most one payout per month.
 - **Operator API** (`/admin/affiliate/payouts`, operator key): `GET` lists the
   accounts to pay, those waiting and why, and the prepared and closed payouts.
   `POST` prepares a payout, `POST .../{id}/paid` closes it with its transfer,
@@ -418,9 +430,12 @@ USDC once per UTC month. The coordinator keeps the books and never sends money;
   wallet. A transfer pays a wallet only once. If it cannot be checked, nothing
   is recorded.
 - **Cancel** gives the amount back to the available balance, less commission
-  that was returned in the meantime.
+  that was returned in the meantime and commission of referrals blocked since.
+  A prepared payout shows both, and whether the account is under review; staff
+  MUST cancel such a payout instead of sending it.
 - Commission returned after it was paid out is owed and taken from later
-  commission. A prepared payout blocks closing the account.
+  commission. A prepared payout blocks closing the account, and that MUST NOT be
+  waived.
 
 ### Partner applications (v0.3.5)
 

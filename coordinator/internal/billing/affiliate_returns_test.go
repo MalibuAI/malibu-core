@@ -1,0 +1,251 @@
+package billing
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+)
+
+// arBalancePeriod buys an Unlimited period from a card-funded balance.
+func arBalancePeriod(t *testing.T, s *Store, acct, pi string, at time.Time) {
+	t.Helper()
+	apCard(t, s, acct, pi, 29_000_000, at)
+	ok(t, e2(s.SubscribeUnlimited(context.Background(), acct, "", at)))
+}
+
+func TestAffiliateBalancePeriodDisputeAfterItEnded(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	arBalancePeriod(t, s, "u1", "pi1", now)
+	bgPromo(t, s, "u1", 6_450_000, uMn(now, 1)) // $5 and 5% of the $29 top-up
+	apSpendPromo(t, s, "u1", "r1", 6_000_000, uMn(now, 2))
+	auWant(t, auDash(t, s, uDy(now, 31)), 0, auShare, auShare)
+	ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev1", "dp1", "pi1", 29_000_000, uDy(now, 31))))
+	// It cannot be taken out before the next run notices the dispute.
+	ok(t, e2(s.ConvertAffiliateToCredit(ctx, "ref", 0, uDy(now, 31))), ErrAffiliateInsufficientFunds)
+	auWant(t, auDash(t, s, uDy(now, 32)), 0, 0, 0)
+	if g := bgSummary(t, s, "u1", uDy(now, 32)); len(g.Offers) != 0 {
+		t.Fatalf("%+v", g)
+	}
+	if n := uQ(t, s, `SELECT COUNT(*) FROM affiliate_buyer_gifts WHERE returned_credits = credits`); n != 2 {
+		t.Fatalf("%d gifts returned", n)
+	}
+}
+
+func TestAffiliateBalancePeriodReturnedBeforeAndAfterPayout(t *testing.T) {
+	s, ctx, now := auSetup(t)
+	auAttr(t, s, "ref", "u1", now)
+	auAttr(t, s, "ref", "u2", now)
+	// Returned before the first settlement run: it never earns.
+	arBalancePeriod(t, s, "u1", "pi1", now)
+	ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev1", "dp1", "pi1", 29_000_000, now)))
+	auWant(t, auDash(t, s, uDy(now, 31)), 0, 0, 0)
+	// Refunded after it was converted: owed back.
+	arBalancePeriod(t, s, "u2", "pi2", now)
+	auWant(t, auDash(t, s, uDy(now, 31)), 0, auShare, auShare)
+	ok(t, e2(s.ConvertAffiliateToCredit(ctx, "ref", 0, uDy(now, 31))))
+	ok(t, e2(s.ApplyStripeRefund(ctx, "ev2", "pi2", 29_000_000, uDy(now, 32))))
+	auWant(t, auDash(t, s, uDy(now, 33)), 0, 0, 0)
+	if n := uQ(t, s, `SELECT SUM(owed_credits) FROM affiliate_commission_ledger`); n != auShare {
+		t.Fatalf("owed %d", n)
+	}
+}
+
+// A one-time Unlimited payment answers for its own period only.
+func TestAffiliateOneTimePeriodDisputeKeepsOtherUsage(t *testing.T) {
+	s, ctx, now := auSetup(t)
+	auAttr(t, s, "ref", "u1", now)
+	apCard(t, s, "u1", "pi1", 20_000_001, now)
+	apSpend(t, s, "u1", "r1", 20_000_000, uMn(now, 1))
+	ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_p", EventType: "checkout.session.completed", PaymentIntentID: "pi_period",
+		AccountID: "u1", StripeCustomerID: "cus_u1", AmountCredits: 29_000_000, UnlimitedSeats: 1}, uMn(now, 2))))
+	auWant(t, auDash(t, s, uDy(now, 1)), 1_000_000+auShare, 0, 1_000_000+auShare)
+	ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev1", "dp1", "pi_period", 29_000_000, uDy(now, 2))))
+	auWant(t, auDash(t, s, uDy(now, 3)), 1_000_000, 0, 1_000_000)
+}
+
+func TestAffiliateQueueDecidesOnceAndKeepsUpAfterAPause(t *testing.T) {
+	s, _, now := bgSetup(t)
+	cfg := s.AffiliateConfig()
+	cfg.Enabled = false
+	s.SetAffiliateConfig(cfg)
+	tr := uInv("i0", "s1", "u1", "p0", now)
+	tr.AmountCents, tr.SubStatus, tr.CheckoutMode, tr.CardFingerprint = UnlimitedTrialFeeCents, "trialing", "trial", "fp_trial_card_01"
+	tr.PeriodEndMs, tr.TrialEndMs = uDy(now, 1).UnixMilli(), uDy(now, 1).UnixMilli()
+	uMint(t, s, tr, now)
+	uMint(t, s, uInv("i2", "s2", "stranger", "p2", now), now)
+	auDash(t, s, uMn(now, 1))
+	if n := uQ(t, s, `SELECT COUNT(*) FROM affiliate_cursors`); n != 0 {
+		t.Fatal("cursor moved while the program was off")
+	}
+	cfg.Enabled = true
+	s.SetAffiliateConfig(cfg)
+	auDash(t, s, uMn(now, 2))
+	if n := uQ(t, s, `SELECT COUNT(*) FROM affiliate_queue`); n != 0 {
+		t.Fatalf("%d purchases still waiting", n)
+	}
+	d1 := uDy(now, 1)
+	in := uInv("i1", "s1", "u1", "p1", d1)
+	in.BillingReason = "subscription_cycle"
+	uMint(t, s, in, d1)
+	auWant(t, auDash(t, s, uMn(d1, 1)), auShare, 0, auShare)
+	bgPromo(t, s, "u1", 5_000_000, uMn(d1, 2))
+}
+
+func TestAffiliateReversalWorksThroughBatches(t *testing.T) {
+	s, _, now := auSetup(t)
+	mx(t, s, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200)
+INSERT INTO affiliate_commission_ledger (kind, referrer_account_id, referred_account_id, spend_credits, rate_bps, commission_credits, status, accrued_at_utc, mature_at_utc)
+SELECT 'card_usage', 'ref', 'b' || i, 100, 500, 5, 'pending', '2026', '2099' FROM n`)
+	auAttr(t, s, "ref", "b1200", now)
+	mx(t, s, `UPDATE affiliate_attributions SET blocked_reason = 'same_account' WHERE referred_account_id = 'b1200'`)
+	void := func() int64 {
+		return uQ(t, s, `SELECT COUNT(*) FROM affiliate_commission_ledger WHERE status = 'void'`)
+	}
+	auDash(t, s, now)
+	auDash(t, s, now)
+	if void() != 0 {
+		t.Fatal("more than one batch per run")
+	}
+	auDash(t, s, now)
+	if void() != 1 {
+		t.Fatal("last batch not reached")
+	}
+}
+
+func TestBuyerGiftOffersMatchWhatIsGranted(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	rates := func(acct string, at time.Time) (crypto, card int64) {
+		for _, o := range bgSummary(t, s, acct, at).Offers {
+			if o.Kind == buyerGiftTopup {
+				return o.CryptoBps, o.CardBps
+			}
+		}
+		return 0, 0
+	}
+	if cr, ca := rates("u1", now); cr != 1000 || ca != 500 {
+		t.Fatal(cr, ca)
+	}
+	// The first card top-up was refunded: only a crypto top-up still counts.
+	apCard(t, s, "u1", "pi1", 50_000_000, now)
+	if cr, ca := rates("u1", now); cr != 0 || ca != 0 {
+		t.Fatal("offered while the top-up is being decided", cr, ca)
+	}
+	ok(t, e2(s.ApplyStripeRefund(ctx, "ev1", "pi1", 50_000_000, now)))
+	bgPromo(t, s, "u1", 0, uMn(now, 1))
+	if cr, ca := rates("u1", uMn(now, 1)); cr != 1000 || ca != 0 {
+		t.Fatal(cr, ca)
+	}
+	apCard(t, s, "u1", "pi2", 50_000_000, uMn(now, 2))
+	bgPromo(t, s, "u1", 0, uMn(now, 3))
+	seedAdditionalPrepaidDeposit(t, s, "u1", "n1", 50_000_000, uMn(now, 4))
+	bgPromo(t, s, "u1", 5_000_000, uMn(now, 4))
+}
+
+func TestBuyerGiftOnePerPayer(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	pay := func(acct, payer, nonce string) {
+		mx(t, s, `INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc)
+VALUES (?, ?, ?, 'x', 100000000, 0, 0, 'credited', ?, ?)`, payer, nonce, acct, "h"+nonce, now.Format(unlimTSFmt))
+	}
+	bonus := func(acct, payer, nonce string) (got int64) {
+		t.Helper()
+		auAttr(t, s, "ref", acct, now)
+		pay(acct, payer, nonce)
+		ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) (err error) {
+			got, err = maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), acct, payer, 100_000_000, now)
+			return err
+		}))
+		return got
+	}
+	if n := bonus("w1", "0xAB", "tx:1"); n != 10_000_000 {
+		t.Fatal(n)
+	}
+	if n := bonus("w2", "0xab", "tx:2"); n != 0 {
+		t.Fatal("second account of one wallet got", n)
+	}
+	// An exchange may send for many buyers, up to the limit.
+	for i := range buyerGiftSharedPayerLimit + 1 {
+		want := int64(10_000_000)
+		if i == buyerGiftSharedPayerLimit {
+			want = 0
+		}
+		if n := bonus(fmt.Sprintf("x%d", i), "0xexchange", fmt.Sprintf("tx:base_hd:%d", i)); n != want {
+			t.Fatalf("exchange buyer %d got %d", i, n)
+		}
+	}
+	// One Alipay account behind two accounts.
+	for i, a := range []string{"a1", "a2"} {
+		auAttr(t, s, "ref", a, now)
+		pi := "pi_" + a
+		ok(t, e2(s.BindStripeCustomer(ctx, a, "cus_"+a, now)))
+		ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: pi,
+			AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 100_000_000, PaymentMethodID: "pm_" + a}, now)))
+		bgPromo(t, s, a, 0, uMn(now, 1)) // the payer is not known yet
+		ok(t, s.RecordStripePayerWallet(ctx, pi, "alipay:Same", uMn(now, 2)))
+		ok(t, s.FinishStripeCardLookup(ctx, pi, "", true, uMn(now, 2)))
+		bgPromo(t, s, a, int64(1-i)*5_000_000, uMn(now, 15))
+	}
+}
+
+func TestAffiliatePayoutBlockedAfterPrepare(t *testing.T) {
+	s, ctx, now := auSetup(t)
+	apoBind(t, s, "a", apoWallet)
+	apoEarn(t, s, "a", 30_000_000, now) // referral "buyer"
+	mx(t, s, `UPDATE affiliate_commission_ledger SET referred_account_id = 'good'`)
+	apoEarn(t, s, "a", 50_000_000, now)
+	auAttr(t, s, "a", "good", now)
+	auAttr(t, s, "a", "buyer", now)
+	p, err := s.PrepareAffiliatePayout(ctx, "a", "operator", now)
+	ok(t, err)
+	mx(t, s, `UPDATE affiliate_attributions SET blocked_reason = 'shared_wallet' WHERE referred_account_id = 'buyer'`)
+	ok(t, e2(s.FreezeAccount(ctx, "a", "check", now)))
+	l, err := s.ListAffiliatePayouts(ctx, now)
+	ok(t, err)
+	if len(l.Prepared) != 1 || l.Prepared[0].BlockedCredits != 50_000_000 || !l.Prepared[0].UnderReview {
+		t.Fatalf("%+v", l.Prepared)
+	}
+	ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, _, blockers, err := accountClosureBlockersTx(ctx, conn, "a", now)
+		if !slices.Contains(blockers, ClosureBlockerAffiliatePayout) {
+			t.Errorf("blockers %v", blockers)
+		}
+		return err
+	}))
+	// Part of the blocked commission was also refunded; it is not taken twice.
+	mx(t, s, `UPDATE affiliate_commission_ledger SET reversed_credits = 10000000, owed_credits = 10000000 WHERE referred_account_id = 'buyer'`)
+	ok(t, e2(s.CancelAffiliatePayout(ctx, p.ID, "operator", "blocked", now)))
+	conv, err := s.ConvertAffiliateToCredit(ctx, "a", 0, now)
+	ok(t, err)
+	if conv.CommissionCredits != 30_000_000 {
+		t.Fatalf("converted %d", conv.CommissionCredits)
+	}
+}
+
+func TestAffiliateBlockedReferralStillOwesReturnedPayment(t *testing.T) {
+	s, ctx, now := auSetup(t)
+	auAttr(t, s, "ref", "u1", now)
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), uMn(now, 1))
+	auDash(t, s, uDy(now, 31))
+	ok(t, e2(s.ConvertAffiliateToCredit(ctx, "ref", 0, uDy(now, 31))))
+	mx(t, s, `UPDATE affiliate_attributions SET blocked_reason = 'shared_wallet'`)
+	auDash(t, s, uDy(now, 32))
+	uDisp(t, s, "ev1", "dp_1", "p1", 29_000_000, uDy(now, 33))
+	auDash(t, s, uDy(now, 34))
+	if n := uQ(t, s, `SELECT SUM(owed_credits) FROM affiliate_commission_ledger`); n != auShare {
+		t.Fatalf("owed %d", n)
+	}
+}
+
+func TestOfficialLookingNameVariants(t *testing.T) {
+	for _, n := range []string{"ma1ibu", "mal1bu-team", "0fficial", "support-team"} {
+		if !officialLookingName(n) {
+			t.Errorf("%s allowed", n)
+		}
+	}
+	if officialLookingName("nice-code-42") {
+		t.Error("plain name refused")
+	}
+}

@@ -472,6 +472,7 @@
         "coordinator/internal/billing/affiliate_buyer_gifts.go",
         "coordinator/internal/billing/affiliate_commissions.go",
         "coordinator/internal/billing/affiliate_payouts.go",
+        "coordinator/internal/billing/affiliate_queue.go",
         "coordinator/internal/plansapi/affiliate_payouts_admin.go",
         "coordinator/internal/billing/affiliate_wallet.go",
         "coordinator/internal/billing/formula.go",

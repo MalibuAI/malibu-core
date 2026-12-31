@@ -332,6 +332,15 @@ func TestAffiliateProgramProxyAndUnrestrictedKeyGate(t *testing.T) {
 		t.Fatalf("set trust tier: %v", err)
 	}
 	for name, key := range map[string]string{"budgeted": budgetKey, "allowlist": allowKey, "trust tier": tierKey} {
+		for _, route := range []string{"wallet", "wallet-challenge", "challenge"} {
+			req := httptest.NewRequest(http.MethodPost, "/v1/payout/"+route, strings.NewReader(`{}`))
+			req.Header.Set("Authorization", "Bearer "+key)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "payout_restricted_key") {
+				t.Fatalf("%s key payout %s = %d %s", name, route, rec.Code, rec.Body.String())
+			}
+		}
 		for _, method := range []string{http.MethodGet, http.MethodPost} {
 			req := httptest.NewRequest(method, "/v1/affiliate/program/application", strings.NewReader(`{}`))
 			req.Header.Set("Authorization", "Bearer "+key)

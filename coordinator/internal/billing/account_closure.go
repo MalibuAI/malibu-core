@@ -22,6 +22,9 @@ const (
 	ClosureBlockerAffiliateEarnings = "affiliate_earnings_unpaid"
 	ClosureBlockerSellerEarnings    = "seller_earnings_unpaid"
 	ClosureBlockerPartner           = "partner_account"
+	// ClosureBlockerAffiliatePayout is a payout prepared or already on its way. It
+	// cannot be waived: cancel it or record its transfer first.
+	ClosureBlockerAffiliatePayout = "affiliate_payout_prepared"
 
 	// affiliateBlockedReferrerClosed ends the commission of a closed referrer.
 	// The referred customer keeps the first-deposit bonus.
@@ -256,6 +259,13 @@ SELECT COALESCE((SELECT SUM(commission_credits - settled_credits) FROM affiliate
 	}
 	if sellerUnpaid > 0 {
 		blockers = append(blockers, ClosureBlockerSellerEarnings)
+	}
+	payout, err := hasRow(ctx, conn, "account closure payout", `SELECT EXISTS(SELECT 1 FROM affiliate_payouts WHERE account_id = ? AND status = 'prepared')`, accountID)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	if payout {
+		blockers = append(blockers, ClosureBlockerAffiliatePayout)
 	}
 	partner, err := hasRow(ctx, conn, "account closure partner", `SELECT EXISTS(SELECT 1 FROM partners WHERE account_id = ?)`, accountID)
 	if err != nil {

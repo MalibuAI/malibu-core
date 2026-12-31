@@ -17,7 +17,7 @@ import (
 //	GET  /admin/affiliate/payouts              accounts to pay, prepared and closed payouts
 //	POST /admin/affiliate/payouts              {"account_id", "by"} set a payout aside
 //	POST /admin/affiliate/payouts/{id}/paid    {"tx_hash", "from_address", "by"}
-//	GET  /admin/affiliate/payouts/gifts?account_id=X  buyer gifts of an account; used_credits is what to take off a refund
+//	GET  /admin/affiliate/payouts/gifts?account_id=X  buyer gifts of an account; used_credits of a gift is what to take off the refund of its purchase
 //	POST /admin/affiliate/payouts/{id}/cancel  {"by", "note"} only if nothing was sent
 const AdminAffiliatePayoutsPath = "/admin/affiliate/payouts"
 

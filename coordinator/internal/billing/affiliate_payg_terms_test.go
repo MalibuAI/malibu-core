@@ -12,7 +12,7 @@ func apCard(t *testing.T, s *Store, acct, pi string, credits int64, at time.Time
 	ok(t, e2(s.BindStripeCustomer(ctx, acct, "cus_"+acct, at)))
 	ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{
 		EventID: "evt_" + pi, EventType: "checkout.session.completed", PaymentIntentID: pi,
-		AccountID: acct, StripeCustomerID: "cus_" + acct, AmountCredits: credits,
+		AccountID: acct, StripeCustomerID: "cus_" + acct, AmountCredits: credits, CardFingerprint: "fp_" + acct,
 	}, at)))
 }
 

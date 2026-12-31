@@ -1,7 +1,6 @@
 package router
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -456,26 +455,20 @@ func rewriteBodyForCandidateModelWithReasoning(body []byte, candidateModel, alia
 
 	if aliasEffort != "" {
 		normAlias := strings.ToLower(strings.TrimSpace(aliasEffort))
-		if rawEff, hasEff := obj["reasoning_effort"]; hasEff && !bytes.Equal(bytes.TrimSpace(rawEff), []byte("null")) {
-			var explicit string
-			if err := json.Unmarshal(rawEff, &explicit); err != nil {
+		ctrl, err := extractChatReasoningEffortControls(obj)
+		if err != nil {
+			return nil, err
+		}
+		if ctrl.present && ctrl.effort != normAlias && !allowAliasEffortOverride {
+			if ctrl.source == "reasoning_effort" {
 				return nil, &routedClientRequestError{
 					code:    "invalid_request",
-					message: "reasoning_effort must be a string",
+					message: fmt.Sprintf("model alias reasoning effort %q conflicts with explicit reasoning_effort %q", normAlias, ctrl.effort),
 				}
 			}
-			normExplicit := strings.ToLower(strings.TrimSpace(explicit))
-			if normExplicit == "" {
-				return nil, &routedClientRequestError{
-					code:    "invalid_request",
-					message: "reasoning_effort must be a non-empty string",
-				}
-			}
-			if normExplicit != normAlias && !allowAliasEffortOverride {
-				return nil, &routedClientRequestError{
-					code:    "invalid_request",
-					message: fmt.Sprintf("model alias reasoning effort %q conflicts with explicit reasoning_effort %q", normAlias, normExplicit),
-				}
+			return nil, &routedClientRequestError{
+				code:    "invalid_request",
+				message: fmt.Sprintf("model alias reasoning effort %q conflicts with explicit %s %q", normAlias, ctrl.source, ctrl.effort),
 			}
 		}
 		encodedEff, err := json.Marshal(normAlias)
@@ -483,6 +476,8 @@ func rewriteBodyForCandidateModelWithReasoning(body []byte, candidateModel, alia
 			return nil, err
 		}
 		obj["reasoning_effort"] = encodedEff
+		delete(obj, "thinking")
+		delete(obj, "reasoning")
 	}
 	return json.Marshal(obj)
 }

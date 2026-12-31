@@ -165,6 +165,8 @@ var (
 	ErrAffiliateDisabled          = errors.New("affiliate: program is disabled")
 	ErrAffiliateInvalidCode       = errors.New("affiliate: referral code must be 3-32 lowercase letters, digits, hyphens, or underscores")
 	ErrAffiliateCodeTaken         = errors.New("affiliate: referral code is already claimed")
+	ErrAffiliateNameLimit         = errors.New("affiliate: account holds the maximum number of custom names")
+	ErrAffiliateNameReserved      = errors.New("affiliate: custom name looks official")
 	ErrAffiliatePartnerRequired   = errors.New("affiliate: partner tier required to claim a custom vanity slug")
 	ErrAffiliateSelfReferral      = errors.New("affiliate: self-referrals are not permitted")
 	ErrAffiliateAlreadyActive     = errors.New("affiliate: existing funded accounts cannot be retroactively attributed")
@@ -246,33 +248,44 @@ type AffiliateConversion struct {
 
 // AffiliateDashboard contains all metrics and controls for the Console Referrals tab.
 type AffiliateDashboard struct {
-	Enabled                  bool                   `json:"enabled"`
-	Code                     string                 `json:"code"`
-	IsVanity                 bool                   `json:"is_vanity"`
-	ShareURL                 string                 `json:"share_url"`
-	Tier                     string                 `json:"tier"`
-	FleetBps                 int64                  `json:"fleet_bps"`
-	RoutedBps                int64                  `json:"routed_bps"`
-	MaxNetMarginShareBps     int64                  `json:"max_net_margin_share_bps"`
-	FirstDepositBonusBps     int64                  `json:"first_deposit_bonus_bps"`
-	FirstDepositBonusCap     int64                  `json:"first_deposit_bonus_cap_credits"`
-	CreditConversionBonusBps int64                  `json:"credit_conversion_bonus_bps"`
-	MinWithdrawalCredits     int64                  `json:"min_withdrawal_credits"`
-	SettlementHoldDays       int                    `json:"settlement_hold_days"`
-	PartnerThreshold         int                    `json:"partner_threshold"`
-	CanClaimVanity           bool                   `json:"can_claim_vanity"`
-	Clicks                   int64                  `json:"clicks"`
-	Signups                  int64                  `json:"signups"`
-	ActivePayingReferrals    int                    `json:"active_paying_referrals"`
-	PendingCredits           int64                  `json:"pending_credits"`
-	AvailableCredits         int64                  `json:"available_credits"`
-	ConvertedCredits         int64                  `json:"converted_credits"`
-	WithdrawnCredits         int64                  `json:"withdrawn_credits"`
-	LifetimeEarnedCredits    int64                  `json:"lifetime_earned_credits"`
-	ConvertPreviewCredits    int64                  `json:"convert_preview_credits"`
-	AttributedByCode         string                 `json:"attributed_by_code,omitempty"`
-	Ledger                   []AffiliateLedgerEntry `json:"ledger"`
-	Conversions              []AffiliateConversion  `json:"conversions"`
+	Enabled                  bool                       `json:"enabled"`
+	Code                     string                     `json:"code"`
+	IsVanity                 bool                       `json:"is_vanity"`
+	ShareURL                 string                     `json:"share_url"`
+	Tier                     string                     `json:"tier"`
+	FleetBps                 int64                      `json:"fleet_bps"`
+	RoutedBps                int64                      `json:"routed_bps"`
+	MaxNetMarginShareBps     int64                      `json:"max_net_margin_share_bps"`
+	FirstDepositBonusBps     int64                      `json:"first_deposit_bonus_bps"`
+	FirstDepositBonusCap     int64                      `json:"first_deposit_bonus_cap_credits"`
+	CreditConversionBonusBps int64                      `json:"credit_conversion_bonus_bps"`
+	MinWithdrawalCredits     int64                      `json:"min_withdrawal_credits"`
+	SettlementHoldDays       int                        `json:"settlement_hold_days"`
+	PartnerThreshold         int                        `json:"partner_threshold"`
+	CanClaimVanity           bool                       `json:"can_claim_vanity"`
+	CustomNamesLeft          int                        `json:"custom_names_left"`
+	Clicks                   int64                      `json:"clicks"`
+	Signups                  int64                      `json:"signups"`
+	ActivePayingReferrals    int                        `json:"active_paying_referrals"`
+	PendingCredits           int64                      `json:"pending_credits"`
+	AvailableCredits         int64                      `json:"available_credits"`
+	ConvertedCredits         int64                      `json:"converted_credits"`
+	WithdrawnCredits         int64                      `json:"withdrawn_credits"`
+	PreparedPayoutCredits    int64                      `json:"prepared_payout_credits"`
+	Payouts                  []AffiliatePayout          `json:"payouts"`
+	LifetimeEarnedCredits    int64                      `json:"lifetime_earned_credits"`
+	ConvertPreviewCredits    int64                      `json:"convert_preview_credits"`
+	AttributedByCode         string                     `json:"attributed_by_code,omitempty"`
+	Ledger                   []AffiliateLedgerEntry     `json:"ledger"`
+	Conversions              []AffiliateConversion      `json:"conversions"`
+	PaygCryptoBps            int64                      `json:"payg_crypto_bps"`
+	PaygCardBps              int64                      `json:"payg_card_bps"`
+	NewTermsSinceUTC         string                     `json:"new_terms_since_utc"`
+	UnlimitedBps             int64                      `json:"unlimited_bps"`
+	NewTermsMonths           int                        `json:"new_terms_months"`
+	CardHoldDays             int                        `json:"card_hold_days"`
+	CommissionLedger         []AffiliateCommissionEntry `json:"commission_ledger"`
+	BuyerGifts               BuyerGiftSummary           `json:"buyer_gifts"`
 }
 
 // AccountPayoutWallet stores an account's verified EIP-712 Base USDC destination.
@@ -294,20 +307,22 @@ type AccountPayoutWalletChallenge struct {
 
 // AccountPayoutSummary aggregates withdrawable USDC (Apple/NVIDIA nodes + Affiliate USDC).
 type AccountPayoutSummary struct {
-	Eligible                  bool                 `json:"eligible"`
-	NodeProviderEligible      bool                 `json:"node_provider_eligible"`
-	AffiliateEligible         bool                 `json:"affiliate_eligible"`
-	HardwareClasses           []string             `json:"hardware_classes"`
-	OwnedProviderIDs          []string             `json:"owned_provider_ids"`
-	NodeWithdrawableCredits   int64                `json:"node_withdrawable_credits"`
-	NodePendingCredits        int64                `json:"node_pending_credits"`
-	AffiliateAvailableCredits int64                `json:"affiliate_available_credits"`
-	AffiliatePendingCredits   int64                `json:"affiliate_pending_credits"`
-	TotalWithdrawableCredits  int64                `json:"total_withdrawable_credits"`
-	MinWithdrawalCredits      int64                `json:"min_withdrawal_credits"`
-	BoundWallet               *AccountPayoutWallet `json:"bound_wallet,omitempty"`
-	RecentWithdrawals         []string             `json:"recent_withdrawals"`
-	SpendOrder                []string             `json:"spend_order"`
+	Eligible                  bool     `json:"eligible"`
+	NodeProviderEligible      bool     `json:"node_provider_eligible"`
+	AffiliateEligible         bool     `json:"affiliate_eligible"`
+	HardwareClasses           []string `json:"hardware_classes"`
+	OwnedProviderIDs          []string `json:"owned_provider_ids"`
+	NodeWithdrawableCredits   int64    `json:"node_withdrawable_credits"`
+	NodePendingCredits        int64    `json:"node_pending_credits"`
+	AffiliateAvailableCredits int64    `json:"affiliate_available_credits"`
+	AffiliatePendingCredits   int64    `json:"affiliate_pending_credits"`
+	TotalWithdrawableCredits  int64    `json:"total_withdrawable_credits"`
+	MinWithdrawalCredits      int64    `json:"min_withdrawal_credits"`
+	// AffiliateMonthlyPayouts says commissions are sent once a month by staff.
+	AffiliateMonthlyPayouts bool                 `json:"affiliate_monthly_payouts"`
+	BoundWallet             *AccountPayoutWallet `json:"bound_wallet,omitempty"`
+	RecentWithdrawals       []string             `json:"recent_withdrawals"`
+	SpendOrder              []string             `json:"spend_order"`
 }
 
 // SetAffiliateConfig sets the runtime affiliate configuration on the store.
@@ -331,7 +346,7 @@ func (s *Store) AffiliateConfig() config.AffiliateConfig {
 }
 
 func (s *Store) ensureAffiliateTables(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, affiliateSchema); err != nil {
+	if _, err := s.db.ExecContext(ctx, affiliateSchema+affiliateCommissionSchema+affiliateBuyerGiftSchema+affiliatePayoutSchema); err != nil {
 		return fmt.Errorf("affiliate schema: %w", err)
 	}
 	return nil
@@ -378,8 +393,9 @@ LIMIT 1`, code).Scan(&owner)
 const accountClickCodes = `(code = ?1 OR code IN (SELECT code FROM affiliate_code_aliases WHERE account_id = ?2))`
 
 // retireGeneratedCodeTx keeps an account's generated code resolving to it after
-// newCode replaces it. Custom codes are not kept: an account can claim many, so
-// keeping each would let it hold names it no longer uses.
+// newCode replaces it. Custom codes are not kept here: this path does not limit
+// how many an account claims, so keeping each would let it hold names it no
+// longer uses. ClaimVanityCode keeps them once newTermsStarted limits them.
 func retireGeneratedCodeTx(ctx context.Context, conn *sql.Conn, accountID, newCode, stamp string) error {
 	prof, found, err := loadAffiliateProfile(ctx, conn, accountID)
 	if err != nil {
@@ -388,13 +404,64 @@ func retireGeneratedCodeTx(ctx context.Context, conn *sql.Conn, accountID, newCo
 	if !found || prof.Code == newCode || !generatedReferralCodePattern.MatchString(prof.Code) {
 		return nil
 	}
+	return insertCodeAliasTx(ctx, conn, prof.Code, accountID, stamp)
+}
+
+func insertCodeAliasTx(ctx context.Context, conn *sql.Conn, code, accountID, stamp string) error {
 	if _, err := conn.ExecContext(ctx, `
 INSERT INTO affiliate_code_aliases (code, account_id, created_at_utc)
 VALUES (?, ?, ?)
-ON CONFLICT(code) DO NOTHING`, prof.Code, accountID, stamp); err != nil {
+ON CONFLICT(code) DO NOTHING`, code, accountID, stamp); err != nil {
 		return fmt.Errorf("affiliate: retire code: %w", err)
 	}
 	return nil
+}
+
+// maxCustomNames is how many custom names one account can hold. Each keeps
+// crediting it after a change, so a published link never breaks or moves to
+// someone else.
+const maxCustomNames = 3
+
+// newTermsStarted reports whether the limited-term program has started. From
+// then on every account may claim a custom name and payouts are open.
+func newTermsStarted(cfg config.AffiliateConfig, now time.Time) bool {
+	since, ok := parseStamp(cfg.NewTermsSinceUTC)
+	return ok && !now.Before(since)
+}
+
+// officialLookingName reports whether a new custom name could pass as ours.
+func officialLookingName(slug string) bool {
+	plain := strings.NewReplacer("-", "", "_", "").Replace(slug)
+	return strings.Contains(plain, "malibu") || strings.Contains(plain, "official") || reservedReferralSlugs[plain] || officialNames[plain]
+}
+
+var officialNames = map[string]bool{
+	"careers": true, "contact": true, "legal": true, "news": true, "partner": true, "partners": true,
+	"pass": true, "passplus": true, "payment": true, "payments": true, "refund": true, "refunds": true,
+	"security": true, "staff": true, "unlimited": true,
+}
+
+// customNamesLeftQ returns how many more custom names an account can claim.
+func customNamesLeftQ(ctx context.Context, q allowanceDB, accountID string) (int, error) {
+	rows, err := q.QueryContext(ctx, `
+SELECT code FROM affiliate_profiles WHERE account_id = ?1
+UNION
+SELECT code FROM affiliate_code_aliases WHERE account_id = ?1`, accountID)
+	if err != nil {
+		return 0, fmt.Errorf("affiliate: count custom names: %w", err)
+	}
+	left := maxCustomNames
+	for rows.Next() {
+		var code string
+		if err := rows.Scan(&code); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if !generatedReferralCodePattern.MatchString(code) {
+			left--
+		}
+	}
+	return max(left, 0), errors.Join(rows.Err(), rows.Close())
 }
 
 func generateDefaultReferralCode() (string, error) {
@@ -1037,7 +1104,8 @@ func tierRatesForCount(cfg config.AffiliateConfig, payingCount int) (tier string
 }
 
 // ClaimVanityCode assigns a custom vanity referral slug (e.g. "drj" -> ?ref=drj)
-// to an affiliate account once it meets Partner qualification.
+// to an affiliate account. Once the limited-term program has started every
+// account may claim one; before that it must meet Partner qualification.
 func (s *Store) ClaimVanityCode(ctx context.Context, accountID string, githubUserID int64, rawSlug string, now time.Time) (AffiliateProfile, error) {
 	cfg := s.AffiliateConfig()
 	if !cfg.Enabled {
@@ -1064,12 +1132,15 @@ func (s *Store) ClaimVanityCode(ctx context.Context, accountID string, githubUse
 		if err != nil {
 			return err
 		}
-		paying, err := activePayingReferralsTx(ctx, conn, cfg, accountID)
-		if err != nil {
-			return err
-		}
-		if paying < cfg.PartnerMinPayingReferrals {
-			return ErrAffiliatePartnerRequired
+		openToAll := newTermsStarted(cfg, now)
+		if !openToAll {
+			paying, err := activePayingReferralsTx(ctx, conn, cfg, accountID)
+			if err != nil {
+				return err
+			}
+			if paying < cfg.PartnerMinPayingReferrals {
+				return ErrAffiliatePartnerRequired
+			}
 		}
 		// Partner codes are operator-set: a partner account keeps its code and
 		// no one else can claim a partner code.
@@ -1088,7 +1159,25 @@ func (s *Store) ClaimVanityCode(ctx context.Context, accountID string, githubUse
 			return ErrAffiliateCodeTaken
 		}
 		stamp := now.UTC().Format(time.RFC3339Nano)
-		if err := retireGeneratedCodeTx(ctx, conn, accountID, slug, stamp); err != nil {
+		if openToAll {
+			if owner != accountID {
+				if officialLookingName(slug) {
+					return ErrAffiliateNameReserved
+				}
+				left, err := customNamesLeftQ(ctx, conn, accountID)
+				if err != nil {
+					return err
+				}
+				if left == 0 {
+					return ErrAffiliateNameLimit
+				}
+			}
+			if cur.Code != slug {
+				if err := insertCodeAliasTx(ctx, conn, cur.Code, accountID, stamp); err != nil {
+					return err
+				}
+			}
+		} else if err := retireGeneratedCodeTx(ctx, conn, accountID, slug, stamp); err != nil {
 			return err
 		}
 		if _, err := conn.ExecContext(ctx, `
@@ -1109,16 +1198,16 @@ UPDATE affiliate_profiles
 	return prof, err
 }
 
-func previewReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64) (bonus int64, hasEligibleAttr bool, err error) {
+func previewReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64, now time.Time) (bonus int64, hasEligibleAttr bool, err error) {
 	if !cfg.Enabled || cfg.FirstDepositBonusBps <= 0 || cfg.FirstDepositBonusCap <= 0 || depositCredits <= 0 {
 		return 0, false, nil
 	}
-	var referrerID, blockedReason string
+	var referrerID, blockedReason, attributedAt string
 	var granted int
 	err = conn.QueryRowContext(ctx, `
-SELECT referrer_account_id, blocked_reason, first_deposit_bonus_granted
+SELECT referrer_account_id, blocked_reason, attributed_at_utc, first_deposit_bonus_granted
   FROM affiliate_attributions
- WHERE referred_account_id = ?`, accountID).Scan(&referrerID, &blockedReason, &granted)
+ WHERE referred_account_id = ?`, accountID).Scan(&referrerID, &blockedReason, &attributedAt, &granted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -1166,9 +1255,19 @@ SELECT EXISTS(
 	}
 
 	bonus = mulDivInt64(depositCredits, cfg.FirstDepositBonusBps, 10_000)
-	if bonus > cfg.FirstDepositBonusCap {
-		bonus = cfg.FirstDepositBonusCap
+	limit := cfg.FirstDepositBonusCap
+	newTerms, _, err := affiliateNewTermsTx(ctx, conn, cfg, referrerID, accountID, attributedAt, now.UTC())
+	if err != nil {
+		return 0, false, err
 	}
+	if newTerms {
+		room, _, open, err := buyerGiftRoomQ(ctx, conn, cfg, accountID, buyerGiftTopup, now.UTC())
+		if err != nil || !open {
+			return 0, false, err
+		}
+		limit = room
+	}
+	bonus = min(bonus, limit)
 	if bonus <= 0 {
 		return 0, false, nil
 	}
@@ -1181,12 +1280,12 @@ func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, 
 	} else if isReseller {
 		return 0, nil
 	}
-	bonus, eligible, err := previewReferralFirstDepositBonusTx(ctx, conn, cfg, accountID, payer, depositCredits)
+	bonus, eligible, err := previewReferralFirstDepositBonusTx(ctx, conn, cfg, accountID, payer, depositCredits, now)
 	if err != nil || !eligible || bonus <= 0 {
 		return 0, err
 	}
-	var code string
-	if err := conn.QueryRowContext(ctx, `SELECT referral_code FROM affiliate_attributions WHERE referred_account_id = ?`, accountID).Scan(&code); err != nil {
+	var code, referrerID, attributedAt string
+	if err := conn.QueryRowContext(ctx, `SELECT referral_code, referrer_account_id, attributed_at_utc FROM affiliate_attributions WHERE referred_account_id = ?`, accountID).Scan(&code, &referrerID, &attributedAt); err != nil {
 		return 0, fmt.Errorf("affiliate: deposit bonus code lookup: %w", err)
 	}
 	metaBytes, _ := json.Marshal(map[string]any{
@@ -1200,6 +1299,13 @@ func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, 
 	if added {
 		if _, err := conn.ExecContext(ctx, `UPDATE affiliate_attributions SET first_deposit_bonus_granted = 1 WHERE referred_account_id = ?`, accountID); err != nil {
 			return 0, fmt.Errorf("affiliate: mark deposit bonus granted: %w", err)
+		}
+		if newTerms, _, err := affiliateNewTermsTx(ctx, conn, cfg, referrerID, accountID, attributedAt, now.UTC()); err != nil {
+			return 0, err
+		} else if newTerms {
+			if err := insertBuyerGiftTx(ctx, conn, accountID, buyerGiftTopup, bonus, cfg.FirstDepositBonusBps, 0, "", now, now); err != nil {
+				return 0, err
+			}
 		}
 		return bonus, nil
 	}
@@ -1236,7 +1342,9 @@ UPDATE affiliate_ledger
 	if newlyBlocked > 0 {
 		var grantedBonus int64
 		bonusErr := conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT amount_credits FROM promo_credit_events WHERE account_id = ? AND idempotency_key = ?), 0)`,
+SELECT COALESCE((SELECT amount_credits FROM promo_credit_events WHERE account_id = ?1 AND idempotency_key = ?2), 0)
+     - COALESCE((SELECT taken_credits + collected_credits FROM affiliate_buyer_gifts WHERE account_id = ?1 AND kind = 'topup'), 0)
+     + COALESCE((SELECT credits - taken_credits - collected_credits FROM affiliate_buyer_gifts WHERE account_id = ?1 AND kind = 'unlimited'), 0)`,
 			referredAccountID, "ref_first_deposit:"+referredAccountID).Scan(&grantedBonus)
 		if bonusErr != nil {
 			return fmt.Errorf("affiliate: lookup referral deposit bonus: %w", bonusErr)
@@ -1257,6 +1365,9 @@ UPDATE promo_credit_balances
 					return fmt.Errorf("affiliate: clawback unspent referral bonus: %w", err)
 				}
 			}
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE affiliate_buyer_gifts SET status = 'blocked' WHERE account_id = ?`, referredAccountID); err != nil {
+			return fmt.Errorf("affiliate: block buyer gifts: %w", err)
 		}
 	}
 	return nil
@@ -1309,16 +1420,20 @@ func (s *Store) accrueAffiliateCommissionTx(ctx context.Context, conn *sql.Conn,
 	if !s.AffiliateConfig().Enabled || usdcSpendCredits <= 0 {
 		return nil
 	}
-	eligibleUSDC, err := debitCryptoHeadroomTx(ctx, conn, accountID, usdcSpendCredits)
+	cryptoUSDC, eligibleUSDC, err := debitCryptoHeadroomSplitTx(ctx, conn, accountID, usdcSpendCredits)
 	if err != nil {
 		return err
 	}
-	return s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, sourceType, sourceRefID, model, normalizedModel, min(usdcSpendCredits, eligibleUSDC), totalGrossCredits, providerCredits, 0, now)
+	return s.accrueAffiliateCommissionEligibleTx(ctx, conn, accountID, sourceType, sourceRefID, model, normalizedModel, eligibleUSDC, usdcSpendCredits-cryptoUSDC, totalGrossCredits, providerCredits, 0, now)
 }
 
-func (s *Store) accrueAffiliateCommissionEligibleTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, totalGrossCredits, providerCredits, memberDiscountBps int64, now time.Time) error {
+// accrueAffiliateCommissionEligibleTx accrues commission on one settled charge.
+// usdcSpendCredits is its part paid from crypto deposits and cardSpendCredits
+// its part paid from card deposits, which earns only on the limited-term program.
+func (s *Store) accrueAffiliateCommissionEligibleTx(ctx context.Context, conn *sql.Conn, accountID, sourceType, sourceRefID, model, normalizedModel string, usdcSpendCredits, cardSpendCredits, totalGrossCredits, providerCredits, memberDiscountBps int64, now time.Time) error {
 	cfg := s.AffiliateConfig()
-	if !cfg.Enabled || usdcSpendCredits <= 0 {
+	newTermsOn := strings.TrimSpace(cfg.NewTermsSinceUTC) != ""
+	if !cfg.Enabled || (usdcSpendCredits <= 0 && (cardSpendCredits <= 0 || !newTermsOn)) {
 		return nil
 	}
 	if isReseller, err := isResellerAccountTx(ctx, conn, accountID); err != nil {
@@ -1326,11 +1441,11 @@ func (s *Store) accrueAffiliateCommissionEligibleTx(ctx context.Context, conn *s
 	} else if isReseller {
 		return nil
 	}
-	var referrerID, blockedReason string
+	var referrerID, blockedReason, attributedAt string
 	err := conn.QueryRowContext(ctx, `
-SELECT referrer_account_id, blocked_reason
+SELECT referrer_account_id, blocked_reason, attributed_at_utc
   FROM affiliate_attributions
- WHERE referred_account_id = ?`, accountID).Scan(&referrerID, &blockedReason)
+ WHERE referred_account_id = ?`, accountID).Scan(&referrerID, &blockedReason, &attributedAt)
 	if errors.Is(err, sql.ErrNoRows) || blockedReason != "" {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -1346,42 +1461,45 @@ SELECT referrer_account_id, blocked_reason
 		return blockAttributionTx(ctx, conn, accountID, reason)
 	}
 
-	payingCount, err := activePayingReferralsTx(ctx, conn, cfg, referrerID)
+	newTerms, inTerm, err := affiliateNewTermsTx(ctx, conn, cfg, referrerID, accountID, attributedAt, now.UTC())
 	if err != nil {
 		return err
 	}
-	tier, fleetBps, routedBps := tierRatesForCount(cfg, payingCount)
-
-	var rateBps int64
-	var netMarginCredits int64
-	if sourceType == "fleet" {
-		rateBps = fleetBps
-		if totalGrossCredits > 0 {
-			operatorCredits := max(totalGrossCredits-providerCredits, 0)
-			netMarginCredits = mulDivInt64(usdcSpendCredits, operatorCredits, totalGrossCredits)
+	if newTerms && !inTerm {
+		return nil
+	}
+	tier, fleetBps, routedBps := "starter", cfg.PaygCryptoBps, cfg.PaygCryptoBps
+	if !newTerms {
+		if usdcSpendCredits <= 0 {
+			return nil
 		}
-	} else {
-		rateBps = routedBps
-		// DefaultRoutedMarginBps and RoutedMarginBpsByModel are gross margin
-		// estimates at list price (global_multiplier_ppm = 1_000_000).
-		marginBps := cfg.DefaultRoutedMarginBps
-		if mb, ok := cfg.RoutedMarginBpsByModel[normalizedModel]; ok && mb >= 0 {
-			marginBps = mb
-		} else if mb, ok := cfg.RoutedMarginBpsByModel[model]; ok && mb >= 0 {
-			marginBps = mb
+		payingCount, err := activePayingReferralsTx(ctx, conn, cfg, referrerID)
+		if err != nil {
+			return err
 		}
-		// Discounted revenue is (1 - d) * list and cost is (1 - m) * list, so
-		// post-discount margin is (m - d) / (1 - d), floored via math/big.
-		// Conservative whenever global_multiplier_ppm >= 1_000_000.
-		if memberDiscountBps != 0 {
-			if memberDiscountBps < 0 || memberDiscountBps >= 10_000 || marginBps <= memberDiscountBps {
-				marginBps = 0
-			} else {
-				marginBps = mulDivInt64(marginBps-memberDiscountBps, 10_000, 10_000-memberDiscountBps)
+		tier, fleetBps, routedBps = tierRatesForCount(cfg, payingCount)
+	} else if cardSpendCredits > 0 && cfg.PaygCardBps > 0 {
+		cardSpend, err := cardCommissionableTx(ctx, conn, accountID, cardSpendCredits)
+		if err != nil {
+			return err
+		}
+		margin := affiliateNetMargin(cfg, sourceType, model, normalizedModel, cardSpend, totalGrossCredits, providerCredits, memberDiscountBps)
+		commission := min(mulDivInt64(cardSpend, cfg.PaygCardBps, 10_000), mulDivInt64(margin, cfg.MaxNetMarginShareBps, 10_000))
+		if commission > 0 {
+			if err := accrueCardUsageCommissionTx(ctx, conn, cfg, referrerID, accountID, cardSpend, commission, now); err != nil {
+				return err
+			}
+			if err := startAffiliatePaygTermTx(ctx, conn, accountID, now); err != nil {
+				return err
 			}
 		}
-		netMarginCredits = mulDivInt64(usdcSpendCredits, marginBps, 10_000)
 	}
+
+	rateBps := routedBps
+	if sourceType == "fleet" {
+		rateBps = fleetBps
+	}
+	netMarginCredits := affiliateNetMargin(cfg, sourceType, model, normalizedModel, usdcSpendCredits, totalGrossCredits, providerCredits, memberDiscountBps)
 
 	rawCommission := mulDivInt64(usdcSpendCredits, rateBps, 10_000)
 	capCommission := mulDivInt64(netMarginCredits, cfg.MaxNetMarginShareBps, 10_000)
@@ -1405,7 +1523,35 @@ ON CONFLICT(source_ref_id) DO NOTHING`,
 	if err != nil {
 		return fmt.Errorf("affiliate: insert ledger commission: %w", err)
 	}
+	if newTerms {
+		return startAffiliatePaygTermTx(ctx, conn, accountID, now)
+	}
 	return nil
+}
+
+// affiliateNetMargin estimates the operator margin on spendCredits of a charge.
+func affiliateNetMargin(cfg config.AffiliateConfig, sourceType, model, normalizedModel string, spendCredits, totalGrossCredits, providerCredits, memberDiscountBps int64) int64 {
+	if sourceType == "fleet" {
+		return mulDivInt64(spendCredits, max(totalGrossCredits-providerCredits, 0), totalGrossCredits)
+	}
+	// DefaultRoutedMarginBps and RoutedMarginBpsByModel are gross margin
+	// estimates at list price (global_multiplier_ppm = 1_000_000).
+	marginBps := cfg.DefaultRoutedMarginBps
+	if mb, ok := cfg.RoutedMarginBpsByModel[normalizedModel]; ok && mb >= 0 {
+		marginBps = mb
+	} else if mb, ok := cfg.RoutedMarginBpsByModel[model]; ok && mb >= 0 {
+		marginBps = mb
+	}
+	// Discounted revenue is (1 - d) * list and cost is (1 - m) * list, so
+	// post-discount margin is (m - d) / (1 - d), floored via math/big.
+	// Conservative whenever global_multiplier_ppm >= 1_000_000.
+	if memberDiscountBps != 0 {
+		if memberDiscountBps < 0 || memberDiscountBps >= 10_000 || marginBps <= memberDiscountBps {
+			return 0
+		}
+		marginBps = mulDivInt64(marginBps-memberDiscountBps, 10_000, 10_000-memberDiscountBps)
+	}
+	return mulDivInt64(spendCredits, marginBps, 10_000)
 }
 
 // MatureAffiliateCommissions promotes commissions whose settlement hold window has
@@ -1438,8 +1584,9 @@ UPDATE affiliate_ledger
 			return fmt.Errorf("affiliate: mature commissions: %w", err)
 		}
 		n, _ := res.RowsAffected()
-		matured = n
-		return nil
+		unlimited, err := settleAffiliateCommissionsTx(ctx, conn, s.AffiliateConfig(), now.UTC())
+		matured = n + unlimited
+		return err
 	})
 	return matured, err
 }
@@ -1497,16 +1644,23 @@ func (s *Store) LookupProviderHardwareClass(ctx context.Context, providerID stri
 
 func consumeAvailableCommissionsTx(ctx context.Context, conn *sql.Conn, accountID string, amountCredits int64, targetStatus, settlementRef string, now time.Time) (int64, []affiliateLedgerAlloc, error) {
 	rows, err := conn.QueryContext(ctx, `
-SELECT id, commission_credits, settled_credits
+SELECT 'affiliate_ledger' AS src, id, commission_credits, settled_credits
   FROM affiliate_ledger
- WHERE referrer_account_id = ?
+ WHERE referrer_account_id = ?1
    AND status = 'available'
    AND settled_credits < commission_credits
- ORDER BY id ASC`, accountID)
+UNION ALL
+SELECT 'affiliate_commission_ledger', id, commission_credits, settled_credits
+  FROM affiliate_commission_ledger
+ WHERE referrer_account_id = ?1
+   AND status = 'available'
+   AND settled_credits < commission_credits
+ ORDER BY 1, 2`, accountID)
 	if err != nil {
 		return 0, nil, fmt.Errorf("affiliate: select available rows: %w", err)
 	}
 	type availRow struct {
+		table      string // one of the two literals selected above
 		id         int64
 		commission int64
 		settled    int64
@@ -1515,7 +1669,7 @@ SELECT id, commission_credits, settled_credits
 	var totalAvail int64
 	for rows.Next() {
 		var r availRow
-		if err := rows.Scan(&r.id, &r.commission, &r.settled); err != nil {
+		if err := rows.Scan(&r.table, &r.id, &r.commission, &r.settled); err != nil {
 			_ = rows.Close()
 			return 0, nil, err
 		}
@@ -1552,7 +1706,7 @@ SELECT id, commission_credits, settled_credits
 			settledAt = stamp
 		}
 		if _, err := conn.ExecContext(ctx, `
-UPDATE affiliate_ledger
+UPDATE `+r.table+`
    SET settled_credits = ?,
        status = ?,
        settled_at_utc = COALESCE(settled_at_utc, ?),
@@ -1586,6 +1740,13 @@ func (s *Store) ConvertAffiliateToCredit(ctx context.Context, accountID string, 
 		convID, err := generateRandomID("conv_")
 		if err != nil {
 			return fmt.Errorf("affiliate: conversion id: %w", err)
+		}
+		// Cancel commission on returned payments before any of it is converted.
+		if err := reverseAffiliateCommissionsTx(ctx, conn, now.UTC()); err != nil {
+			return err
+		}
+		if err := collectAffiliateDebtTx(ctx, conn, accountID, now.UTC()); err != nil {
+			return err
 		}
 		used, _, err := consumeAvailableCommissionsTx(ctx, conn, accountID, amountCredits, "converted", convID, now)
 		if err != nil {
@@ -1647,7 +1808,7 @@ SELECT account_id, code, is_vanity, created_at_utc, updated_at_utc
 	return prof, true, nil
 }
 
-func loadAffiliateDashboard(ctx context.Context, q allowanceDB, cfg config.AffiliateConfig, prof AffiliateProfile, accountID string, limit int) (AffiliateDashboard, error) {
+func loadAffiliateDashboard(ctx context.Context, q allowanceDB, cfg config.AffiliateConfig, prof AffiliateProfile, accountID string, limit int, now time.Time) (AffiliateDashboard, error) {
 	paying, err := activePayingReferralsTx(ctx, q, cfg, accountID)
 	if err != nil {
 		return AffiliateDashboard{}, err
@@ -1662,15 +1823,14 @@ func loadAffiliateDashboard(ctx context.Context, q allowanceDB, cfg config.Affil
 		return AffiliateDashboard{}, fmt.Errorf("affiliate: signups count: %w", err)
 	}
 
-	var pending, available, converted, withdrawn, lifetime int64
+	var pending, available, converted, lifetime int64
 	if err := q.QueryRowContext(ctx, `
 SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN commission_credits ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN status = 'available' THEN commission_credits - settled_credits ELSE 0 END), 0),
        COALESCE((SELECT SUM(commission_credits) FROM affiliate_credit_conversions WHERE account_id = ?1), 0),
-       0,
        COALESCE(SUM(CASE WHEN status <> 'void' THEN commission_credits ELSE 0 END), 0)
   FROM affiliate_ledger
- WHERE referrer_account_id = ?1`, accountID).Scan(&pending, &available, &converted, &withdrawn, &lifetime); err != nil {
+ WHERE referrer_account_id = ?1`, accountID).Scan(&pending, &available, &converted, &lifetime); err != nil {
 		return AffiliateDashboard{}, fmt.Errorf("affiliate: commission summary: %w", err)
 	}
 
@@ -1735,6 +1895,36 @@ SELECT id, commission_credits, promo_credits_granted, created_at_utc
 	}
 	_ = crows.Close()
 
+	unlimited, err := loadAffiliateCommissionSummary(ctx, q, accountID, limit)
+	if err != nil {
+		return AffiliateDashboard{}, err
+	}
+	pending += unlimited.pending
+	available += unlimited.available
+	lifetime += unlimited.earned
+
+	canClaim, namesLeft := paying >= cfg.PartnerMinPayingReferrals, 0
+	if newTermsStarted(cfg, now) {
+		partner, err := hasRow(ctx, q, "affiliate partner", `SELECT EXISTS(SELECT 1 FROM partners WHERE account_id = ?)`, accountID)
+		if err != nil {
+			return AffiliateDashboard{}, err
+		}
+		if !partner {
+			if namesLeft, err = customNamesLeftQ(ctx, q, accountID); err != nil {
+				return AffiliateDashboard{}, err
+			}
+		}
+		canClaim = namesLeft > 0
+	}
+	withdrawn, prepared, payouts, err := loadAffiliatePayoutsQ(ctx, q, accountID)
+	if err != nil {
+		return AffiliateDashboard{}, err
+	}
+	gifts, err := loadBuyerGiftSummary(ctx, q, cfg, accountID, now)
+	if err != nil {
+		return AffiliateDashboard{}, err
+	}
+
 	shareBase := strings.TrimRight(cfg.PublicBaseURL, "/")
 	convertPreview := available + mulDivInt64(available, cfg.CreditConversionBonusBps, 10_000)
 	return AffiliateDashboard{
@@ -1749,10 +1939,13 @@ SELECT id, commission_credits, promo_credits_granted, created_at_utc
 		FirstDepositBonusBps:     cfg.FirstDepositBonusBps,
 		FirstDepositBonusCap:     cfg.FirstDepositBonusCap,
 		CreditConversionBonusBps: cfg.CreditConversionBonusBps,
-		MinWithdrawalCredits:     cfg.MinWithdrawalCredits,
+		MinWithdrawalCredits:     affiliateMinPayout(cfg, now),
+		PreparedPayoutCredits:    prepared,
+		Payouts:                  payouts,
 		SettlementHoldDays:       cfg.SettlementHoldDays,
 		PartnerThreshold:         cfg.PartnerMinPayingReferrals,
-		CanClaimVanity:           paying >= cfg.PartnerMinPayingReferrals,
+		CanClaimVanity:           canClaim,
+		CustomNamesLeft:          namesLeft,
 		Clicks:                   clicks,
 		Signups:                  signups,
 		ActivePayingReferrals:    paying,
@@ -1764,6 +1957,14 @@ SELECT id, commission_credits, promo_credits_granted, created_at_utc
 		ConvertPreviewCredits:    convertPreview,
 		AttributedByCode:         attrCode,
 		Ledger:                   ledger,
+		PaygCryptoBps:            cfg.PaygCryptoBps,
+		PaygCardBps:              cfg.PaygCardBps,
+		NewTermsSinceUTC:         cfg.NewTermsSinceUTC,
+		UnlimitedBps:             cfg.UnlimitedBps,
+		NewTermsMonths:           cfg.NewTermsMonths,
+		CardHoldDays:             cfg.CardHoldDays,
+		CommissionLedger:         unlimited.entries,
+		BuyerGifts:               gifts,
 		Conversions:              conversions,
 	}, nil
 }
@@ -1784,7 +1985,7 @@ func (s *Store) GetAffiliateDashboard(ctx context.Context, accountID string, git
 	}
 
 	if prof, found, err := loadAffiliateProfile(ctx, s.db, accountID); err == nil && found && accountGitHubMatches(ctx, s.db, accountID, githubUserID) {
-		return loadAffiliateDashboard(ctx, s.db, cfg, prof, accountID, limit)
+		return loadAffiliateDashboard(ctx, s.db, cfg, prof, accountID, limit, utcNow(now))
 	}
 
 	var out AffiliateDashboard
@@ -1796,7 +1997,7 @@ func (s *Store) GetAffiliateDashboard(ctx context.Context, accountID string, git
 		if err != nil {
 			return err
 		}
-		out, err = loadAffiliateDashboard(ctx, conn, cfg, prof, accountID, limit)
+		out, err = loadAffiliateDashboard(ctx, conn, cfg, prof, accountID, limit, utcNow(now))
 		return err
 	})
 	return out, err
@@ -2021,7 +2222,7 @@ func (s *Store) NodeEarnings(ctx context.Context, providerIDs []string) (readyCr
 	return nodeEarningsForProvidersTx(ctx, s.db, "", providerIDs)
 }
 
-func loadAccountPayoutSummary(ctx context.Context, q allowanceDB, cfg config.AffiliateConfig, accountID string, eligibleProviderIDs, hardwareClasses []string) (AccountPayoutSummary, error) {
+func loadAccountPayoutSummary(ctx context.Context, q allowanceDB, cfg config.AffiliateConfig, accountID string, eligibleProviderIDs, hardwareClasses []string, now time.Time) (AccountPayoutSummary, error) {
 	nodeReady, nodePending, err := nodeEarningsForProvidersTx(ctx, q, accountID, eligibleProviderIDs)
 	if err != nil {
 		return AccountPayoutSummary{}, err
@@ -2030,8 +2231,9 @@ func loadAccountPayoutSummary(ctx context.Context, q allowanceDB, cfg config.Aff
 	if err := q.QueryRowContext(ctx, `
 SELECT COALESCE(SUM(CASE WHEN status = 'available' THEN commission_credits - settled_credits ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN status = 'pending' THEN commission_credits ELSE 0 END), 0)
-  FROM affiliate_ledger
- WHERE referrer_account_id = ?`, accountID).Scan(&affAvail, &affPending); err != nil {
+  FROM (SELECT status, commission_credits, settled_credits FROM affiliate_ledger WHERE referrer_account_id = ?1
+        UNION ALL
+        SELECT status, commission_credits, settled_credits FROM affiliate_commission_ledger WHERE referrer_account_id = ?1)`, accountID).Scan(&affAvail, &affPending); err != nil {
 		return AccountPayoutSummary{}, fmt.Errorf("payout: affiliate balance: %w", err)
 	}
 	wallet, err := accountPayoutWalletTx(ctx, q, accountID)
@@ -2041,7 +2243,7 @@ SELECT COALESCE(SUM(CASE WHEN status = 'available' THEN commission_credits - set
 
 	nodeEligible := len(eligibleProviderIDs) > 0
 	affEligible := affAvail > 0 || affPending > 0
-	minW := cfg.MinWithdrawalCredits
+	minW := affiliateMinPayout(cfg, now)
 	if nodeEligible && nodeReady > 0 {
 		minW = NodeMinWithdrawalCredits
 	}
@@ -2063,6 +2265,7 @@ SELECT COALESCE(SUM(CASE WHEN status = 'available' THEN commission_credits - set
 		AffiliatePendingCredits:   affPending,
 		TotalWithdrawableCredits:  nodeReady + affAvail,
 		MinWithdrawalCredits:      minW,
+		AffiliateMonthlyPayouts:   newTermsStarted(cfg, now),
 		BoundWallet:               wallet,
 		RecentWithdrawals:         []string{},
 		SpendOrder:                []string{"credit", "allowance", "usdc"},
@@ -2082,7 +2285,7 @@ func (s *Store) GetAccountPayoutSummary(ctx context.Context, accountID string, g
 	}
 
 	if accountGitHubMatches(ctx, s.db, accountID, githubUserID) {
-		return loadAccountPayoutSummary(ctx, s.db, cfg, accountID, eligibleProviderIDs, hardwareClasses)
+		return loadAccountPayoutSummary(ctx, s.db, cfg, accountID, eligibleProviderIDs, hardwareClasses, now)
 	}
 
 	var out AccountPayoutSummary
@@ -2091,7 +2294,7 @@ func (s *Store) GetAccountPayoutSummary(ctx context.Context, accountID string, g
 			return err
 		}
 		var loadErr error
-		out, loadErr = loadAccountPayoutSummary(ctx, conn, cfg, accountID, eligibleProviderIDs, hardwareClasses)
+		out, loadErr = loadAccountPayoutSummary(ctx, conn, cfg, accountID, eligibleProviderIDs, hardwareClasses, now)
 		return loadErr
 	})
 	return out, err

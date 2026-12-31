@@ -24,15 +24,25 @@ const (
 
 // PaymentEvent is one non-PII payment returned by /internal/billing/recent-payment-events.
 type PaymentEvent struct {
-	EventID       string `json:"event_id"`
-	Kind          string `json:"kind"`
-	AccountID     string `json:"account_id"`
-	Rail          string `json:"rail"`
-	AmountCredits int64  `json:"amount_credits"`
-	Tier          string `json:"tier,omitempty"`
-	EventType     string `json:"event_type,omitempty"`
-	Reference     string `json:"reference"`
-	OccurredAtUTC string `json:"occurred_at_utc"`
+	EventID       string     `json:"event_id"`
+	Kind          string     `json:"kind"`
+	AccountID     string     `json:"account_id"`
+	Rail          string     `json:"rail"`
+	AmountCredits int64      `json:"amount_credits"`
+	Tier          string     `json:"tier,omitempty"`
+	EventType     string     `json:"event_type,omitempty"`
+	Reference     string     `json:"reference"`
+	OccurredAtUTC string     `json:"occurred_at_utc"`
+	GiftOffer     *GiftOffer `json:"gift_offer,omitempty"`
+}
+
+// GiftOffer is the gift the buyer in a buyer_gift event can still get.
+type GiftOffer struct {
+	Kind         string `json:"kind"`
+	MaxCredits   int64  `json:"max_credits"`
+	CryptoBps    int64  `json:"crypto_bps"`
+	CardBps      int64  `json:"card_bps"`
+	ExpiresAtUTC string `json:"expires_at_utc"`
 }
 
 // paymentEmailRender returns the email for one event, or ok=false to skip it.

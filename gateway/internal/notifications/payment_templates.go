@@ -37,6 +37,8 @@ func paymentMethodLabel(rail string) string {
 		return "Malibu balance"
 	case "wallet":
 		return "Alipay or WeChat Pay"
+	case "gift":
+		return "No charge"
 	default:
 		return "Card"
 	}
@@ -68,9 +70,30 @@ func sanitizeHeaderText(s string) string {
 	return strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
 }
 
+// giftOfferText says how to get the second gift, or "" when there is none.
+func giftOfferText(o *GiftOffer) string {
+	if o == nil || o.MaxCredits <= 0 {
+		return ""
+	}
+	until := ""
+	if ts, err := time.Parse(time.RFC3339, o.ExpiresAtUTC); err == nil {
+		until = " by " + ts.UTC().Format("January 2, 2006")
+	}
+	upTo := FormatPaymentAmountUSD(o.MaxCredits)
+	pct := func(bps int64) string { return strings.TrimSuffix(fmt.Sprintf("%.1f", float64(bps)/100), ".0") + "%" }
+	switch {
+	case o.Kind == "unlimited":
+		return fmt.Sprintf("You can get $%s more: pay for your first full month of Malibu Unlimited%s.", upTo, until)
+	case o.CryptoBps > 0 && o.CardBps > 0:
+		return fmt.Sprintf("You can get up to $%s more: make your first top-up%s and we add %s if you pay with crypto, or %s by card.", upTo, until, pct(o.CryptoBps), pct(o.CardBps))
+	default:
+		return fmt.Sprintf("You can get up to $%s more with your first top-up%s.", upTo, until)
+	}
+}
+
 type paymentEmailSpec struct {
-	subject, preview, headline, subhead, item, amount, method, dateUTC, ref, ctaLabel, ctaURL, stripHTML, stripText string
-	showUses                                                                                                        bool
+	subject, preview, headline, subhead, item, amount, method, dateUTC, ref, ctaLabel, ctaURL, stripHTML, stripText, footer string
+	showUses                                                                                                                bool
 }
 
 const (
@@ -94,7 +117,7 @@ func RenderPaymentEmail(ev PaymentEvent) (template, subject, htmlBody, textBody 
 	if ref == "" {
 		ref = sanitizeHeaderText(ev.EventID)
 	}
-	sp := paymentEmailSpec{dateUTC: dateUTC, ref: ref, method: paymentMethodLabel(ev.Rail), amount: "$" + amount, stripHTML: balanceStripHTML, stripText: balanceStripText}
+	sp := paymentEmailSpec{dateUTC: dateUTC, ref: ref, method: paymentMethodLabel(ev.Rail), amount: "$" + amount, stripHTML: balanceStripHTML, stripText: balanceStripText, footer: "payment confirmation"}
 
 	switch ev.Kind {
 	case "prepaid_topup":
@@ -143,6 +166,20 @@ func RenderPaymentEmail(ev PaymentEvent) (template, subject, htmlBody, textBody 
 		sp.ctaLabel, sp.ctaURL = "Copy your agent setup prompt", "https://malibu.tech/unlimited/#setup"
 		sp.stripHTML = `<p style="margin:0;font-size:13px;color:#143A45"><strong>Need an API key first?</strong> Open <a href="https://malibu.tech/console/keys" style="color:#F76B57;font-weight:700;text-decoration:none">Console &rarr; API Keys</a>.</p>`
 		sp.stripText = "Need an API key first? Open Console -> API Keys: https://malibu.tech/console/keys"
+	case "buyer_gift":
+		template = storage.EmailTemplateBuyerGift
+		sp.subject = fmt.Sprintf("You got $%s in Malibu credit", amount)
+		sp.preview = fmt.Sprintf("$%s in credit was added to your account because you joined through a friend's link.", amount)
+		sp.headline = fmt.Sprintf("$%s in credit is yours.", amount)
+		sp.subhead = "You joined through a friend's link, so we added this gift to your account. Malibu uses it before your paid balance."
+		sp.item, sp.footer, sp.ctaLabel, sp.ctaURL = "Welcome gift", "welcome gift", "Open Malibu", "https://malibu.tech/console/chat"
+		if more := giftOfferText(ev.GiftOffer); more != "" {
+			sp.subhead += " " + more
+			sp.ctaLabel, sp.ctaURL = "Add balance", "https://malibu.tech/console/balance"
+			if ev.GiftOffer.Kind == "unlimited" {
+				sp.ctaLabel, sp.ctaURL = "See Unlimited", "https://malibu.tech/unlimited/"
+			}
+		}
 	default:
 		return "", "", "", "", false
 	}
@@ -156,20 +193,20 @@ func RenderPaymentEmail(ev PaymentEvent) (template, subject, htmlBody, textBody 
 	row := func(k, v, style string) string {
 		return fmt.Sprintf(`<tr><td style="color:#8FB3BE;padding:2px 0">%s</td><td align="right" style="%s">%s</td></tr>`, k, style, esc(v))
 	}
-	htmlBody = fmt.Sprintf(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title></head><body style="margin:0;padding:0;background:#F3F6F8;font-family:'Hanken Grotesk',sans-serif"><div style="display:none;max-height:0;overflow:hidden;opacity:0">%s</div><table role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="background:#F3F6F8"><tr><td align="center" style="padding:32px 16px"><table role="presentation" width="560" cellspacing="0" cellpadding="0" style="width:100%%;max-width:560px;background:#143A45;border-radius:16px;overflow:hidden"><tr><td style="padding:32px 32px 24px"><table role="presentation" cellspacing="0" cellpadding="0" style="margin-bottom:24px"><tr><td style="padding-right:10px"><img src="https://malibu.tech/logo-mark-white.png" width="26" height="26" alt="Malibu" style="display:block;border:0"></td><td style="font-size:20px;font-weight:700;color:#FAFBFF">Malibu<span style="display:inline-block;width:5px;height:5px;background:#F76B57;margin-left:2px"></span></td></tr></table><h1 style="margin:0 0 10px;font-size:28px;line-height:1.2;font-weight:700;color:#FAFBFF">%s</h1><p style="margin:0 0 22px;font-size:15px;line-height:1.55;color:#B8D0D8">%s</p><table role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="background:#0C262E;border:1px solid #225362;border-radius:10px;margin-bottom:24px"><tr><td style="padding:16px 18px"><table role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="font-size:13px;line-height:1.55">%s%s%s%s%s</table></td></tr></table>%s<table role="presentation" cellspacing="0" cellpadding="0"><tr><td style="background:#F76B57;border-radius:10px"><a href="%s" style="display:inline-block;padding:13px 22px;font-size:14px;font-weight:700;color:#FAFBFF;text-decoration:none">%s &rarr;</a></td></tr></table></td></tr><tr><td style="background:#FAFBFF;padding:18px 32px;border-top:1px solid #E2E8F0">%s</td></tr></table><p style="padding:18px 8px 0;text-align:center;font-size:12px;color:#64748B">Malibu &middot; Payment confirmation &middot; Reply to this email if you need help.</p></td></tr></table></body></html>`,
+	htmlBody = fmt.Sprintf(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title></head><body style="margin:0;padding:0;background:#F3F6F8;font-family:'Hanken Grotesk',sans-serif"><div style="display:none;max-height:0;overflow:hidden;opacity:0">%s</div><table role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="background:#F3F6F8"><tr><td align="center" style="padding:32px 16px"><table role="presentation" width="560" cellspacing="0" cellpadding="0" style="width:100%%;max-width:560px;background:#143A45;border-radius:16px;overflow:hidden"><tr><td style="padding:32px 32px 24px"><table role="presentation" cellspacing="0" cellpadding="0" style="margin-bottom:24px"><tr><td style="padding-right:10px"><img src="https://malibu.tech/logo-mark-white.png" width="26" height="26" alt="Malibu" style="display:block;border:0"></td><td style="font-size:20px;font-weight:700;color:#FAFBFF">Malibu<span style="display:inline-block;width:5px;height:5px;background:#F76B57;margin-left:2px"></span></td></tr></table><h1 style="margin:0 0 10px;font-size:28px;line-height:1.2;font-weight:700;color:#FAFBFF">%s</h1><p style="margin:0 0 22px;font-size:15px;line-height:1.55;color:#B8D0D8">%s</p><table role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="background:#0C262E;border:1px solid #225362;border-radius:10px;margin-bottom:24px"><tr><td style="padding:16px 18px"><table role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="font-size:13px;line-height:1.55">%s%s%s%s%s</table></td></tr></table>%s<table role="presentation" cellspacing="0" cellpadding="0"><tr><td style="background:#F76B57;border-radius:10px"><a href="%s" style="display:inline-block;padding:13px 22px;font-size:14px;font-weight:700;color:#FAFBFF;text-decoration:none">%s &rarr;</a></td></tr></table></td></tr><tr><td style="background:#FAFBFF;padding:18px 32px;border-top:1px solid #E2E8F0">%s</td></tr></table><p style="padding:18px 8px 0;text-align:center;font-size:12px;color:#64748B">Malibu &middot; %s &middot; Reply to this email if you need help.</p></td></tr></table></body></html>`,
 		esc(sp.subject), esc(sp.preview), esc(sp.headline), esc(sp.subhead),
 		row("Item", sp.item, "color:#FAFBFF;font-weight:600;padding:2px 0;"),
 		row("Amount", sp.amount, "color:#FAFBFF;font-weight:600;padding:2px 0;"),
 		row("Payment method", sp.method, "color:#FAFBFF;padding:2px 0;"),
 		row("Date", sp.dateUTC, "color:#FAFBFF;padding:2px 0;"),
 		row("Reference", sp.ref, "font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:12px;color:#4BBBD0;padding:2px 0;"),
-		uses, esc(sp.ctaURL), esc(sp.ctaLabel), sp.stripHTML)
+		uses, esc(sp.ctaURL), esc(sp.ctaLabel), sp.stripHTML, esc(strings.ToUpper(sp.footer[:1])+sp.footer[1:]))
 
 	usesTxt := ""
 	if sp.showUses {
 		usesTxt = usesBlockText
 	}
-	textBody = fmt.Sprintf("%s\n\n%s\n\nOrder summary\nItem: %s\nAmount: %s\nPayment method: %s\nDate: %s\nReference: %s\n%s\n%s: %s\n\n%s\n\nMalibu payment confirmation. Reply to this email if you need help.\n",
-		sp.headline, sp.subhead, sp.item, sp.amount, sp.method, sp.dateUTC, sp.ref, usesTxt, sp.ctaLabel, sp.ctaURL, sp.stripText)
+	textBody = fmt.Sprintf("%s\n\n%s\n\nOrder summary\nItem: %s\nAmount: %s\nPayment method: %s\nDate: %s\nReference: %s\n%s\n%s: %s\n\n%s\n\nMalibu %s. Reply to this email if you need help.\n",
+		sp.headline, sp.subhead, sp.item, sp.amount, sp.method, sp.dateUTC, sp.ref, usesTxt, sp.ctaLabel, sp.ctaURL, sp.stripText, sp.footer)
 	return template, subject, htmlBody, textBody, true
 }

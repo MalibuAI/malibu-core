@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.6
+**Version:** 0.3.7
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -159,6 +159,11 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   signups and Unlimited checkout, and MUST NOT be issued to or claimed by
   another account. Codes of that shape cannot be claimed as custom codes, except
   by the account that already holds them (v0.3.4).
+- Before `affiliate.new_terms_since_utc` an account needs Partner tier to claim a
+  custom code. From then on every account MAY claim one. An account can hold 3
+  custom codes; replaced ones MUST keep crediting it, MUST NOT be claimed by
+  others, and can be used again. Names that look official are refused. A partner
+  account keeps its operator-set code.
 - Public referral click tracking (`POST /v1/affiliate/click`) MUST be rate
   limited per client IP at the gateway.
 - Commissions accrue strictly on paid USDC spend (`paid_spend_credits > 0`) and
@@ -170,6 +175,41 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
 - Accrued commissions enter a 7-day `pending` hold before maturing to
   `available`, during which newly detected shared-wallet self-referrals void the
   pending rows. Negative conversion amounts MUST fail closed with `400`.
+- The limited-term program is off unless `affiliate.new_terms_since_utc` is set.
+  It applies only to accounts referred at or after that time; earlier referrals
+  and referrers with a partner record keep their existing terms. It pays for
+  `new_terms_months` (default 12):
+  - PAYG usage earns `payg_crypto_bps` on its crypto-funded part and
+    `payg_card_bps` on its card-funded part, both under the same net-margin cap.
+    The term starts with the first commissioned usage.
+  - Every paid Unlimited fee earns `unlimited_bps`, by card or from the balance.
+    The term starts with the first full payment. Each month of an annual invoice
+    earns when that month starts. Trials and operator grants earn nothing.
+  - Each term MUST start within `new_terms_months` of the referral.
+- Card-funded and Unlimited commission stays `pending` for `card_hold_days`
+  (default 30). A refund, dispute, or revocation of an Unlimited fee cancels its
+  commission. A refund or dispute of a card deposit cancels commission on the
+  returned amount that was already spent, newest usage first. A part already
+  converted is owed back and MUST be taken from later commission first. These
+  rows MUST NOT count as crypto-funded PAYG spend.
+- An account on the limited-term program gets up to two buyer gifts as
+  non-withdrawable credit: `buyer_unlimited_gift_credits` on its first paid
+  Unlimited fee (never a trial, seat upgrade, or operator grant), and a share of
+  its first top-up (`first_deposit_bonus_bps` by crypto, `buyer_card_topup_bps`
+  by card). Each is given once, in either order. Both share
+  `first_deposit_bonus_cap_credits`, and the second purchase MUST come within
+  `buyer_gift_window_days` (default 30) of the first. A top-up with a promo code
+  gets no gift, and an account sharing a card with one that already got a gift
+  MUST NOT get the same gift.
+- When the purchase behind a gift is refunded or disputed, its unused credit is
+  removed. Used credit of a top-up gift is charged to the paid balance, then
+  owed, once the refund or lost dispute is final. Used credit of an Unlimited
+  gift is reported as `buyer_gifts.used_credits` so the refund can be reduced by
+  it. A won dispute gives a top-up gift back.
+- `GET /v1/affiliate/gifts` tells a buyer which gifts it got and can still get.
+  The first gift sends one email that also names the other gift and its last day;
+  the second gift sends none. Staff read the same data, with the used amount to
+  take off a refund, at `GET /admin/affiliate/payouts/gifts?account_id=`.
 
 ### SPEC-053-R004 - Account payout wallet binding (EIP-712)
 
@@ -356,6 +396,31 @@ shared-`PayTo` `wallet`-mode intents (`POST /v1/balance/deposit-intent` with
     `below_min_deposit` rows in `prepaid_base_hd_rejected_txs` when
     `min_deposit_credits` is lowered (`ReevaluableBaseHDRejectedTxHashes`), pruning
     settled rows inside `CreditBaseHDDeposit`.
+
+### SPEC-053-R008 - Monthly affiliate payouts sent by hand
+
+From `affiliate.new_terms_since_utc` on, staff pay affiliate commission in Base
+USDC once per UTC month. The coordinator keeps the books and never sends money;
+`POST /v1/payout/withdraw` stays closed.
+
+- **Who:** accounts with at least `min_payout_credits` (default 50 USDC) of
+  available commission after anything they owe back, a bound payout wallet, and
+  no active freeze. An account gets at most one payout per month.
+- **Operator API** (`/admin/affiliate/payouts`, operator key): `GET` lists the
+  accounts to pay, those waiting and why, and the prepared and closed payouts.
+  `POST` prepares a payout, `POST .../{id}/paid` closes it with its transfer,
+  and `POST .../{id}/cancel` undoes one that was never sent.
+- **Prepare** MUST take the whole available commission, rounded down to a cent,
+  out of the available balance in one transaction, so it cannot also be converted
+  to credit. The amount and wallet of a payout MUST NOT change afterwards.
+- **Paid** MUST be recorded only after at least 2 Base RPC endpoints agree on a
+  confirmed USDC transfer of the exact amount from the given address to the
+  wallet. A transfer pays a wallet only once. If it cannot be checked, nothing
+  is recorded.
+- **Cancel** gives the amount back to the available balance, less commission
+  that was returned in the meantime.
+- Commission returned after it was paid out is owed and taken from later
+  commission. A prepared payout blocks closing the account.
 
 ### Partner applications (v0.3.5)
 

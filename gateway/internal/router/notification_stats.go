@@ -32,6 +32,7 @@ var (
 		storage.EmailTemplatePaymentAutoRechargeConfirmed,
 		storage.EmailTemplatePaymentPlanConfirmed,
 		storage.EmailTemplatePaymentUnlimitedConfirmed,
+		storage.EmailTemplateBuyerGift,
 		storage.EmailTemplatePlanNonRenewal,
 		storage.EmailTemplatePassNonstop,
 	}

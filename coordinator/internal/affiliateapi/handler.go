@@ -157,6 +157,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handleDashboard(w, r, accountID, ghID)
 		case route == "claim-code" && r.Method == http.MethodPost:
 			h.handleClaimCode(w, r, accountID, ghID)
+		case route == "gifts" && r.Method == http.MethodGet:
+			gifts, err := h.deps.Store.BuyerGiftsFor(r.Context(), accountID, h.deps.Now())
+			if err != nil {
+				h.deps.Logger.Warn().Err(err).Msg("buyer gifts failed")
+				writeError(w, http.StatusServiceUnavailable, "server_error", "gifts_unavailable", "Gifts unavailable")
+				return
+			}
+			writeJSON(w, http.StatusOK, gifts)
 		case route == "convert-to-credit" && r.Method == http.MethodPost:
 			h.handleConvertToCredit(w, r, accountID)
 		case route == "program/me" && r.Method == http.MethodGet:
@@ -372,6 +380,7 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request, accoun
 		"settlement_hold_days":         dash.SettlementHoldDays,
 		"partner_threshold":            dash.PartnerThreshold,
 		"can_claim_vanity":             dash.CanClaimVanity,
+		"custom_names_left":            dash.CustomNamesLeft,
 		"clicks":                       dash.Clicks,
 		"signups":                      dash.Signups,
 		"active_paying_referrals":      dash.ActivePayingReferrals,
@@ -383,11 +392,21 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request, accoun
 		"converted_usdc":               formatUSDC(dash.ConvertedCredits),
 		"withdrawn_credits":            dash.WithdrawnCredits,
 		"withdrawn_usdc":               formatUSDC(dash.WithdrawnCredits),
+		"prepared_payout_usdc":         formatUSDC(dash.PreparedPayoutCredits),
+		"payouts":                      dash.Payouts,
 		"lifetime_earned_credits":      dash.LifetimeEarnedCredits,
 		"lifetime_earned_usdc":         formatUSDC(dash.LifetimeEarnedCredits),
 		"convert_preview_usdc":         formatUSDC(dash.ConvertPreviewCredits),
 		"attributed_by_code":           dash.AttributedByCode,
 		"ledger":                       dash.Ledger,
+		"payg_crypto_bps":              dash.PaygCryptoBps,
+		"payg_card_bps":                dash.PaygCardBps,
+		"new_terms_since_utc":          dash.NewTermsSinceUTC,
+		"unlimited_bps":                dash.UnlimitedBps,
+		"new_terms_months":             dash.NewTermsMonths,
+		"card_hold_days":               dash.CardHoldDays,
+		"commission_ledger":            dash.CommissionLedger,
+		"buyer_gifts":                  dash.BuyerGifts,
 		"conversions":                  dash.Conversions,
 	})
 }
@@ -408,8 +427,12 @@ func (h *Handler) handleClaimCode(w http.ResponseWriter, r *http.Request, accoun
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_referral_code", err.Error())
 	case errors.Is(err, billing.ErrAffiliatePartnerRequired):
 		writeError(w, http.StatusForbidden, "invalid_request_error", "partner_required", "Reach Partner tier (5 active paying referrals) to unlock custom vanity links")
+	case errors.Is(err, billing.ErrAffiliateNameReserved):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "custom_name_reserved", "That link name is reserved. Try another one")
+	case errors.Is(err, billing.ErrAffiliateNameLimit):
+		writeError(w, http.StatusConflict, "invalid_request_error", "custom_name_limit", "You have used all your custom link names. You can switch back to any name you had before")
 	case errors.Is(err, billing.ErrAffiliateCodeTaken):
-		writeError(w, http.StatusConflict, "invalid_request_error", "referral_code_taken", "That vanity link is already claimed")
+		writeError(w, http.StatusConflict, "invalid_request_error", "referral_code_taken", "That link name is already taken")
 	case err != nil:
 		h.deps.Logger.Warn().Err(err).Msg("affiliate claim code failed")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "claim_failed", "Could not claim vanity code")
@@ -559,6 +582,7 @@ func (h *Handler) handlePayoutSummary(w http.ResponseWriter, r *http.Request, ac
 		"total_withdrawable_usdc":         formatUSDC(sum.TotalWithdrawableCredits),
 		"min_withdrawal_credits":          sum.MinWithdrawalCredits,
 		"min_withdrawal_usdc":             formatUSDC(sum.MinWithdrawalCredits),
+		"affiliate_monthly_payouts":       sum.AffiliateMonthlyPayouts,
 		"usdc_available":                  formatUSDC(b.USDCAvailable()),
 		"credit_balance":                  formatUSDC(b.PromoAvailable()),
 		"bound_wallet":                    sum.BoundWallet,

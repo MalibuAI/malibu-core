@@ -1,0 +1,260 @@
+package billing
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+func bgSetup(t *testing.T) (*Store, context.Context, time.Time) {
+	t.Helper()
+	s, ctx, now := auSetup(t)
+	cfg := s.AffiliateConfig()
+	cfg.BuyerUnlimitedGiftCredits, cfg.BuyerCardTopupBps = 5_000_000, 500
+	s.SetAffiliateConfig(cfg)
+	auAttr(t, s, "ref", "u1", now)
+	return s, ctx, now
+}
+
+// bgPromo settles at the given time and checks the buyer's granted gift credit.
+func bgPromo(t *testing.T, s *Store, acct string, want int64, at time.Time) {
+	t.Helper()
+	ok(t, e2(s.MatureAffiliateCommissions(context.Background(), at)))
+	b, err := s.PromoBalanceFor(context.Background(), acct)
+	ok(t, err)
+	if b.GrantedCredits != want {
+		t.Fatalf("%s granted %d, want %d", acct, b.GrantedCredits, want)
+	}
+}
+
+func bgSummary(t *testing.T, s *Store, acct string, at time.Time) BuyerGiftSummary {
+	t.Helper()
+	d, err := s.GetAffiliateDashboard(context.Background(), acct, 0, 10, at)
+	ok(t, err)
+	return d.BuyerGifts
+}
+
+func TestBuyerGiftsOffByDefault(t *testing.T) {
+	s, _, now := auSetup(t)
+	auAttr(t, s, "ref", "u1", now)
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), uMn(now, 1))
+	apCard(t, s, "u1", "pi1", 100_000_000, uMn(now, 2))
+	bgPromo(t, s, "u1", 0, uMn(now, 3))
+}
+
+func TestBuyerGiftUnlimitedOnceNotOnTrial(t *testing.T) {
+	s, _, now := bgSetup(t)
+	tr := uInv("i0", "s1", "u1", "p0", now)
+	tr.AmountCents, tr.SubStatus, tr.CheckoutMode, tr.CardFingerprint = UnlimitedTrialFeeCents, "trialing", "trial", "fp_trial_card_01"
+	tr.PeriodEndMs, tr.TrialEndMs = uDy(now, 1).UnixMilli(), uDy(now, 1).UnixMilli()
+	uMint(t, s, tr, now)
+	bgPromo(t, s, "u1", 0, uMn(now, 5))
+	d1 := uDy(now, 1)
+	in := uInv("i1", "s1", "u1", "p1", d1)
+	in.BillingReason = "subscription_cycle"
+	uMint(t, s, in, d1)
+	bgPromo(t, s, "u1", 5_000_000, uMn(d1, 1))
+	d2 := uDy(d1, 30)
+	in = uInv("i2", "s1", "u1", "p2", d2)
+	in.BillingReason = "subscription_cycle"
+	uMint(t, s, in, d2)
+	bgPromo(t, s, "u1", 5_000_000, uMn(d2, 1))
+}
+
+func TestBuyerGiftsShareLimitInEitherOrder(t *testing.T) {
+	// Top-up first: $18 by card leaves $2 for Unlimited.
+	s, _, now := bgSetup(t)
+	apCard(t, s, "u1", "pi1", 360_000_000, now)
+	bgPromo(t, s, "u1", 18_000_000, uMn(now, 1))
+	g := bgSummary(t, s, "u1", uMn(now, 1))
+	if len(g.Offers) != 1 || g.Offers[0].Kind != "unlimited" || g.Offers[0].MaxCredits != 2_000_000 || g.Offers[0].ExpiresAtUTC == "" {
+		t.Fatalf("offers %+v", g.Offers)
+	}
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", uDy(now, 29)), uDy(now, 29))
+	bgPromo(t, s, "u1", 20_000_000, uDy(now, 29))
+	apCard(t, s, "u1", "pi2", 100_000_000, uDy(now, 29)) // a later top-up earns nothing
+	bgPromo(t, s, "u1", 20_000_000, uDy(now, 29))
+
+	// Unlimited first: $15 is left for a crypto top-up.
+	auAttr(t, s, "ref", "u2", now)
+	uMint(t, s, uInv("i2", "s2", "u2", "p2", now), uMn(now, 1))
+	bgPromo(t, s, "u2", 5_000_000, uMn(now, 2))
+	seedAdditionalPrepaidDeposit(t, s, "u2", "n2", 500_000_000, uDy(now, 3))
+	bgPromo(t, s, "u2", 20_000_000, uDy(now, 3))
+	if g := bgSummary(t, s, "u2", uDy(now, 3)); len(g.Offers) != 0 || len(g.Gifts) != 2 {
+		t.Fatalf("summary %+v", g)
+	}
+}
+
+func TestBuyerGiftSecondWindow(t *testing.T) {
+	s, _, now := bgSetup(t)
+	auAttr(t, s, "ref", "u2", now)
+	for _, a := range []string{"u1", "u2"} {
+		uMint(t, s, uInv("i"+a, "s"+a, a, "p"+a, now), now)
+		bgPromo(t, s, a, 5_000_000, now)
+	}
+	late := uDy(now, 31)
+	apCard(t, s, "u1", "pi1", 100_000_000, late)
+	seedAdditionalPrepaidDeposit(t, s, "u2", "n2", 100_000_000, late)
+	bgPromo(t, s, "u1", 5_000_000, late)
+	bgPromo(t, s, "u2", 5_000_000, late)
+}
+
+func TestBuyerGiftUnlimitedRefund(t *testing.T) {
+	s, _, now := bgSetup(t)
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), now)
+	apCard(t, s, "u1", "pi1", 1_000_000, now)
+	bgPromo(t, s, "u1", 5_050_000, uMn(now, 1))
+	apSpendPromo(t, s, "u1", "r1", 2_000_000, uMn(now, 2))
+	if g := bgSummary(t, s, "u1", uMn(now, 3)); g.UsedCredits != 2_000_000 {
+		t.Fatalf("used %d", g.UsedCredits)
+	}
+	uRev(t, s, "ev1", "p1", uDy(now, 2))
+	// $3.05 is unused, so $3.05 goes and the paid balance stays untouched.
+	bgPromo(t, s, "u1", 2_000_000, uDy(now, 2))
+	bgPromo(t, s, "u1", 2_000_000, uDy(now, 3))
+	b, err := s.PrepaidBalanceFor(context.Background(), "u1")
+	ok(t, err)
+	if b.PaidCredits != 1_000_000 || b.StripeClawbackOwed != 0 {
+		t.Fatalf("paid %d owed %d", b.PaidCredits, b.StripeClawbackOwed)
+	}
+	// The gift never comes back with a new subscription.
+	at := uDy(now, 4)
+	uMint(t, s, uInv("i2", "s2", "u1", "p2", at), at)
+	bgPromo(t, s, "u1", 2_000_000, at)
+}
+
+// apSpendPromo settles a routed request that gift credit pays for first.
+func apSpendPromo(t *testing.T, s *Store, acct, req string, credits int64, at time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	hold, err := s.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: acct, RequestID: req, Model: "m", NormalizedModel: "m", Funding: RoutedFundingPrepaid,
+		MaxPromptTokens: 1_000_000, MaxOutputTokens: 1, PromptRatePerMtok: credits, CompletionRateMtok: 1, GlobalMultiplierPPM: 1_000_000, Now: at,
+	})
+	ok(t, err)
+	ok(t, e2(s.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: hold.HoldID, PromptTokens: 1_000_000, SettleReason: "completed", Now: at})))
+	b, err := s.PromoBalanceFor(ctx, acct)
+	ok(t, err)
+	if b.SpentCredits < credits {
+		t.Fatalf("gift credit not spent first: %+v", b)
+	}
+}
+
+func TestBuyerGiftTopupRefund(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	apCard(t, s, "u1", "pi1", 100_000_000, now)
+	bgPromo(t, s, "u1", 5_000_000, uMn(now, 1))
+	// Half the top-up is returned, so half the gift goes.
+	ok(t, e2(s.ApplyStripeRefund(ctx, "ev1", "pi1", 50_000_000, uDy(now, 1))))
+	bgPromo(t, s, "u1", 2_500_000, uDy(now, 1))
+	// The rest of the gift is used, then the refund is reduced by it.
+	apSpendPromo(t, s, "u1", "r1", 2_500_000, uDy(now, 2))
+	ok(t, e2(s.ApplyStripeRefund(ctx, "ev2", "pi1", 97_500_000, uDy(now, 3))))
+	bgPromo(t, s, "u1", 2_500_000, uDy(now, 3))
+	b, err := s.PrepaidBalanceFor(ctx, "u1")
+	ok(t, err)
+	if b.PaidCredits != 125_000 || b.StripeClawbackOwed != 0 {
+		t.Fatalf("paid %d owed %d", b.PaidCredits, b.StripeClawbackOwed)
+	}
+	// A full refund leaves the last used part owed, once.
+	ok(t, e2(s.ApplyStripeRefund(ctx, "ev3", "pi1", 100_000_000, uDy(now, 4))))
+	bgPromo(t, s, "u1", 2_500_000, uDy(now, 4))
+	bgPromo(t, s, "u1", 2_500_000, uDy(now, 5))
+	b, err = s.PrepaidBalanceFor(ctx, "u1")
+	ok(t, err)
+	if b.PaidCredits != 0 || b.StripeClawbackOwed != 2_500_000 {
+		t.Fatalf("paid %d owed %d", b.PaidCredits, b.StripeClawbackOwed)
+	}
+}
+
+func TestBuyerGiftTopupDisputeWonGivesItBack(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	apCard(t, s, "u1", "pi1", 100_000_000, now)
+	bgPromo(t, s, "u1", 5_000_000, uMn(now, 1))
+	apSpendPromo(t, s, "u1", "r1", 1_000_000, uMn(now, 2))
+	ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev1", "dp1", "pi1", 100_000_000, uDy(now, 1))))
+	bgPromo(t, s, "u1", 1_000_000, uDy(now, 1))
+	ok(t, e2(s.ApplyStripeDisputeClosed(ctx, "ev2", "dp1", "won", uDy(now, 2))))
+	bgPromo(t, s, "u1", 5_000_000, uDy(now, 2))
+	b, err := s.PrepaidBalanceFor(ctx, "u1")
+	ok(t, err)
+	if b.PaidCredits != 100_000_000 || b.StripeClawbackOwed != 0 {
+		t.Fatalf("paid %d owed %d", b.PaidCredits, b.StripeClawbackOwed)
+	}
+}
+
+func TestBuyerGiftExclusions(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	ok(t, s.EnsurePartnerIndexes(ctx))
+	pCreate(t, s, "botco", "pa", 2000, 365, now)
+	auAttr(t, s, "ref", "old", now.Add(-2*time.Hour))
+	auAttr(t, s, "pa", "viapartner", now)
+	auAttr(t, s, "ref", "samecard", now)
+	for _, a := range []string{"u1", "samecard"} {
+		mx(t, s, `INSERT INTO account_card_fingerprints (account_id, card_fingerprint, source, updated_at_utc) VALUES (?, 'fp_shared', 'test', 'x')`, a)
+	}
+	for _, a := range []string{"u1", "old", "viapartner", "samecard", "stranger"} {
+		uMint(t, s, uInv("i"+a, "s"+a, a, "p"+a, now), now)
+		apCard(t, s, a, "pi"+a, 100_000_000, now)
+	}
+	bgPromo(t, s, "u1", 10_000_000, uMn(now, 1))
+	for _, a := range []string{"old", "viapartner", "samecard", "stranger"} {
+		bgPromo(t, s, a, 0, uMn(now, 1))
+	}
+}
+
+func TestBuyerGiftSelfReferralTakesUnusedGiftsBack(t *testing.T) {
+	s, _, now := bgSetup(t)
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), now)
+	apCard(t, s, "u1", "pi1", 100_000_000, now)
+	bgPromo(t, s, "u1", 10_000_000, uMn(now, 1))
+	for _, a := range []string{"ref", "u1"} {
+		mx(t, s, `INSERT INTO account_google_links (account_id, google_user_id, updated_at_utc) VALUES (?, 'g1', 'x')`, a)
+	}
+	apSpendPromo(t, s, "u1", "r1", 1_000_000, uMn(now, 2))
+	d1 := uDy(now, 30)
+	in := uInv("i2", "s1", "u1", "p2", d1)
+	in.BillingReason = "subscription_cycle"
+	uMint(t, s, in, d1)
+	bgPromo(t, s, "u1", 1_000_000, d1)
+}
+
+func TestBuyerGiftEmailEventOncePerBuyer(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	gifts := func(at time.Time) (out []RecentPaymentEvent) {
+		evs, err := s.ListRecentPaymentEvents(ctx, time.Hour, 0, PaymentEventCursor{}, at)
+		ok(t, err)
+		for _, e := range evs {
+			if e.Kind == PaymentEventKindBuyerGift {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), now)
+	if g := gifts(uMn(now, 1)); len(g) != 0 {
+		t.Fatalf("before the gift: %+v", g)
+	}
+	bgPromo(t, s, "u1", 5_000_000, uMn(now, 1))
+	g := gifts(uMn(now, 2))
+	if len(g) != 1 || g[0].EventID != "gift:u1" || g[0].AmountCredits != 5_000_000 || g[0].GiftOffer == nil ||
+		g[0].GiftOffer.Kind != "topup" || g[0].GiftOffer.MaxCredits != 15_000_000 || g[0].GiftOffer.ExpiresAtUTC == "" {
+		t.Fatalf("%+v", g)
+	}
+	// The second gift brings no new event.
+	apCard(t, s, "u1", "pi1", 100_000_000, uDy(now, 3))
+	bgPromo(t, s, "u1", 10_000_000, uDy(now, 3))
+	if g := gifts(uDy(now, 3)); len(g) != 0 {
+		t.Fatalf("second gift: %+v", g)
+	}
+	// No email about a gift that was taken back.
+	auAttr(t, s, "ref", "u2", now)
+	uMint(t, s, uInv("i2", "s2", "u2", "p2", now), now)
+	bgPromo(t, s, "u2", 5_000_000, uMn(now, 1))
+	uRev(t, s, "ev1", "p2", uMn(now, 2))
+	bgPromo(t, s, "u2", 0, uMn(now, 3))
+	if g := gifts(uMn(now, 4)); len(g) != 1 || g[0].AccountID != "u1" {
+		t.Fatalf("%+v", g)
+	}
+}

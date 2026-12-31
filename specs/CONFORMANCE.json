@@ -17330,6 +17330,32 @@
       }
     },
     {
+      "requirement_id": "SPEC-053-R008",
+      "spec_id": "SPEC-053",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/billing/affiliate_payouts.go:ListAffiliatePayouts",
+        "coordinator/internal/billing/affiliate_payouts.go:PrepareAffiliatePayout",
+        "coordinator/internal/billing/affiliate_payouts.go:MarkAffiliatePayoutPaid",
+        "coordinator/internal/billing/affiliate_payouts.go:CancelAffiliatePayout",
+        "coordinator/cmd/coordinator/plans.go:mountAffiliatePayoutsAdmin"
+      ],
+      "tests": [
+        "coordinator/internal/billing/affiliate_payouts_test.go:TestAffiliatePayoutLifecycle",
+        "coordinator/internal/billing/affiliate_payouts_test.go:TestAffiliatePayoutCancelReturnsMoney",
+        "coordinator/internal/billing/affiliate_payouts_test.go:TestAffiliatePayoutBlockedCases",
+        "coordinator/internal/plansapi/affiliate_payouts_admin_test.go:TestAffiliatePayoutsAdminRoutes"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2710",
+        "rationale": "Monthly affiliate payouts sent by hand stay pending until the first payout is recorded in production."
+      }
+    },
+    {
       "requirement_id": "SPEC-054-R001",
       "spec_id": "SPEC-054",
       "state": "pending",

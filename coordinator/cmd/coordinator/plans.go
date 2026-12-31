@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/payout"
 	"github.com/augstar/macprovider-coordinator/internal/plansapi"
 	"github.com/augstar/macprovider-coordinator/internal/prepaid"
 	"github.com/rs/zerolog"
@@ -142,6 +144,29 @@ func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billi
 	resellerAdmin := plansapi.NewResellerAdminHandler(deps)
 	mux.Handle(plansapi.AdminResellerAccountsPath, resellerAdmin)
 	mux.Handle(plansapi.AdminResellerAccountsPath+"/", resellerAdmin)
+}
+
+// mountAffiliatePayoutsAdmin mounts the operator-only monthly affiliate payout
+// routes. Sent transfers are checked over the RPC endpoints that already check
+// Base USDC deposits; without two of them no payout can be marked paid.
+func mountAffiliatePayoutsAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billing.Store, logger zerolog.Logger) {
+	if mux == nil || billingStore == nil || cfg == nil || !cfg.Affiliate.Enabled {
+		return
+	}
+	log := logger.With().Str("subsystem", "affiliate_payouts").Logger()
+	deps := plansapi.AffiliatePayoutsAdminDeps{OperatorKey: cfg.Auth.OperatorKey, Store: billingStore, Logger: log}
+	clients := make([]payout.RPCClient, len(cfg.Prepaid.RPCURLs))
+	for i, url := range cfg.Prepaid.RPCURLs {
+		clients[i] = payout.NewHTTPRPCClient(url, fmt.Sprintf("affiliate-payout-%d", i), func() string { return "" }, 10*time.Second)
+	}
+	if v, err := payout.NewBaseTransferVerifier(clients...); err != nil {
+		log.Warn().Int("rpc_endpoints", len(clients)).Msg("affiliate payouts cannot be marked paid: transfer check unavailable")
+	} else {
+		deps.Verifier = v
+	}
+	h := plansapi.NewAffiliatePayoutsAdminHandler(deps)
+	mux.Handle(plansapi.AdminAffiliatePayoutsPath, h)
+	mux.Handle(plansapi.AdminAffiliatePayoutsPath+"/", h)
 }
 
 // mountPartnersAdmin mounts the operator-only resale partner routes and starts

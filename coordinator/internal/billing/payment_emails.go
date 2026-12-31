@@ -26,6 +26,7 @@ const (
 	PaymentEventKindAutoRecharge     = "auto_recharge"
 	PaymentEventKindMalibuPlan       = "malibu_plan"
 	PaymentEventKindUnlimitedInvoice = "unlimited_invoice"
+	PaymentEventKindBuyerGift        = "buyer_gift"
 )
 
 const (
@@ -37,6 +38,7 @@ const (
 	PaymentRailPlanBalance   = "plan_balance"
 	PaymentRailUnlimitedCard = "unlimited_card"
 	PaymentRailWallet        = "wallet"
+	PaymentRailGift          = "gift"
 )
 
 // RecentPaymentEvent is one non-PII payment record for confirmation emails (1 USD = 1_000_000 credits).
@@ -50,6 +52,8 @@ type RecentPaymentEvent struct {
 	EventType     string `json:"event_type,omitempty"`
 	Reference     string `json:"reference"`
 	OccurredAtUTC string `json:"occurred_at_utc"`
+	// GiftOffer is the gift a buyer_gift account can still get, if any.
+	GiftOffer *BuyerGiftOffer `json:"gift_offer,omitempty"`
 
 	occurredAt time.Time
 }
@@ -73,7 +77,7 @@ func (s *Store) ensurePaymentEmailIndexes(ctx context.Context) error {
 	return nil
 }
 
-// ListRecentPaymentEvents returns credited prepaid top-ups, Malibu Plans, and paid
+// ListRecentPaymentEvents returns first buyer gifts, credited prepaid top-ups, Malibu Plans, and paid
 // Unlimited invoices (excluding $1 trials, revoked charges, full refunds, and
 // open/lost disputes) in [now - maxAge, now + 2m], strictly past cursor. Uses s.reader() only.
 func (s *Store) ListRecentPaymentEvents(ctx context.Context, maxAge time.Duration, limit int, cursor PaymentEventCursor, now time.Time) ([]RecentPaymentEvent, error) {
@@ -120,22 +124,27 @@ func (s *Store) ListRecentPaymentEvents(ctx context.Context, maxAge time.Duratio
 	if err != nil {
 		return nil, err
 	}
+	gifts, gTrunc, gFloor, err := s.scanBuyerGiftEvents(ctx, r, sqlCutoff, sqlUpper, nowUTC, accept)
+	if err != nil {
+		return nil, err
+	}
 
 	var hasCapFloor bool
 	var capFloor time.Time
 	for _, sc := range []struct {
 		trunc bool
 		floor time.Time
-	}{{pTrunc, pFloor}, {plTrunc, plFloor}, {uTrunc, uFloor}} {
+	}{{pTrunc, pFloor}, {plTrunc, plFloor}, {uTrunc, uFloor}, {gTrunc, gFloor}} {
 		if sc.trunc && (!hasCapFloor || sc.floor.Before(capFloor)) {
 			hasCapFloor, capFloor = true, sc.floor
 		}
 	}
 
-	out := make([]RecentPaymentEvent, 0, len(prepaid)+len(plans)+len(unlimited))
+	out := make([]RecentPaymentEvent, 0, len(prepaid)+len(plans)+len(unlimited)+len(gifts))
 	out = append(out, prepaid...)
 	out = append(out, plans...)
 	out = append(out, unlimited...)
+	out = append(out, gifts...)
 	if hasCapFloor {
 		filtered := out[:0]
 		for _, ev := range out {

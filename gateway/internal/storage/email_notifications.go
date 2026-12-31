@@ -13,6 +13,7 @@ const (
 	EmailTemplatePaymentPlanConfirmed         = "payment_plan_confirmed"
 	EmailTemplatePaymentUnlimitedConfirmed    = "payment_unlimited_confirmed"
 	EmailTemplatePlanNonRenewal               = "plan_non_renewal"
+	EmailTemplatePassNonstop                  = "pass_nonstop_slowdown"
 
 	EmailStatusClaimed = "claimed"
 	EmailStatusSent    = "sent"

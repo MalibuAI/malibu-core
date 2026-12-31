@@ -711,6 +711,9 @@ func main() {
 	// Notice that Malibu does not renew a plan; returns at once unless
 	// notifications.enabled is true and plan_non_renewal_disabled is false.
 	go gatewayRouter.RunPlanNonRenewalNotifier(bgCtx)
+	// Notice that a Pass was slowed because of nonstop use; returns at once
+	// unless notifications.enabled is true and pass_nonstop_disabled is false.
+	go gatewayRouter.RunPassNonstopNotifier(bgCtx)
 	// SPEC-022 R-8.7: the stale-hold age-out starts only after startup
 	// journal recovery and the dead-peer sweep, so a journaled settlement
 	// lands before its hold can be aged out.

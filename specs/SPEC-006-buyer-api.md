@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.220 (2026-12-31, plan non-renewal)
+**Version:** 0.9.221 (2026-12-31, nonstop use of a Pass)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.221 (2026-12-31):** Adds the transactional `pass_nonstop_slowdown` email (SPEC-005 v0.6.113 §2.1l item 8): sent once when the coordinator slowed a Pass because of nonstop use, regardless of the notification opt-out, and read again right before the send. `notifications.pass_nonstop_disabled` turns it off. No route changes; `pass_slow_lane_paced` can carry a `Retry-After` up to the next UTC clock hour.
 
 **Change log v0.9.220 (2026-12-31):** Plan routes and `POST /v1/balance/stripe/checkout` with a `plan` can answer `403 plan_not_renewed` (not retryable) when Malibu does not renew the plan for the account, or `403 subscriptions_unavailable` (not retryable) when the account can have no plan, and plan summaries can carry `renewal_locked` and `subscriptions_unavailable` (SPEC-005 v0.6.109 §2.1j, §2.1k). Adds the transactional `plan_non_renewal` email, sent once before the period ends, or after Malibu ended the plan, regardless of the notification opt-out; `notifications.plan_non_renewal_disabled` turns it off.
 

@@ -1,0 +1,153 @@
+package notifications
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"html"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
+)
+
+const (
+	passNonstopPoll        = 15 * time.Minute
+	passNonstopEventPrefix = "passnonstop:"
+)
+
+// PassNonstopNotice is one Pass that was slowed because of nonstop use, from
+// the coordinator's pass-nonstop-notices endpoint.
+type PassNonstopNotice struct {
+	ID           int64  `json:"id"`
+	AccountID    string `json:"account_id"`
+	Tier         string `json:"tier"`
+	SlowedAtUTC  string `json:"slowed_at_utc"`
+	PaygFallback bool   `json:"payg_fallback"` // requests above the slower limit use credits
+}
+
+// PassNonstopFetcher loads a page of notices with ID > afterID.
+type PassNonstopFetcher func(ctx context.Context, afterID int64, limit int) ([]PassNonstopNotice, error)
+
+// NewPassNonstopRunner tells each customer once, soon after it happened, that
+// their Pass was slowed and why. It is about the service they pay for, so it
+// ignores the marketing opt-out like a receipt does. Each notice is read again
+// right before its email: a Pass that is no longer slowed gets none.
+func NewPassNonstopRunner(cfg config.NotificationsConfig, store PaymentEmailStore, sender Sender, fetcher PassNonstopFetcher, lookup PaymentRecipientLookup, paused PausedFunc) (*PaymentEmailRunner, error) {
+	if fetcher == nil {
+		return nil, errors.New("pass nonstop runner: missing dependency")
+	}
+	page := map[string]PassNonstopNotice{} // by event id, for the current page
+	fetch := func(ctx context.Context, _, limit int, _, afterEventID string) ([]PaymentEvent, error) {
+		var afterID int64
+		if afterEventID != "" {
+			var err error
+			if afterID, err = strconv.ParseInt(strings.TrimPrefix(afterEventID, passNonstopEventPrefix), 10, 64); err != nil {
+				return nil, fmt.Errorf("pass nonstop cursor: %w", err)
+			}
+		}
+		notices, err := fetcher(ctx, afterID, limit)
+		if err != nil {
+			return nil, err
+		}
+		clear(page)
+		events := make([]PaymentEvent, len(notices))
+		for i, n := range notices {
+			id := passNonstopEventPrefix + strconv.FormatInt(n.ID, 10)
+			page[id] = n
+			events[i] = PaymentEvent{EventID: id, Kind: storage.EmailTemplatePassNonstop, AccountID: n.AccountID, Tier: n.Tier, OccurredAtUTC: n.SlowedAtUTC}
+		}
+		return events, nil
+	}
+	r, err := NewPaymentEmailRunner(cfg, store, sender, fetch, lookup, paused)
+	if err != nil {
+		return nil, err
+	}
+	r.name, r.poll = "pass nonstop", passNonstopPoll
+	r.confirm = func(ctx context.Context, ev PaymentEvent) (bool, error) {
+		n := page[ev.EventID]
+		// The first notice above ID-1 is this one, or it is no longer listed.
+		cur, err := fetcher(ctx, n.ID-1, 1)
+		return err == nil && len(cur) == 1 && cur[0] == n, err
+	}
+	r.render = func(ev PaymentEvent) (string, string, string, string, bool) {
+		subject, htmlBody, textBody := RenderPassNonstop(page[ev.EventID].PaygFallback)
+		return storage.EmailTemplatePassNonstop, subject, htmlBody, textBody, true
+	}
+	return r, nil
+}
+
+const passNonstopSubject = "We slowed your Malibu Pass because of nonstop use"
+
+// passNonstopBody is the approved wording; ** marks bold text. "Two days" and
+// "three days" are consecutive_days and release_days of the coordinator's
+// pass_plan.abuse_pacing.nonstop: change them together.
+const passNonstopBody = `Hi,
+
+Your Malibu Pass ran almost nonstop for the last two days. That looks like automated use, not one person coding with their agent, and it **appears to go against our Terms**: https://malibu.tech/terms/#pass
+
+**This is not a normal speed limit on your plan.** We slowed your Pass only because of this usage. It now handles one request at a time and has a lower hourly limit. It returns to normal after three days of regular use.
+
+{{Payg}}**If this happens again, we may not renew your Pass.**
+
+For heavy all-day coding with your own agents, Malibu Unlimited is the right plan: https://malibu.tech/unlimited/
+For bots, apps and other automation, use pay-as-you-go: https://malibu.tech/plans/
+
+Did we get this wrong? Reply and tell us how you use your Pass.
+
+The Malibu team
+`
+
+const passNonstopPayg = "Pay-as-you-go is on for your account, so requests above the slower limit use your credits. You can turn it off in the Console.\n\n"
+
+const passNonstopHTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{Subject}}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#F3F6F8;font-family:'Hanken Grotesk',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#F3F6F8;">
+    <tr>
+      <td align="center" style="padding:32px 16px;">
+        <table role="presentation" width="560" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:560px;background-color:#143A45;border-radius:16px;">
+          <tr>
+            <td style="padding:32px;">
+              <p style="margin:0 0 24px 0;font-size:20px;font-weight:700;color:#FAFBFF;">Malibu</p>
+{{Body}}            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+`
+
+var (
+	passNonstopBold = regexp.MustCompile(`\*\*(.+?)\*\*`)
+	passNonstopLink = regexp.MustCompile(`https://[^\s<]+`)
+)
+
+// RenderPassNonstop returns the subject, HTML and plain-text bodies of the
+// slowdown email. payg adds that requests above the slower limit use credits.
+func RenderPassNonstop(payg bool) (subject, htmlBody, textBody string) {
+	extra := ""
+	if payg {
+		extra = passNonstopPayg
+	}
+	marked := strings.Replace(passNonstopBody, "{{Payg}}", extra, 1)
+	var b strings.Builder
+	for _, p := range strings.Split(strings.TrimSpace(marked), "\n\n") {
+		p = html.EscapeString(p)
+		p = passNonstopBold.ReplaceAllString(p, `<strong style="color:#FAFBFF;">$1</strong>`)
+		p = passNonstopLink.ReplaceAllString(p, `<a href="$0" target="_blank" style="color:#F76B57;">$0</a>`)
+		b.WriteString(`              <p style="margin:0 0 14px 0;font-size:15px;line-height:1.55;color:#B8D0D8;">` + strings.ReplaceAll(p, "\n", "<br>") + "</p>\n")
+	}
+	htmlBody = strings.NewReplacer("{{Subject}}", html.EscapeString(passNonstopSubject), "{{Body}}", b.String()).Replace(passNonstopHTML)
+	return passNonstopSubject, htmlBody, passNonstopBold.ReplaceAllString(marked, "$1")
+}

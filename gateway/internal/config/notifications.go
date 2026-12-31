@@ -55,6 +55,11 @@ type NotificationsConfig struct {
 	// the renewal date that Malibu does not renew their plan. Ships enabled
 	// whenever notifications.enabled is true.
 	PlanNonRenewalDisabled bool `yaml:"plan_non_renewal_disabled"`
+	// PassNonstopDisabled turns off the email that tells a customer that their
+	// Pass was slowed because of nonstop use. Ships enabled whenever
+	// notifications.enabled is true; the coordinator lists nobody until its rule
+	// is on.
+	PassNonstopDisabled bool `yaml:"pass_nonstop_disabled"`
 	// PaymentEmailsDisabled turns off transactional payment confirmation emails.
 	// Ships enabled whenever notifications.enabled is true.
 	PaymentEmailsDisabled      bool `yaml:"payment_emails_disabled"`

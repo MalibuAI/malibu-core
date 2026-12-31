@@ -45,6 +45,8 @@ const (
 
 	// affiliateBatchRows bounds each step of one settlement run.
 	affiliateBatchRows = 500
+	// affiliateDecideRows is smaller: each decision runs several statements.
+	affiliateDecideRows = 50
 	// A gift that cannot be decided yet is tried again until it is given up.
 	affiliateGiftRetry   = 10 * time.Minute
 	affiliateGiftGiveUp  = 7 * 24 * time.Hour
@@ -83,7 +85,10 @@ ON CONFLICT(name) DO UPDATE SET value = excluded.value`, name, value); err != ni
 }
 
 // enqueueTopupGiftTx notes a card top-up of a referred account for its gift.
-func enqueueTopupGiftTx(ctx context.Context, conn *sql.Conn, accountID, paymentIntentID string, now time.Time) error {
+func enqueueTopupGiftTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, paymentIntentID string, now time.Time) error {
+	if strings.TrimSpace(cfg.NewTermsSinceUTC) == "" {
+		return nil
+	}
 	if _, err := conn.ExecContext(ctx, `
 INSERT OR IGNORE INTO affiliate_queue (kind, ref, account_id, due_ms, first_due_ms)
 SELECT 'gift_topup', ?2, ?1, ?3, ?3 WHERE EXISTS (SELECT 1 FROM affiliate_attributions WHERE referred_account_id = ?1 AND first_deposit_bonus_granted = 0)`,
@@ -120,7 +125,7 @@ SELECT COALESCE(MAX(id), ?1) FROM (SELECT id FROM plan_fee_charges WHERE id > ?1
 		return err
 	}
 
-	rows, err := conn.QueryContext(ctx, affiliateDueSQL, now.UnixMilli(), affiliateBatchRows)
+	rows, err := conn.QueryContext(ctx, affiliateDueSQL, now.UnixMilli(), affiliateDecideRows)
 	if err != nil {
 		return fmt.Errorf("affiliate queue: list due: %w", err)
 	}

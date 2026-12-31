@@ -21,6 +21,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
 
@@ -1014,6 +1015,7 @@ func TestStripePayerWalletIsNoted(t *testing.T) {
 	t.Cleanup(srv.Close)
 	svc, _, now := newTestStripeService(t, srv.URL)
 	store, db := withTestDB(t, svc)
+	store.SetAffiliateConfig(config.AffiliateConfig{Enabled: true, NewTermsSinceUTC: "2026-01-01T00:00:00Z"})
 	postTopUpWebhook(t, svc, `{"id":"evt_1","type":"payment_intent.succeeded","livemode":false,"data":{"object":{"id":"pi_1","customer":"cus_1","currency":"usd","amount_received":2500,"payment_method":"pm_1","metadata":{"account_id":"acct_1","credits":"25000000","source":"checkout","product":"balance_topup"}}}}`)
 	svc.reconcileCardLookups(context.Background(), store)
 	var wallet string

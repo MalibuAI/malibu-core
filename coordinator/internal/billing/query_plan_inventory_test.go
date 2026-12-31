@@ -25,14 +25,15 @@ var planSmallTables = map[string]string{
 }
 
 var planBoundedIndexes = map[string]string{
-	"idx_prepaid_holds_open":          "WHERE status <> 'charged': prepaid holds not yet charged (in flight)",
-	"idx_routed_holds_active_created": "WHERE status = 'active': open routed holds only",
-	"idx_plan_renewal_locks_active":   "WHERE released_at_utc = '': active plan locks only",
-	"idx_subscription_bans_active":    "WHERE released_at_utc = '': active bans only",
-	"idx_acl_owed":                    "WHERE owed_credits > 0: commission debts not collected yet",
-	"idx_saoj_pending":                "WHERE materialized_at_utc IS NULL AND poisoned_at_utc IS NULL: the unmaterialized backlog",
-	"idx_saoj_poisoned_all":           "WHERE poisoned_at_utc IS NOT NULL: poisoned journal rows only",
-	"idx_saoj_poisoned_open":          "WHERE poisoned and not acknowledged",
+	"idx_prepaid_holds_open":              "WHERE status <> 'charged': prepaid holds not yet charged (in flight)",
+	"idx_routed_holds_active_created":     "WHERE status = 'active': open routed holds only",
+	"idx_plan_renewal_locks_active":       "WHERE released_at_utc = '': active plan locks only",
+	"idx_subscription_bans_active":        "WHERE released_at_utc = '': active bans only",
+	"idx_affiliate_payout_items_withheld": "WHERE withheld_credits > 0: blocked parts of cancelled payouts",
+	"idx_acl_owed":                        "WHERE owed_credits > 0: commission debts not collected yet",
+	"idx_saoj_pending":                    "WHERE materialized_at_utc IS NULL AND poisoned_at_utc IS NULL: the unmaterialized backlog",
+	"idx_saoj_poisoned_all":               "WHERE poisoned_at_utc IS NOT NULL: poisoned journal rows only",
+	"idx_saoj_poisoned_open":              "WHERE poisoned and not acknowledged",
 }
 
 // planFinishedRows is the terminal lifecycle value of the status columns that
@@ -324,6 +325,10 @@ DELETE FROM prepaid_key_spend_alerts
 		{name: "affiliate new gift fees", src: "code", class: "periodic", sql: affiliateEnqueueGiftsSQL, allowScan: []string{"p"}},
 		{name: "affiliate queue due", src: "code", class: "periodic", sql: affiliateDueSQL, want: []string{"idx_affiliate_queue_due"}},
 		{name: "affiliate queue finish", class: "periodic", src: "affiliate_queue.go", sql: `DELETE FROM affiliate_queue WHERE id = ?`},
+		{name: "affiliate payout balance of one account", src: "code", class: "periodic", sql: affiliatePayoutBalancesSQL(" AND referrer_account_id = ?1") + ") SELECT * FROM bal",
+			want: []string{"idx_al_referrer_status", "idx_acl_referrer_status"}},
+		{name: "affiliate withheld debts", src: "code", class: "periodic", sql: affiliateWithheldDebtSQL, want: []string{"idx_affiliate_payout_items_withheld", "idx_acl_owed"}},
+		{name: "buyer gift unnamed payer", src: "code", class: "periodic", sql: buyerGiftUnnamedPayerSQL},
 		{name: "affiliate debts", src: "code", class: "periodic", sql: affiliateDebtSQL, want: []string{"idx_al_referrer_status"}},
 		{name: "affiliate newest balance fee", src: "code", class: "periodic", sql: affiliateNewestFeeSQL},
 		{name: "affiliate card funds", class: "hot", src: "affiliate_commissions.go",

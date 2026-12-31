@@ -20,7 +20,7 @@ func TestAffiliatePayoutsAdminRoutes(t *testing.T) {
 		{"GET", p, "", "", http.StatusUnauthorized, "unauthorized"},
 		{"GET", p, "wrong", "", http.StatusUnauthorized, "unauthorized"},
 		{"GET", p, "op-secret", "", http.StatusOK, `"open":false`},
-		{"GET", p + "/gifts?account_id=a", "op-secret", "", http.StatusOK, `"used_credits":0`},
+		{"GET", p + "/gifts?account_id=a", "op-secret", "", http.StatusOK, `"gifts":[]`},
 		{"GET", p + "/gifts", "op-secret", "", http.StatusBadRequest, "invalid_payout"},
 		{"GET", p + "/apo_1/paid", "op-secret", "", http.StatusMethodNotAllowed, "method_not_allowed"},
 		{"POST", p + "/apo_1", "op-secret", "{}", http.StatusNotFound, "not_found"},

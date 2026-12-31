@@ -431,12 +431,25 @@ func newTermsStarted(cfg config.AffiliateConfig, now time.Time) bool {
 
 // officialLookingName reports whether a new custom name could pass as ours.
 func officialLookingName(slug string) bool {
-	plain := strings.NewReplacer("-", "", "_", "", "0", "o", "1", "i", "l", "i", "3", "e", "4", "a", "5", "s").Replace(slug)
-	if strings.Contains(plain, "maiibu") || strings.Contains(plain, "officiai") || strings.Contains(plain, "support") {
-		return true
+	plain := foldLookalikes(slug)
+	for _, w := range []string{"malibu", "official", "support"} {
+		if strings.Contains(plain, foldLookalikes(w)) {
+			return true
+		}
 	}
-	plain = strings.NewReplacer("-", "", "_", "").Replace(slug)
-	return strings.Contains(plain, "malibu") || strings.Contains(plain, "official") || reservedReferralSlugs[plain] || officialNames[plain]
+	for _, names := range []map[string]bool{reservedReferralSlugs, officialNames} {
+		for w := range names {
+			if plain == foldLookalikes(w) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// foldLookalikes maps characters that read alike to one form.
+func foldLookalikes(s string) string {
+	return strings.NewReplacer("-", "", "_", "", "rn", "m", "0", "o", "1", "i", "l", "i", "3", "e", "4", "a", "5", "s").Replace(s)
 }
 
 var officialNames = map[string]bool{

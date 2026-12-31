@@ -585,6 +585,7 @@
         "coordinator/internal/billing/affiliate_custom_names_test.go",
         "coordinator/internal/billing/affiliate_payg_terms_test.go",
         "coordinator/internal/billing/affiliate_payouts_test.go",
+        "coordinator/internal/billing/affiliate_returns_test.go",
         "coordinator/internal/plansapi/affiliate_payouts_admin_test.go",
         "test/integration/golden_paths_e2e_test.go",
         "test/integration/golden_priority3_e2e_test.go",

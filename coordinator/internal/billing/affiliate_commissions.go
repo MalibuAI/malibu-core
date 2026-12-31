@@ -62,6 +62,12 @@ CREATE TABLE IF NOT EXISTS affiliate_fee_returns (
     returned_credits INTEGER NOT NULL CHECK(returned_credits > 0),
     updated_at_utc TEXT NOT NULL
 );
+-- How much spending each card payment already cancelled commission on.
+CREATE TABLE IF NOT EXISTS affiliate_payment_returns (
+    payment_intent_id TEXT PRIMARY KEY,
+    returned_credits INTEGER NOT NULL CHECK(returned_credits > 0),
+    updated_at_utc TEXT NOT NULL
+);
 `
 
 // affiliateSinceLayout sorts before every stored timestamp of its second.
@@ -334,18 +340,34 @@ UPDATE affiliate_commission_ledger
 	return take, nil
 }
 
-// spentBeyondOwnPeriodTx is the part of a card return that hits other spending.
-// before and after are the totals taken back from the payment, and shortfall is
-// what the balance no longer covered. The fee of an Unlimited period bought with
-// this very payment is cancelled on its own (unlimitedChargePaymentVoidSQL).
-func spentBeyondOwnPeriodTx(ctx context.Context, conn *sql.Conn, accountID, paymentIntentID string, before, after, shortfall int64) (int64, error) {
-	var fee int64
+// returnCardPaymentTx cancels commission on spending paid with a card payment
+// that was taken back. taken is the total taken back from the payment so far and
+// shortfall is what the balance no longer covered this time. The fee of an
+// Unlimited period bought with this very payment is cancelled on its own
+// (unlimitedChargePaymentVoidSQL). A payment never cancels more than was taken
+// from it at one time, however often it is disputed and won.
+func returnCardPaymentTx(ctx context.Context, conn *sql.Conn, accountID, paymentIntentID string, taken, shortfall int64, now time.Time) error {
+	var fee, done int64
 	if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT price_credits FROM plan_fee_charges WHERE account_id = ? AND idempotency_key = ? AND idempotency_key <> ''), 0)`,
-		accountID, unlimitedPaymentKeyPrefix+paymentIntentID).Scan(&fee); err != nil {
-		return 0, fmt.Errorf("affiliate commission: own period: %w", err)
+SELECT COALESCE((SELECT price_credits FROM plan_fee_charges WHERE account_id = ? AND idempotency_key = ? AND idempotency_key <> ''), 0),
+       COALESCE((SELECT returned_credits FROM affiliate_payment_returns WHERE payment_intent_id = ?), 0)`,
+		accountID, unlimitedPaymentKeyPrefix+paymentIntentID, paymentIntentID).Scan(&fee, &done); err != nil {
+		return fmt.Errorf("affiliate commission: returned payment: %w", err)
 	}
-	return min(shortfall, max(after-fee, 0)-max(before-fee, 0)), nil
+	used := min(shortfall, taken-fee-done)
+	if used <= 0 {
+		return nil
+	}
+	if referred, err := hasRow(ctx, conn, "affiliate referral", `SELECT EXISTS(SELECT 1 FROM affiliate_attributions WHERE referred_account_id = ?)`, accountID); err != nil || !referred {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `
+INSERT INTO affiliate_payment_returns (payment_intent_id, returned_credits, updated_at_utc) VALUES (?, ?, ?)
+ON CONFLICT(payment_intent_id) DO UPDATE SET returned_credits = returned_credits + excluded.returned_credits, updated_at_utc = excluded.updated_at_utc`,
+		paymentIntentID, used, now.UTC().Format(unlimTSFmt)); err != nil {
+		return fmt.Errorf("affiliate commission: note returned payment: %w", err)
+	}
+	return returnCardSpendCommissionTx(ctx, conn, accountID, used, now)
 }
 
 const affiliateNewestFeeSQL = `
@@ -364,9 +386,6 @@ SELECT c.id, c.created_at_utc, c.price_credits - COALESCE(r.restore_credits, 0) 
 func returnCardSpendCommissionTx(ctx context.Context, conn *sql.Conn, accountID string, usedCredits int64, now time.Time) error {
 	if usedCredits <= 0 {
 		return nil
-	}
-	if referred, err := hasRow(ctx, conn, "affiliate referral", `SELECT EXISTS(SELECT 1 FROM affiliate_attributions WHERE referred_account_id = ?)`, accountID); err != nil || !referred {
-		return err
 	}
 	stamp := now.UTC().Format(unlimTSFmt)
 	for usedCredits > 0 {
@@ -493,11 +512,18 @@ SELECT l.id, l.referrer_account_id, l.owed_credits FROM affiliate_commission_led
  WHERE l.owed_credits > 0 AND (?1 = '' OR l.referrer_account_id = ?1)
    AND (EXISTS (SELECT 1 FROM affiliate_commission_ledger a WHERE a.referrer_account_id = l.referrer_account_id AND a.status = 'available')
         OR EXISTS (SELECT 1 FROM affiliate_ledger a WHERE a.referrer_account_id = l.referrer_account_id AND a.status = 'available'))
+   AND NOT EXISTS (SELECT 1 FROM affiliate_payouts p CROSS JOIN affiliate_payout_items i ON i.payout_id = p.id AND i.referred_account_id = l.referred_account_id
+                    WHERE p.account_id = l.referrer_account_id AND p.status = 'prepared')
  ORDER BY l.id LIMIT ?2`
 
 // collectAffiliateDebtTx takes owed commission from the referrer's
-// available commission. An empty accountID collects from every referrer.
+// available commission. An empty accountID collects from every referrer. The debt
+// of a referral in a prepared payout waits until that payout is paid or
+// cancelled, because a cancelled one may settle it.
 func collectAffiliateDebtTx(ctx context.Context, conn *sql.Conn, accountID string, now time.Time) error {
+	if err := settleWithheldDebtsTx(ctx, conn); err != nil {
+		return err
+	}
 	rows, err := conn.QueryContext(ctx, affiliateDebtSQL, strings.TrimSpace(accountID), affiliateBatchRows)
 	if err != nil {
 		return fmt.Errorf("affiliate commission: list debts: %w", err)

@@ -36,13 +36,16 @@ CREATE TABLE IF NOT EXISTS affiliate_payouts (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliate_payouts_month ON affiliate_payouts(account_id, month) WHERE status <> 'cancelled';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliate_payouts_open ON affiliate_payouts(account_id) WHERE status = 'prepared';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_affiliate_payouts_tx ON affiliate_payouts(tx_hash, lower(wallet_address)) WHERE tx_hash <> '';
--- The commission of each payout by the referral that earned it.
+-- The commission of each payout by the referral that earned it. withheld_credits
+-- is what a cancelled payout did not give back because the referral was blocked.
 CREATE TABLE IF NOT EXISTS affiliate_payout_items (
     payout_id TEXT NOT NULL,
     referred_account_id TEXT NOT NULL,
     credits INTEGER NOT NULL CHECK(credits > 0),
+    withheld_credits INTEGER NOT NULL DEFAULT 0 CHECK(withheld_credits BETWEEN 0 AND credits),
     PRIMARY KEY(payout_id, referred_account_id)
 );
+CREATE INDEX IF NOT EXISTS idx_affiliate_payout_items_withheld ON affiliate_payout_items(payout_id) WHERE withheld_credits > 0;
 CREATE TRIGGER IF NOT EXISTS affiliate_payouts_closed
 BEFORE UPDATE ON affiliate_payouts
 WHEN OLD.status <> 'prepared' OR NEW.id <> OLD.id OR NEW.account_id <> OLD.account_id OR NEW.month <> OLD.month
@@ -182,17 +185,30 @@ func affiliatePayoutsQ(ctx context.Context, q allowanceDB, where string, args ..
 	return out, errors.Join(rows.Err(), rows.Close())
 }
 
+// affiliatePayoutBalancesSQL lists available and owed commission; one limits it
+// to a single affiliate.
+func affiliatePayoutBalancesSQL(one string) string {
+	return `
+WITH bal AS (
+    SELECT referrer_account_id AS account_id, commission_credits - settled_credits AS credits
+      FROM affiliate_ledger WHERE status = 'available'` + one + `
+    UNION ALL
+    SELECT referrer_account_id, commission_credits - settled_credits
+      FROM affiliate_commission_ledger WHERE status = 'available'` + one + `
+    UNION ALL
+    SELECT referrer_account_id, -owed_credits
+      FROM affiliate_commission_ledger WHERE owed_credits > 0` + one + `
+`
+}
+
 // affiliatePayoutCandidatesQ lists accounts whose available commission, less
 // what they owe back, reaches the minimum. An empty accountID means all.
 func affiliatePayoutCandidatesQ(ctx context.Context, q allowanceDB, cfg config.AffiliateConfig, accountID, month string) ([]AffiliatePayoutCandidate, error) {
-	rows, err := q.QueryContext(ctx, `
-WITH bal AS (
-    SELECT referrer_account_id AS account_id, commission_credits - settled_credits AS credits
-      FROM affiliate_ledger WHERE status = 'available' AND (?1 = '' OR referrer_account_id = ?1)
-    UNION ALL
-    SELECT referrer_account_id, CASE WHEN status = 'available' THEN commission_credits - settled_credits ELSE 0 END - owed_credits
-      FROM affiliate_commission_ledger WHERE (status = 'available' OR owed_credits > 0) AND (?1 = '' OR referrer_account_id = ?1)
-), due AS (
+	one := ""
+	if accountID != "" {
+		one = " AND referrer_account_id = ?1"
+	}
+	rows, err := q.QueryContext(ctx, affiliatePayoutBalancesSQL(one)+`), due AS (
     SELECT account_id, SUM(credits) AS credits FROM bal GROUP BY account_id HAVING SUM(credits) >= ?2
 )
 SELECT d.account_id, d.credits, COALESCE(w.wallet_address, ''), COALESCE(w.bound_at_utc, ''),
@@ -432,19 +448,8 @@ func (s *Store) CancelAffiliatePayout(ctx context.Context, id, by, note string, 
 UPDATE affiliate_payouts SET status = 'cancelled', closed_by = ?, note = ?, closed_at_utc = ? WHERE id = ?`, by, note, stamp, id); err != nil {
 			return fmt.Errorf("affiliate payout: cancel: %w", err)
 		}
-		// What a blocked referral already owes is given back too, because it is
-		// taken off again right below.
-		if _, err := conn.ExecContext(ctx, `
-INSERT INTO affiliate_commission_ledger (kind, referrer_account_id, referred_account_id, spend_credits, rate_bps, commission_credits, status, accrued_at_utc, mature_at_utc, settlement_ref)
-SELECT '`+commissionPayoutReturn+`', ?1, referred_account_id, 0, 0, back, 'available', ?2, ?2, 'payout:' || ?3
-  FROM (SELECT i.referred_account_id,
-               CASE WHEN aa.blocked_reason IS NULL OR aa.blocked_reason IN ('', '`+affiliateBlockedReferrerClosed+`') THEN i.credits
-                    ELSE MIN(i.credits, COALESCE((SELECT SUM(l.owed_credits) FROM affiliate_commission_ledger l
-                                                   WHERE l.referrer_account_id = ?1 AND l.referred_account_id = i.referred_account_id AND l.owed_credits > 0), 0)) END AS back
-          FROM affiliate_payout_items i LEFT JOIN affiliate_attributions aa ON aa.referred_account_id = i.referred_account_id
-         WHERE i.payout_id = ?3)
- WHERE back > 0`, p.AccountID, stamp, id); err != nil {
-			return fmt.Errorf("affiliate payout: return commission: %w", err)
+		if err := returnPayoutItemsTx(ctx, conn, p.AccountID, id, stamp); err != nil {
+			return err
 		}
 		// A payment returned in the meantime is taken off first.
 		if err := collectAffiliateDebtTx(ctx, conn, p.AccountID, now); err != nil {
@@ -454,6 +459,72 @@ SELECT '`+commissionPayoutReturn+`', ?1, referred_account_id, 0, 0, back, 'avail
 		return err
 	})
 	return out, err
+}
+
+// returnPayoutItemsTx gives each referral's part of a cancelled payout back to
+// the available balance. The part of a blocked referral is withheld.
+func returnPayoutItemsTx(ctx context.Context, conn *sql.Conn, accountID, payoutID, stamp string) error {
+	if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_payout_items SET withheld_credits = credits
+ WHERE payout_id = ? AND EXISTS (SELECT 1 FROM affiliate_attributions aa
+        WHERE aa.referred_account_id = affiliate_payout_items.referred_account_id AND aa.blocked_reason NOT IN ('', '`+affiliateBlockedReferrerClosed+`'))`, payoutID); err != nil {
+		return fmt.Errorf("affiliate payout: withhold blocked commission: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `
+INSERT INTO affiliate_commission_ledger (kind, referrer_account_id, referred_account_id, spend_credits, rate_bps, commission_credits, status, accrued_at_utc, mature_at_utc, settlement_ref)
+SELECT '`+commissionPayoutReturn+`', ?1, referred_account_id, 0, 0, credits, 'available', ?2, ?2, 'payout:' || ?3
+  FROM affiliate_payout_items WHERE payout_id = ?3 AND withheld_credits = 0`, accountID, stamp, payoutID); err != nil {
+		return fmt.Errorf("affiliate payout: return commission: %w", err)
+	}
+	return nil
+}
+
+const affiliateWithheldDebtSQL = `
+SELECT l.id, l.owed_credits, i.rowid, i.withheld_credits
+  FROM affiliate_payout_items i INDEXED BY idx_affiliate_payout_items_withheld
+  CROSS JOIN affiliate_payouts p ON p.id = i.payout_id
+  CROSS JOIN affiliate_commission_ledger l INDEXED BY idx_acl_owed ON l.referrer_account_id = p.account_id AND l.referred_account_id = i.referred_account_id AND l.owed_credits > 0
+ WHERE i.withheld_credits > 0
+ ORDER BY l.id LIMIT ?`
+
+// settleWithheldDebtsTx takes a blocked referral's debt out of the commission
+// that was withheld for that same referral, because it was never paid out.
+func settleWithheldDebtsTx(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, affiliateWithheldDebtSQL, affiliateBatchRows)
+	if err != nil {
+		return fmt.Errorf("affiliate payout: withheld debts: %w", err)
+	}
+	type pair struct{ debt, item int64 }
+	var pairs []pair
+	owed, withheld := map[int64]int64{}, map[int64]int64{}
+	for rows.Next() {
+		var p pair
+		var o, w int64
+		if err := rows.Scan(&p.debt, &o, &p.item, &w); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		pairs = append(pairs, p)
+		owed[p.debt], withheld[p.item] = o, w
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	for _, p := range pairs {
+		take := min(owed[p.debt], withheld[p.item])
+		if take <= 0 {
+			continue
+		}
+		owed[p.debt] -= take
+		withheld[p.item] -= take
+		if _, err := conn.ExecContext(ctx, `UPDATE affiliate_commission_ledger SET owed_credits = owed_credits - ? WHERE id = ?`, take, p.debt); err != nil {
+			return fmt.Errorf("affiliate payout: settle blocked debt: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE affiliate_payout_items SET withheld_credits = withheld_credits - ? WHERE rowid = ?`, take, p.item); err != nil {
+			return fmt.Errorf("affiliate payout: use withheld commission: %w", err)
+		}
+	}
+	return nil
 }
 
 // loadAffiliatePayoutsQ returns what an affiliate sees of its own payouts.

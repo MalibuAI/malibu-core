@@ -192,7 +192,8 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   returned amount that was already spent, newest first: card-funded usage in
   proportion, and any Unlimited fee paid from the balance that it reaches, also
   after its period ended. A one-time Unlimited payment answers for its own period
-  first. A part already converted is owed back and MUST be taken from later
+  first. A payment cancels each part of its amount once, however often it is
+  disputed. A part already converted is owed back and MUST be taken from later
   commission first. These rows MUST NOT count as crypto-funded PAYG spend.
 - Every purchase is decided once from `affiliate_queue`, in bounded batches.
   Returned payments are found in bounded batches too, so an affiliate's available
@@ -208,8 +209,10 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   gets no gift, and only the first card top-up counts. An account that shares a
   card, Alipay or WeChat Pay account, or verified wallet with one that already
   got a gift MUST NOT get the same gift. A sender that several people can share
-  (deposits to a personal address), or an unknown payer, brings at most 5 gifts
-  of a kind in 30 days to the buyers of one affiliate.
+  (deposits to a personal address), or a payment that names no payer, brings at most 5 gifts
+  of a kind in 30 days to the buyers of one affiliate. Like card fingerprints,
+  the Alipay and WeChat Pay account references behind this check stay when an
+  account is closed.
 - When the purchase behind a gift is refunded or disputed, its unused credit is
   removed. Used credit of a top-up gift is charged to the paid balance, then
   owed, once the refund or lost dispute is final. Used credit of an Unlimited
@@ -430,7 +433,9 @@ USDC once per UTC month. The coordinator keeps the books and never sends money;
   wallet. A transfer pays a wallet only once. If it cannot be checked, nothing
   is recorded.
 - **Cancel** gives the amount back to the available balance, less commission
-  that was returned in the meantime and commission of referrals blocked since.
+  that was returned in the meantime and commission of referrals blocked since. What
+  a blocked referral owes, then or later, is settled with its own withheld part
+  first. The debt of a referral in a prepared payout waits until it is closed.
   A prepared payout shows both, and whether the account is under review; staff
   MUST cancel such a payout instead of sending it.
 - Commission returned after it was paid out is owed and taken from later

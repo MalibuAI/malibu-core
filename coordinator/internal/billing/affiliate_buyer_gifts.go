@@ -279,6 +279,15 @@ SELECT EXISTS(
     SELECT 1 FROM others CROSS JOIN affiliate_buyer_gifts g ON g.account_id = others.account_id AND g.kind = ?3
      WHERE others.account_id <> ?1)`
 
+// buyerGiftUnnamedPayerSQL reports whether a payment of the account names nobody.
+// A wallet that is only linked to the account paid for nothing, so it does not
+// count. ?2 is whether a card is known.
+const buyerGiftUnnamedPayerSQL = `
+SELECT NOT EXISTS (SELECT 1 FROM account_payer_wallets WHERE account_id = ?1)
+   AND (EXISTS (SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?1 AND card_fingerprint = '')
+        OR (NOT ?2 AND NOT EXISTS (SELECT 1 FROM prepaid_payments
+                                    WHERE account_id = ?1 AND COALESCE(payer, '') <> '' AND lower(payer) <> 'stripe' AND status = 'credited')))`
+
 // buyerGiftPayerQ checks who paid. A card, Alipay or WeChat Pay account or wallet
 // brings each gift to one account only. The sender of a deposit to a personal
 // address can be an exchange that many buyers use, so those are only limited.
@@ -317,12 +326,13 @@ SELECT COALESCE(MIN(lower(payer)), '') FROM prepaid_payments
  WHERE account_id = ? AND COALESCE(payer, '') <> '' AND (nonce LIKE 'tx:base_hd:%' OR nonce LIKE 'tx:tron_trc20:%')`, accountID).Scan(&shared); err != nil {
 		return out, fmt.Errorf("buyer gift: shared payer: %w", err)
 	}
-	switch {
-	case shared != "":
+	if shared != "" {
 		out.sharedRef = "shared:" + shared
-	case len(keys) == 0:
+	} else if unnamed, err := hasRow(ctx, q, "buyer gift unnamed payer", buyerGiftUnnamedPayerSQL, accountID, len(known) > 0); err != nil {
+		return out, err
+	} else if unnamed {
 		out.sharedRef = buyerGiftUnknownPayer
-	default:
+	} else {
 		return out, nil
 	}
 	var n int
@@ -339,7 +349,7 @@ SELECT COUNT(*) FROM affiliate_buyer_gifts g JOIN affiliate_attributions aa ON a
 // RecordStripePayerWallet notes the Alipay or WeChat Pay account behind a payment.
 func (s *Store) RecordStripePayerWallet(ctx context.Context, paymentIntentID, walletKey string, now time.Time) error {
 	walletKey = strings.ToLower(strings.TrimSpace(walletKey))
-	if !cardFingerprintPattern.MatchString(walletKey) {
+	if !cardFingerprintPattern.MatchString(walletKey) || strings.TrimSpace(s.AffiliateConfig().NewTermsSinceUTC) == "" {
 		return nil
 	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {

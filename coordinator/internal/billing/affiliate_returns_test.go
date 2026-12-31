@@ -191,12 +191,19 @@ VALUES (?, ?, ?, 'x', 100000000, 0, 0, 'credited', ?, ?)`, payer, nonce, acct, "
 }
 
 func TestAffiliatePayoutBlockedAfterPrepare(t *testing.T) {
+	// The blocked referral pays its own debt, whichever row is older.
+	for _, good := range []string{"a_good", "z_good"} {
+		t.Run(good, func(t *testing.T) { testPayoutBlockedAfterPrepare(t, good) })
+	}
+}
+
+func testPayoutBlockedAfterPrepare(t *testing.T, good string) {
 	s, ctx, now := auSetup(t)
 	apoBind(t, s, "a", apoWallet)
 	apoEarn(t, s, "a", 30_000_000, now) // referral "buyer"
-	mx(t, s, `UPDATE affiliate_commission_ledger SET referred_account_id = 'good'`)
+	mx(t, s, `UPDATE affiliate_commission_ledger SET referred_account_id = ?`, good)
 	apoEarn(t, s, "a", 50_000_000, now)
-	auAttr(t, s, "a", "good", now)
+	auAttr(t, s, "a", good, now)
 	auAttr(t, s, "a", "buyer", now)
 	p, err := s.PrepareAffiliatePayout(ctx, "a", "operator", now)
 	ok(t, err)
@@ -240,12 +247,87 @@ func TestAffiliateBlockedReferralStillOwesReturnedPayment(t *testing.T) {
 }
 
 func TestOfficialLookingNameVariants(t *testing.T) {
-	for _, n := range []string{"ma1ibu", "mal1bu-team", "0fficial", "support-team"} {
+	for _, n := range []string{"ma1ibu", "mal1bu-team", "0fficial", "support-team", "adm1n", "he1p", "rnalibu"} {
 		if !officialLookingName(n) {
 			t.Errorf("%s allowed", n)
 		}
 	}
 	if officialLookingName("nice-code-42") {
 		t.Error("plain name refused")
+	}
+}
+
+// A linked wallet paid for nothing, so it does not lift the limit for payments
+// that name nobody.
+func TestBuyerGiftUnnamedPayerLimitIgnoresLinkedWallets(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	for i := range buyerGiftSharedPayerLimit + 1 {
+		a := fmt.Sprintf("n%d", i)
+		auAttr(t, s, "ref", a, now)
+		ok(t, s.SyncAccountWallet(ctx, a, "evm", fmt.Sprintf("0x%040d", i+1), now))
+		apoCredit(t, s, a, now)
+		want := int64(5_000_000)
+		if i == buyerGiftSharedPayerLimit {
+			want = 0
+		}
+		bgPromo(t, s, a, want, uMn(now, 15))
+	}
+}
+
+func apoCredit(t *testing.T, s *Store, a string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	ok(t, e2(s.BindStripeCustomer(ctx, a, "cus_"+a, now)))
+	ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: "pi_" + a,
+		AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 100_000_000, PaymentMethodID: "pm_" + a}, now)))
+	ok(t, s.FinishStripeCardLookup(ctx, "pi_"+a, "", true, now))
+}
+
+// One payment cancels its own amount once, however often it is disputed.
+func TestAffiliateRepeatedDisputeCancelsOnce(t *testing.T) {
+	s, ctx, now := auSetup(t)
+	auAttr(t, s, "ref", "u1", now)
+	arBalancePeriod(t, s, "u1", "pi1", now)
+	arBalancePeriod(t, s, "u1", "pi2", uDy(now, 30))
+	auWant(t, auDash(t, s, uDy(now, 61)), 0, 2*auShare, 2*auShare)
+	for i, d := range []string{"d1", "d2", "d3"} {
+		at := uDy(now, 62+i)
+		ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "open"+d, d, "pi2", 29_000_000, at)))
+		ok(t, e2(s.ApplyStripeDisputeClosed(ctx, "won"+d, d, "won", at)))
+	}
+	auWant(t, auDash(t, s, uDy(now, 66)), 0, auShare, auShare)
+}
+
+func TestAffiliateWithheldCommissionPaysLaterDebt(t *testing.T) {
+	s, ctx, now := auSetup(t)
+	auAttr(t, s, "ref", "u1", now)
+	apoBind(t, s, "ref", apoWallet)
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), uMn(now, 1))
+	at := uDy(now, 31)
+	auDash(t, s, at)
+	apoEarn(t, s, "ref", 50_000_000, at)
+	p, err := s.PrepareAffiliatePayout(ctx, "ref", "operator", at)
+	ok(t, err)
+	mx(t, s, `UPDATE affiliate_attributions SET blocked_reason = 'shared_wallet' WHERE referred_account_id = 'u1'`)
+	ok(t, e2(s.CancelAffiliatePayout(ctx, p.ID, "operator", "blocked", at)))
+	uDisp(t, s, "ev1", "dp_1", "p1", 29_000_000, uDy(at, 1))
+	auDash(t, s, uDy(at, 2))
+	conv, err := s.ConvertAffiliateToCredit(ctx, "ref", 0, uDy(at, 2))
+	ok(t, err)
+	if owed := uQ(t, s, `SELECT SUM(owed_credits) FROM affiliate_commission_ledger`); conv.CommissionCredits != 50_000_000 || owed != 0 {
+		t.Fatalf("converted %d, still owed %d", conv.CommissionCredits, owed)
+	}
+}
+
+func TestAffiliateProgramOffWritesNothing(t *testing.T) {
+	s, ctx, now := auSetup(t)
+	cfg := s.AffiliateConfig()
+	cfg.NewTermsSinceUTC = ""
+	s.SetAffiliateConfig(cfg)
+	auAttr(t, s, "ref", "u1", now)
+	apCard(t, s, "u1", "pi1", 50_000_000, now)
+	ok(t, s.RecordStripePayerWallet(ctx, "pi1", "alipay:abc", now))
+	if n := uQ(t, s, `SELECT (SELECT COUNT(*) FROM affiliate_queue) + (SELECT COUNT(*) FROM account_payer_wallets)`); n != 0 {
+		t.Fatalf("%d rows written", n)
 	}
 }

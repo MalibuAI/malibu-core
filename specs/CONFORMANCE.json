@@ -17215,11 +17215,13 @@
       "spec_id": "SPEC-053",
       "state": "pending",
       "implementation": [
+        "gateway/internal/router/affiliate.go:handlePayoutAccountProxy",
         "coordinator/internal/affiliateapi/handler.go:handleWalletChallenge",
         "coordinator/internal/affiliateapi/handler.go:handleBindWallet",
         "coordinator/internal/payout/account_eip712.go:VerifyAccountWalletEIP712"
       ],
       "tests": [
+        "gateway/internal/router/affiliate_test.go:TestAffiliateProgramProxyAndUnrestrictedKeyGate",
         "coordinator/internal/affiliateapi/handler_test.go:TestHandler_AffiliateAndPayoutEIP712Flow"
       ],
       "journeys": [],

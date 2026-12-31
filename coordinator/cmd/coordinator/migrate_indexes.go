@@ -39,8 +39,19 @@ func runMigrateIndexesIO(args []string, stdout, stderr io.Writer) int {
 	// migration state without mutating the schema. Intended for
 	// reconciliation tooling and operator dashboards.
 	check := fs.Bool("check", false, "report migration state without building indexes")
+	// #355 P1.5: the first build of a ledger_request_credits index reads the
+	// whole table under the writer lock, longer than the daemon's busy
+	// timeout on a large ledger. Deploy tooling runs migrate-indexes
+	// whenever --check is not indexed, so these are built only on request,
+	// in a quiet window, and stay out of the aggregate migration_state.
+	ledgerIndexes := fs.Bool("ledger-indexes", false, "also build the ledger_request_credits indexes (quiet window only; holds the writer lock for the whole build)")
 	format := fs.String("format", "text", "output format when --check is set: text|json")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	// --ledger-indexes builds; --check must never build or alter anything.
+	if *check && *ledgerIndexes {
+		fmt.Fprintln(stderr, "--ledger-indexes builds indexes; it cannot be combined with --check")
 		return 2
 	}
 	// SPEC-002 v1.5.1 R-2 / issue #197 R2 code: validate --format BEFORE
@@ -99,11 +110,31 @@ func runMigrateIndexesIO(args []string, stdout, stderr io.Writer) int {
 				status.Aggregate = "unindexed"
 			}
 		}
+		// Ledger credit indexes are built only with --ledger-indexes, so they
+		// are reported apart, in operator_keys: deploy tooling derives the
+		// aggregate from every entry of keys and runs migrate-indexes when it
+		// is not indexed, and ignores fields it does not know.
+		lrcKeys, err := billing.LedgerCreditIndexStates(ctx, store.DB())
+		if err != nil {
+			fmt.Fprintf(stderr, "LedgerCreditIndexStates: %v\n", err)
+			return 1
+		}
+		out := migrateIndexesCheckOutput{MigrationStatus: status}
+		for _, lk := range lrcKeys {
+			out.OperatorKeys = append(out.OperatorKeys, requestlog.MigrationKeyState{
+				Key:            lk.Key,
+				ColumnNames:    lk.ColumnNames,
+				ColumnsPresent: lk.ColumnsPresent,
+				IndexName:      lk.IndexName,
+				IndexPresent:   lk.IndexPresent,
+				State:          lk.State,
+			})
+		}
 		switch *format {
 		case "json":
 			enc := json.NewEncoder(stdout)
 			enc.SetIndent("", "  ")
-			if err := enc.Encode(status); err != nil {
+			if err := enc.Encode(out); err != nil {
 				fmt.Fprintf(stderr, "encode json: %v\n", err)
 				return 1
 			}
@@ -112,6 +143,13 @@ func runMigrateIndexesIO(args []string, stdout, stderr io.Writer) int {
 			for _, k := range status.Keys {
 				fmt.Fprintf(stdout, "  %s: %s (columns_present=%t index=%s index_present=%t)\n",
 					k.Key, k.State, k.ColumnsPresent, k.IndexName, k.IndexPresent)
+			}
+			if len(out.OperatorKeys) > 0 {
+				fmt.Fprintln(stdout, "operator_keys (built only with --ledger-indexes; not in migration_state):")
+				for _, k := range out.OperatorKeys {
+					fmt.Fprintf(stdout, "  %s: %s (columns_present=%t index=%s index_present=%t)\n",
+						k.Key, k.State, k.ColumnsPresent, k.IndexName, k.IndexPresent)
+				}
 			}
 		}
 		return 0
@@ -133,6 +171,21 @@ func runMigrateIndexesIO(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "EnsureRoutedChargeRollupIndexes: %v\n", err)
 		return 1
 	}
+	if *ledgerIndexes {
+		if err := billing.EnsureLedgerCreditIndexes(ctx, store.DB()); err != nil {
+			fmt.Fprintf(stderr, "EnsureLedgerCreditIndexes: %v\n", err)
+			return 1
+		}
+	}
 	fmt.Fprintf(stdout, "migrate-indexes ok (%s)\n", time.Since(started).Round(time.Millisecond))
 	return 0
+}
+
+// migrateIndexesCheckOutput is the --check JSON: the request_log migration
+// status (migration_state and keys, the contract deploy tooling reads) plus
+// operator_keys, indexes that only an explicit flag builds and that never
+// count toward migration_state.
+type migrateIndexesCheckOutput struct {
+	requestlog.MigrationStatus
+	OperatorKeys []requestlog.MigrationKeyState `json:"operator_keys,omitempty"`
 }

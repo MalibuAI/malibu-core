@@ -44,7 +44,8 @@ func (s *Store) RunSettlement(ctx context.Context, cfg SettlementConfig, windowS
 	defer func() {
 		_, _ = conn.ExecContext(context.Background(), `DROP TABLE IF EXISTS temp.settlement_eligible_request_credits`)
 	}()
-	if _, err := conn.ExecContext(ctx, `
+	began := time.Now()
+	res, err := conn.ExecContext(ctx, `
 UPDATE ledger_request_credits
    SET quarantined = 1,
        quarantine_reason = COALESCE(quarantine_reason, 'conflicting_settlement_id'),
@@ -55,10 +56,15 @@ UPDATE ledger_request_credits
    AND quarantined = 0`,
 		now,
 		sqliteTimeText(windowEnd),
-	); err != nil {
+	)
+	if err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, `
+	if n, err := res.RowsAffected(); err == nil {
+		sqliteutil.ObserveSlowStep("settlement_quarantine_conflicting_settlement_id", time.Since(began), n)
+	}
+	began = time.Now()
+	res, err = conn.ExecContext(ctx, `
 UPDATE ledger_request_credits
    SET quarantined = 1,
        quarantine_reason = COALESCE(quarantine_reason, 'operator_split_mismatch'),
@@ -81,8 +87,12 @@ UPDATE ledger_request_credits
    )`,
 		now,
 		sqliteTimeText(windowEnd),
-	); err != nil {
+	)
+	if err != nil {
 		return err
+	}
+	if n, err := res.RowsAffected(); err == nil {
+		sqliteutil.ObserveSlowStep("settlement_quarantine_operator_split_mismatch", time.Since(began), n)
 	}
 	if _, err := conn.ExecContext(ctx, `
 CREATE TEMP TABLE IF NOT EXISTS settlement_eligible_request_credits (

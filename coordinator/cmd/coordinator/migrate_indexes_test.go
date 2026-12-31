@@ -315,3 +315,89 @@ func TestMigrateIndexesBuildsRoutedChargeRollupIndexes(t *testing.T) {
 		}
 	}
 }
+
+// TestMigrateIndexesLedgerIndexesOnlyOnRequest pins #355 P1.5: deploy tooling
+// runs migrate-indexes whenever --check is not indexed, so the
+// ledger_request_credits indexes (a long first build under the writer lock)
+// never move the aggregate and are built only with --ledger-indexes.
+func TestMigrateIndexesLedgerIndexesOnlyOnRequest(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "coordinator.db")
+	configPath := filepath.Join(dir, "coordinator.yaml")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open seed db: %v", err)
+	}
+	for _, ddl := range []string{
+		`CREATE TABLE request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT NOT NULL, request_id TEXT NOT NULL, external_request_id TEXT, account_id TEXT, model TEXT NOT NULL)`,
+		`CREATE TABLE ledger_request_credits (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, ts_utc TEXT NOT NULL, settled INTEGER NOT NULL DEFAULT 0, settlement_id INTEGER)`,
+	} {
+		if _, err := db.ExecContext(context.Background(), ddl); err != nil {
+			t.Fatalf("seed schema: %v", err)
+		}
+	}
+	_ = db.Close()
+	if err := os.WriteFile(configPath, []byte("auth:\n  operator_key: 0123456789abcdefABCDEFghijklmnop\n  gateway_service_token: fedcba9876543210PONMLKJIHGFEDCBA\nstorage:\n  db_path: "+dbPath+"\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	check := func() (string, map[string]string, map[string]string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if rc := runMigrateIndexesIO([]string{"--config", configPath, "--check", "--format", "json"}, &stdout, &stderr); rc != 0 {
+			t.Fatalf("check rc=%d stderr=%s", rc, stderr.String())
+		}
+		var out struct {
+			MigrationState string `json:"migration_state"`
+			Keys           []struct {
+				Key   string `json:"key"`
+				State string `json:"state"`
+			} `json:"keys"`
+			OperatorKeys []struct {
+				Key   string `json:"key"`
+				State string `json:"state"`
+			} `json:"operator_keys"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+			t.Fatalf("decode json: %v\nstdout=%s", err, stdout.String())
+		}
+		keys, operator := map[string]string{}, map[string]string{}
+		for _, k := range out.Keys {
+			keys[k.Key] = k.State
+		}
+		for _, k := range out.OperatorKeys {
+			operator[k.Key] = k.State
+		}
+		// Deploy tooling derives the aggregate from every entry of keys.
+		if _, ok := keys["ledger_credits_settlement_request"]; ok {
+			t.Fatalf("ledger key must be reported in operator_keys, not keys: %s", stdout.String())
+		}
+		return out.MigrationState, keys, operator
+	}
+	run := func(args ...string) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if rc := runMigrateIndexesIO(append([]string{"--config", configPath}, args...), &stdout, &stderr); rc != 0 {
+			t.Fatalf("migrate-indexes %v rc=%d stderr=%s", args, rc, stderr.String())
+		}
+	}
+
+	run()
+	agg, keys, operator := check()
+	if agg != "indexed" {
+		t.Fatalf("after plain run migration_state=%q want indexed (ledger keys must not count): %+v", agg, keys)
+	}
+	if operator["ledger_credits_settlement_request"] != "unindexed" {
+		t.Fatalf("plain run built the ledger index: %+v", operator)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if rc := runMigrateIndexesIO([]string{"--config", configPath, "--check", "--ledger-indexes"}, &stdout, &stderr); rc != 2 {
+		t.Fatalf("--check --ledger-indexes rc=%d want 2", rc)
+	}
+
+	run("--ledger-indexes")
+	agg, _, operator = check()
+	if agg != "indexed" || operator["ledger_credits_settlement_request"] != "indexed" {
+		t.Fatalf("after --ledger-indexes migration_state=%q operator_keys=%+v", agg, operator)
+	}
+}

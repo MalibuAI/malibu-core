@@ -264,7 +264,7 @@ UPDATE pending_promo_grants
 	if _, err := conn.ExecContext(ctx, `
 UPDATE promo_redemptions
    SET status = 'voided', updated_at_utc = ?
- WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup' AND status = 'reserved'`, nowStr, piID); err != nil {
+ WHERE source_ref = ? AND source_ref <> '' AND rail = 'stripe_card' AND applies_to = 'payg_topup' AND status = 'reserved'`, nowStr, piID); err != nil {
 		return fmt.Errorf("promo stripe payg: void redemption: %w", err)
 	}
 	return nil
@@ -366,7 +366,7 @@ SELECT promo_code, status, card_fingerprint, created_at_utc FROM pending_promo_g
 			if _, err := conn.ExecContext(ctx, `
 UPDATE promo_redemptions
    SET checkout_session_id = ?, updated_at_utc = ?
- WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup' AND checkout_session_id = ''`,
+ WHERE source_ref = ? AND source_ref <> '' AND rail = 'stripe_card' AND applies_to = 'payg_topup' AND checkout_session_id = ''`,
 				checkoutSessionID, nowStr, piID); err != nil {
 				return fmt.Errorf("promo stripe payg: backfill session id: %w", err)
 			}
@@ -377,7 +377,7 @@ UPDATE promo_redemptions
 		if _, err := conn.ExecContext(ctx, `UPDATE pending_promo_grants SET card_fingerprint = ?, updated_at_utc = ? WHERE payment_intent_id = ? AND status = 'pending'`, cardFP, nowStr, piID); err != nil {
 			return fmt.Errorf("promo stripe payg: backfill grant fp: %w", err)
 		}
-		if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET card_fingerprint = ?, updated_at_utc = ? WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, cardFP, nowStr, piID); err != nil {
+		if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET card_fingerprint = ?, updated_at_utc = ? WHERE source_ref = ? AND source_ref <> '' AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, cardFP, nowStr, piID); err != nil {
 			return fmt.Errorf("promo stripe payg: backfill redemption fp: %w", err)
 		}
 		p, found, err := getPromoCodeTx(ctx, conn, existingCode)
@@ -688,7 +688,7 @@ UPDATE pending_promo_grants
 					if _, err := conn.ExecContext(ctx, `
 UPDATE promo_redemptions
    SET status = 'superseded_by_referral', updated_at_utc = ?
- WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup' AND status = 'reserved'`, nowStr, piID); err != nil {
+ WHERE source_ref = ? AND source_ref <> '' AND rail = 'stripe_card' AND applies_to = 'payg_topup' AND status = 'reserved'`, nowStr, piID); err != nil {
 						return fmt.Errorf("promo stripe payg: supersede redemption: %w", err)
 					}
 					return nil
@@ -725,7 +725,7 @@ UPDATE pending_promo_grants
 		if _, err := conn.ExecContext(ctx, `
 UPDATE promo_redemptions
    SET status = 'redeemed', bonus_credits = ?, updated_at_utc = ?
- WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, grantAmount, nowStr, piID); err != nil {
+ WHERE source_ref = ? AND source_ref <> '' AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, grantAmount, nowStr, piID); err != nil {
 			return fmt.Errorf("promo stripe payg: mark redeemed: %w", err)
 		}
 		// D5 non-stacking across rails: mark affiliate first-deposit bonus consumed
@@ -900,7 +900,7 @@ SELECT promo_code, status, bonus_credits, superseded_referral_credits, min_depos
 		if _, err := conn.ExecContext(ctx, `UPDATE pending_promo_grants SET status = 'clawed_back', updated_at_utc = ? WHERE payment_intent_id = ?`, nowStr, piID); err != nil {
 			return fmt.Errorf("promo refund: mark clawed_back: %w", err)
 		}
-		if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'clawed_back', updated_at_utc = ? WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, nowStr, piID); err != nil {
+		if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'clawed_back', updated_at_utc = ? WHERE source_ref = ? AND source_ref <> '' AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, nowStr, piID); err != nil {
 			return fmt.Errorf("promo refund: mark redemption clawed_back: %w", err)
 		}
 	}
@@ -940,7 +940,7 @@ SELECT promo_code, status, bonus_credits
 	if _, err := conn.ExecContext(ctx, `UPDATE pending_promo_grants SET status = 'clawed_back', updated_at_utc = ? WHERE payment_intent_id = ?`, nowStr, piID); err != nil {
 		return fmt.Errorf("promo dispute: mark clawed_back: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'clawed_back', updated_at_utc = ? WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, nowStr, piID); err != nil {
+	if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'clawed_back', updated_at_utc = ? WHERE source_ref = ? AND source_ref <> '' AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, nowStr, piID); err != nil {
 		return fmt.Errorf("promo dispute: mark redemption clawed_back: %w", err)
 	}
 	return nil
@@ -983,7 +983,7 @@ SELECT promo_code, status, voided_reason, bonus_credits, superseded_referral_cre
 		if _, err := conn.ExecContext(ctx, `UPDATE pending_promo_grants SET status = 'pending', voided_reason = '', next_check_at_utc = unlock_after_utc, updated_at_utc = ? WHERE payment_intent_id = ?`, nowStr, piID); err != nil {
 			return fmt.Errorf("promo dispute won: restore pending: %w", err)
 		}
-		if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'reserved', updated_at_utc = ? WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, nowStr, piID); err != nil {
+		if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'reserved', updated_at_utc = ? WHERE source_ref = ? AND source_ref <> '' AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, nowStr, piID); err != nil {
 			return fmt.Errorf("promo dispute won: restore reserved redemption: %w", err)
 		}
 	case status == "clawed_back":
@@ -1104,7 +1104,7 @@ UPDATE prepaid_stripe_customers
 		if _, err := conn.ExecContext(ctx, `UPDATE pending_promo_grants SET status = 'granted', updated_at_utc = ? WHERE payment_intent_id = ?`, nowStr, piID); err != nil {
 			return fmt.Errorf("promo dispute won: mark granted: %w", err)
 		}
-		if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'redeemed', updated_at_utc = ? WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, nowStr, piID); err != nil {
+		if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'redeemed', updated_at_utc = ? WHERE source_ref = ? AND source_ref <> '' AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, nowStr, piID); err != nil {
 			return fmt.Errorf("promo dispute won: mark redeemed: %w", err)
 		}
 	}

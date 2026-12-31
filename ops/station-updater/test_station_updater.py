@@ -4367,6 +4367,61 @@ class PearlUpdaterTests(unittest.TestCase):
             },
         )
 
+    def test_migrate_indexes_ignores_unbuilt_operator_keys(self):
+        # Coordinator --check reports indexes that only an explicit operator
+        # flag builds (operator_keys) apart from keys; an unbuilt one must not
+        # make the updater run migrate-indexes or reject the status.
+        self.updater.coordinator_runtime_state = updater_module.CoordinatorRuntime(
+            self.root / "coordinator.yaml",
+            None,
+            {"TOKEN": "sentinel-secret"},
+        )
+        self.updater.audit = mock.Mock()
+        calls = []
+        indexed = {"state": "indexed", "columns_present": True, "index_present": True}
+
+        def fake_run(argv, *, check=True, timeout, env=None, input_text=None):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps(
+                    {
+                        "migration_state": "indexed",
+                        "keys": [
+                            dict(indexed, key="external_request_id"),
+                            dict(indexed, key="account_external_request_id"),
+                        ],
+                        "operator_keys": [
+                            {
+                                "key": "ledger_credits_settlement_request",
+                                "state": "unindexed",
+                                "columns_present": True,
+                                "index_present": False,
+                            }
+                        ],
+                    }
+                ),
+                stderr="",
+            )
+
+        self.updater.run_command = mock.Mock(side_effect=fake_run)
+
+        self.updater.ensure_coordinator_request_log_indexes()
+
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--check", calls[0])
+        self.updater.audit.assert_called_with(
+            "coordinator_request_log_indexes",
+            "success",
+            action="check",
+            migration_state="indexed",
+            key_states={
+                "external_request_id": "indexed",
+                "account_external_request_id": "indexed",
+            },
+        )
+
     def test_migrate_indexes_check_failure_suppresses_command_output(self):
         self.updater.coordinator_runtime_state = updater_module.CoordinatorRuntime(
             self.root / "coordinator.yaml",

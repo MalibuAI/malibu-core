@@ -606,11 +606,15 @@ ON CONFLICT(account_id, operation, idempotency_key) DO UPDATE SET
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		existing, found, gerr := s.GetResellerIdempotency(ctx, rec.AccountID, rec.Operation, rec.IdempotencyKey)
-		if gerr != nil {
-			return gerr
+		var existingHash string
+		qerr := s.db.QueryRowContext(ctx, `
+SELECT request_hash FROM reseller_idempotency_keys
+ WHERE account_id = ? AND operation = ? AND idempotency_key = ? LIMIT 1`,
+			rec.AccountID, rec.Operation, rec.IdempotencyKey).Scan(&existingHash)
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return qerr
 		}
-		if found && existing.RequestHash != rec.RequestHash {
+		if qerr == nil && existingHash != rec.RequestHash {
 			return ErrIdempotencyConflict
 		}
 	}

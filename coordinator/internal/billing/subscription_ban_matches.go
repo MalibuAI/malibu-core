@@ -96,11 +96,14 @@ func (s *Store) ensureSubscriptionBanMatchTables(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return s.ensurePlanLockCause(ctx)
 }
 
 const banMatchingOnSQL = `EXISTS (SELECT 1 FROM subscription_ban_matching WHERE id = 1 AND enabled = 1)`
-const activeBanMatchSQL = `SELECT 1 FROM subscription_ban_matches m JOIN subscription_bans b ON b.id = m.ban_id
+
+// activeBanMatchSQL is every unreleased match with an active ban. Matches come
+// first and bans by their id: the callers add an account, which has few matches.
+const activeBanMatchSQL = `SELECT 1 FROM subscription_ban_matches m CROSS JOIN subscription_bans b NOT INDEXED ON b.id = m.ban_id
  WHERE m.released_at_utc = '' AND b.released_at_utc = ''`
 const subscriptionBanMatchedSQL = `SELECT ` + banMatchingOnSQL + ` AND EXISTS(` + activeBanMatchSQL + ` AND m.account_id = ?)`
 
@@ -136,7 +139,9 @@ ON CONFLICT(id) DO UPDATE SET enabled = ?1, updated_at_utc = ?2 WHERE enabled <>
 			return err
 		}
 	}
-	return nil
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return refreshPlanLockMatchesTx(ctx, conn, now)
+	})
 }
 
 func bannedAccountsQ(ctx context.Context, q allowanceDB) ([]string, error) {
@@ -168,6 +173,9 @@ type SubscriptionBanMatch struct {
 	MatchedAtUTC    string `json:"matched_at_utc"`
 	ReleasedAtUTC   string `json:"released_at_utc,omitempty"`
 	ReleaseNote     string `json:"release_note,omitempty"`
+	// RunningPlans are the plans that run on AccountID. The one that the ban
+	// stopped does not renew there either; an operator decides about another.
+	RunningPlans []string `json:"running_plans"`
 }
 
 // subscriptionBanMatchedQ reports an unreleased match with an active ban, while
@@ -219,7 +227,8 @@ SELECT s.ban_id, u.account_id, 'card', ?3 FROM subscription_ban_signals s JOIN `
 	return nil
 }
 
-// RefreshSubscriptionBans updates card signals/matches for active bans.
+// RefreshSubscriptionBans repeats refreshBanCardsTx for every active ban, for
+// the cards used since, and locks the plans of matched accounts. While matching is off it only drops what is left.
 func (s *Store) RefreshSubscriptionBans(ctx context.Context, now time.Time) error {
 	if on, err := banMatchingOnQ(ctx, s.db); err != nil {
 		return err
@@ -236,7 +245,7 @@ func (s *Store) RefreshSubscriptionBans(ctx context.Context, now time.Time) erro
 			return err
 		}
 	}
-	return nil
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error { return refreshPlanLockMatchesTx(ctx, conn, now) })
 }
 
 func scanStrings(rows *sql.Rows) ([]string, error) {
@@ -338,7 +347,7 @@ INSERT OR IGNORE INTO subscription_ban_signals (ban_id, kind, value, created_at_
 				return err
 			}
 		}
-		return nil
+		return insertMatchLocksTx(ctx, conn, now)
 	})
 }
 
@@ -386,18 +395,39 @@ SELECT b.id, b.account_id FROM subscription_bans b
 	return out, nextBefore, nil
 }
 
-// ReleaseSubscriptionMatches permanently lifts matches with other accounts' bans.
+// ReleaseSubscriptionMatches lifts the account's matches with other accounts'
+// bans, and the plan locks that came with them: an operator found that it
+// belongs to someone else. The same bans never match it again. A ban or lock of
+// the account itself stays.
 func (s *Store) ReleaseSubscriptionMatches(ctx context.Context, accountID, note string, now time.Time) (changed bool, err error) {
 	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
 	if accountID == "" || !validAccountFreezeNote(note) {
 		return false, ErrPlanInvalidInput
 	}
-	return s.changeRenewalLock(ctx, `UPDATE subscription_ban_matches SET released_at_utc = ?, release_note = ? WHERE account_id = ? AND released_at_utc = ''`,
-		now.UTC().Format(time.RFC3339Nano), note, accountID)
+	at := now.UTC().Format(time.RFC3339Nano)
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		for _, q := range []string{
+			`UPDATE subscription_ban_matches SET released_at_utc = ?, release_note = ? WHERE account_id = ? AND released_at_utc = ''`,
+			`UPDATE plan_renewal_locks SET released_at_utc = ?, release_note = ? WHERE account_id = ? AND released_at_utc = '' AND matched_ban_id + matched_lock_id > 0`,
+		} {
+			res, err := conn.ExecContext(ctx, q, at, note, accountID)
+			if err != nil {
+				return fmt.Errorf("subscription ban: release matches: %w", err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			changed = changed || n > 0
+		}
+		return nil
+	})
+	return changed && err == nil, err
 }
 
-// listSubscriptionMatches lists matches involving accountID, newest first.
-func (s *Store) listSubscriptionMatches(ctx context.Context, accountID string) ([]SubscriptionBanMatch, error) {
+// listSubscriptionMatches lists the matches of the account with other bans, and
+// of other accounts with its bans, newest first.
+func (s *Store) listSubscriptionMatches(ctx context.Context, accountID string, now time.Time) ([]SubscriptionBanMatch, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT m.ban_id, b.account_id, m.account_id, m.kind, m.matched_at_utc, m.released_at_utc, m.release_note
   FROM subscription_ban_matches m JOIN subscription_bans b ON b.id = m.ban_id
@@ -415,5 +445,14 @@ SELECT m.ban_id, b.account_id, m.account_id, m.kind, m.matched_at_utc, m.release
 		}
 		out = append(out, m)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close() // before the next queries
+	for i := range out {
+		if out[i].RunningPlans, err = matchedRunningPlansQ(ctx, s.db, out[i].AccountID, now); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }

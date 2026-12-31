@@ -443,6 +443,9 @@ func (s *Store) EraseClosedAccount(ctx context.Context, accountID string, now ti
 			if err := refreshBanCardsTx(ctx, conn, accountID, now.UTC().Format(time.RFC3339Nano)); err != nil {
 				return err
 			}
+			if err := refreshPlanLockMatchesTx(ctx, conn, now); err != nil {
+				return err
+			}
 			if err := recordClosedSelfDealingTx(ctx, conn, accountID); err != nil {
 				return err
 			}

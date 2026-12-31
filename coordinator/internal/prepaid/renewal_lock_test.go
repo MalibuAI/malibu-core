@@ -820,23 +820,24 @@ func TestSubscriptionBanRefusesBannedCard(t *testing.T) {
 		t.Fatalf("the next checkout: %v", err)
 	}
 
-	// A plan that ran before keeps running and renewing when its account is
-	// matched; only an operator stops it.
+	// The same plan that ran before runs to the end of its period when its
+	// account is matched (plan_lock_matches_test.go).
 	if err := store.NoteSubscriptionCard(ctx, "acct_friend", "fp_x", *now); err != nil {
 		t.Fatal(err)
 	}
 	if rec := postStripeEvent(t, svc, *now, "evt_f", "customer.subscription.updated", map[string]any{"id": "sub_friend"}); rec.Code != http.StatusOK {
 		t.Fatalf("webhook %d %s", rec.Code, rec.Body)
 	}
-	if !active("acct_friend") || fake.subs["sub_friend"]["cancel_at_period_end"] == true {
-		t.Fatal("a match stopped a running plan")
+	if !active("acct_friend") || fake.subs["sub_friend"]["cancel_at_period_end"] != true {
+		t.Fatal("a match ended a running plan, or left it renewing")
 	}
 	if _, err := svc.ChangeUnlimitedSeats(ctx, "acct_friend", 2); !errors.Is(err, billing.ErrSubscriptionsUnavailable) {
 		t.Fatalf("seats: %v", err)
 	}
 }
 
-// A match stops no renewal, so the renewal is charged at the period start.
+// A match with a ban that stopped no such plan stops no renewal, so the renewal
+// is charged at the period start.
 func TestMatchedPlanIsChargedAtPeriodStart(t *testing.T) {
 	svc, store, fake, now, _ := startPaidRenewal(t, billing.UnlimitedModeMonthly)
 	ctx := context.Background()

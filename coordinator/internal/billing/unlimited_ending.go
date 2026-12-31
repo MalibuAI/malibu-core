@@ -36,7 +36,7 @@ SELECT id, account_id, period_end_ms, agents
    AND NOT EXISTS (SELECT 1 FROM unlimited_subscriptions u
         WHERE u.account_id = plan_fee_charges.account_id AND u.status IN (` + unlimitedLiveStatusSQL + `))
    AND NOT EXISTS (SELECT 1 FROM plan_renewal_locks k
-        WHERE k.account_id = plan_fee_charges.account_id AND k.plan = 'unlimited' AND k.released_at_utc = '')
+        WHERE k.account_id = plan_fee_charges.account_id AND k.plan = 'unlimited' AND k.released_at_utc = '' AND ` + lockCountsSQL + `)
    AND NOT EXISTS (SELECT 1 FROM subscription_bans b
         WHERE b.account_id = plan_fee_charges.account_id AND b.released_at_utc = '')
    AND NOT (` + banMatchingOnSQL + ` AND EXISTS (` + activeBanMatchSQL + ` AND m.account_id = plan_fee_charges.account_id))

@@ -423,12 +423,13 @@ func (s *Service) startPlanStopRetry(ctx context.Context) {
 	go func() {
 		defer s.background.Done()
 		defer s.planStops.Unlock()
-		s.retryPlanStops(ctx, ls)
+		// First, so that the plans it locks on matched accounts stop in this pass.
 		refreshCtx, refreshCancel := context.WithTimeout(ctx, planStopPassCap)
 		defer refreshCancel()
 		if err := ls.RefreshSubscriptionBans(refreshCtx, s.now().UTC()); err != nil && ctx.Err() == nil {
 			s.cfg.Logger.Warn().Err(err).Msg("subscription bans not refreshed")
 		}
+		s.retryPlanStops(ctx, ls)
 		s.syncBannedCards(ctx, ls, strings.TrimSpace(s.cfg.Stripe.SubscriptionBanCardListID))
 	}()
 }

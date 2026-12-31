@@ -160,7 +160,7 @@ func TestSubscriptionBanMatches(t *testing.T) {
 	}
 	allowed("acct_same_card", false)
 	if stopped, err := store.PlanStopped(ctx, "acct_same_card", "unlimited", "sub"); err != nil || stopped {
-		t.Fatalf("a match stops a running plan: %v %v", stopped, err)
+		t.Fatalf("a match with a ban that stopped no plan stops one: %v %v", stopped, err)
 	}
 	if st, err := store.GetUnlimitedStatus(ctx, "acct_same_card", now); err != nil || st.RenewalLocked || !st.SubscriptionsUnavailable {
 		t.Fatalf("matched status %+v %v", st, err)

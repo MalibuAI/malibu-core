@@ -153,12 +153,16 @@ ON CONFLICT DO NOTHING`, accountID, note, at); err != nil {
 				return err
 			}
 		}
-		return refreshBanCardsTx(ctx, conn, accountID, at)
+		if err := refreshBanCardsTx(ctx, conn, accountID, at); err != nil {
+			return err
+		}
+		return refreshPlanLockMatchesTx(ctx, conn, now)
 	})
 	return banID, rows > 0 && err == nil, err
 }
 
-// UnbanSubscriptions lifts the active ban and the plan locks that came with it.
+// UnbanSubscriptions lifts the active ban and the plan locks that came with it,
+// here and on matched accounts.
 // A lock from before the ban stays until UnlockPlanRenewal releases it, and so
 // does every lock when the account is not banned. It turns no renewal back on.
 func (s *Store) UnbanSubscriptions(ctx context.Context, accountID, note string, now time.Time) (changed bool, err error) {
@@ -180,6 +184,9 @@ func (s *Store) UnbanSubscriptions(ctx context.Context, accountID, note string, 
 			return err
 		}
 		changed = n > 0
+		if err := releaseMatchLocksTx(ctx, conn, at, note); err != nil {
+			return err
+		}
 		// What identified the owner is not needed any more. A card on the Radar
 		// list goes after it is taken off that list.
 		return txExec(ctx, conn, "forget released ban", `

@@ -351,14 +351,17 @@ UPDATE affiliate_commission_ledger
 // cancels more than was taken from it at one time, however often it is disputed
 // and won.
 func returnCardPaymentTx(ctx context.Context, conn *sql.Conn, accountID, paymentIntentID string, taken, refunded, shortfall int64, now time.Time) error {
-	var fee, done int64
+	var fee, restored, done int64
 	if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT c.price_credits - MAX(COALESCE(r.restore_credits, 0) - ?, 0) FROM plan_fee_charges c LEFT JOIN plan_fee_revocations r ON r.charge_id = c.id
-                  WHERE c.account_id = ? AND c.idempotency_key = ? AND c.idempotency_key <> ''), 0),
-       COALESCE((SELECT returned_credits FROM affiliate_payment_returns WHERE payment_intent_id = ?), 0)`,
-		refunded, accountID, unlimitedPaymentKeyPrefix+paymentIntentID, paymentIntentID).Scan(&fee, &done); err != nil {
+SELECT COALESCE((SELECT c.price_credits FROM plan_fee_charges c WHERE c.account_id = ?1 AND c.idempotency_key = ?2 AND c.idempotency_key <> ''), 0),
+       COALESCE((SELECT r.restore_credits FROM plan_fee_charges c JOIN plan_fee_revocations r ON r.charge_id = c.id
+                  WHERE c.account_id = ?1 AND c.idempotency_key = ?2 AND c.idempotency_key <> ''), 0),
+       COALESCE((SELECT returned_credits FROM affiliate_payment_returns WHERE payment_intent_id = ?3), 0)`,
+		accountID, unlimitedPaymentKeyPrefix+paymentIntentID, paymentIntentID).Scan(&fee, &restored, &done); err != nil {
 		return fmt.Errorf("affiliate commission: returned payment: %w", err)
 	}
+	// A refund that cancelled no commission took the restored balance itself.
+	fee -= max(restored-max(refunded-done, 0), 0)
 	used := min(shortfall, taken-fee-done)
 	if used <= 0 {
 		return nil
@@ -515,8 +518,8 @@ VALUES ('card_usage', ?, ?, ?, ?, ?, 'pending', ?, ?)`,
 const affiliateDebtSQL = `
 SELECT l.id, l.referrer_account_id, l.referred_account_id, l.owed_credits FROM affiliate_commission_ledger l INDEXED BY idx_acl_owed
  WHERE l.owed_credits > 0 AND (?1 = '' OR l.referrer_account_id = ?1)
-   AND (EXISTS (SELECT 1 FROM affiliate_commission_ledger a WHERE a.referrer_account_id = l.referrer_account_id AND a.status = 'available')
-        OR EXISTS (SELECT 1 FROM affiliate_ledger a WHERE a.referrer_account_id = l.referrer_account_id AND a.status = 'available'))
+   AND (EXISTS (SELECT 1 FROM affiliate_commission_ledger a WHERE a.referrer_account_id = l.referrer_account_id AND a.status = 'available' AND a.settled_credits < a.commission_credits)
+        OR EXISTS (SELECT 1 FROM affiliate_ledger a WHERE a.referrer_account_id = l.referrer_account_id AND a.status = 'available' AND a.settled_credits < a.commission_credits))
  ORDER BY l.id LIMIT ?2`
 
 // collectAffiliateDebtTx takes owed commission from the referrer's

@@ -337,8 +337,50 @@ DELETE FROM prepaid_key_spend_alerts
 		{name: "affiliate queue due", src: "code", class: "periodic", sql: affiliateDueSQL, want: []string{"idx_affiliate_queue_due"}},
 		{name: "affiliate queue finish", class: "periodic", src: "affiliate_queue.go", sql: `DELETE FROM affiliate_queue WHERE id = ?`},
 		{name: "affiliate mature", src: "code", class: "periodic", sql: affiliateMatureSQL, want: []string{"idx_acl_pending_mature"}},
-		{name: "affiliate debts", src: "code", class: "periodic", sql: affiliateDebtSQL, want: []string{"idx_al_referrer_status"}},
-		{name: "affiliate newest balance fee", src: "code", class: "periodic", sql: affiliateNewestFeeSQL},
+		{name: "affiliate debts", src: "code", class: "periodic", sql: affiliateDebtSQL, want: []string{"idx_acl_owed", "idx_acl_referrer_status", "idx_al_referrer_status"}},
+		{name: "affiliate newest balance fee", src: "code", class: "periodic", sql: affiliateNewestFeeSQL, want: []string{"(account_id=?)"}},
+		{name: "affiliate card usage row of the day", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+UPDATE affiliate_commission_ledger
+   SET spend_credits = spend_credits + ?1, commission_credits = commission_credits + ?2, mature_at_utc = ?3
+ WHERE id = (SELECT MAX(id) FROM affiliate_commission_ledger WHERE kind = 'card_usage' AND referred_account_id = ?4)
+   AND status = 'pending' AND reversed_at_utc = '' AND rate_bps = ?5 AND substr(accrued_at_utc, 1, 10) = ?6`, want: []string{"idx_acl_card_usage"}},
+		{name: "affiliate usage term", class: "hot", src: "affiliate_commissions.go",
+			sql: `SELECT started_at_utc FROM affiliate_payg_terms WHERE referred_account_id = ?`, want: []string{"(referred_account_id=?)"}},
+		{name: "affiliate returned payment", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+SELECT COALESCE((SELECT c.price_credits FROM plan_fee_charges c WHERE c.account_id = ?1 AND c.idempotency_key = ?2 AND c.idempotency_key <> ''), 0),
+       COALESCE((SELECT r.restore_credits FROM plan_fee_charges c JOIN plan_fee_revocations r ON r.charge_id = c.id
+                  WHERE c.account_id = ?1 AND c.idempotency_key = ?2 AND c.idempotency_key <> ''), 0),
+       COALESCE((SELECT returned_credits FROM affiliate_payment_returns WHERE payment_intent_id = ?3), 0)`, want: []string{"idx_plan_fee_charges_idem", "(payment_intent_id=?)"}},
+		{name: "affiliate newest card usage", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+SELECT id, accrued_at_utc FROM affiliate_commission_ledger
+ WHERE kind = 'card_usage' AND referred_account_id = ? AND reversed_at_utc = '' AND spend_credits > 0
+ ORDER BY id DESC LIMIT 1`, want: []string{"idx_acl_card_usage"}},
+		{name: "affiliate row to reverse", class: "periodic", src: "affiliate_commissions.go",
+			sql: `
+SELECT spend_credits, commission_credits, settled_credits, reversed_credits, owed_credits, status
+  FROM affiliate_commission_ledger WHERE id = ?`, want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "affiliate available commission", class: "periodic", src: "affiliate_commissions.go",
+			sql: `
+SELECT COALESCE((SELECT SUM(commission_credits - settled_credits) FROM affiliate_ledger WHERE referrer_account_id = ?1 AND status = 'available'), 0)
+     + COALESCE((SELECT SUM(commission_credits - settled_credits) FROM affiliate_commission_ledger WHERE referrer_account_id = ?1 AND status = 'available'), 0)`, want: []string{"idx_al_referrer_status", "idx_acl_referrer_status"}},
+		{name: "affiliate collected debt", class: "periodic", src: "affiliate_commissions.go",
+			sql: `UPDATE affiliate_commission_ledger SET owed_credits = owed_credits - ? WHERE id = ?`, want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "affiliate blocked row", class: "periodic", src: "affiliate_commissions.go",
+			sql: `
+UPDATE affiliate_commission_ledger
+   SET status = CASE WHEN settled_credits > 0 THEN 'converted' ELSE 'void' END,
+       commission_credits = CASE WHEN settled_credits > 0 THEN settled_credits ELSE commission_credits END,
+       reversed_at_utc = CASE WHEN settled_credits > 0 THEN '' ELSE ? END, settlement_ref = 'blocked_attribution'
+ WHERE id = ?`, want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "affiliate cursor", class: "periodic", src: "affiliate_queue.go",
+			sql: `SELECT value FROM affiliate_cursors WHERE name = ?`, want: []string{"(name=?)"}},
+		// The derived table is the bounded batch of new fees.
+		{name: "affiliate last plan fee", class: "periodic", src: "affiliate_queue.go",
+			sql: `
+SELECT COALESCE(MAX(id), ?1) FROM (SELECT id FROM plan_fee_charges WHERE id > ?1 ORDER BY id LIMIT ?2)`, want: []string{"INTEGER PRIMARY KEY (rowid>?)"}, allowScan: []string{"(subquery-2)", "(subquery-1)"}},
 		{name: "affiliate card funds", class: "hot", src: "affiliate_commissions.go",
 			sql: `
 SELECT COALESCE((SELECT SUM(credited_credits - clawback_offset_credits - refunded_credits) FROM prepaid_stripe_payments WHERE account_id = ?1), 0)

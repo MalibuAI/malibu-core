@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -182,4 +183,38 @@ SELECT 'card_usage', 'ref', 'b' || i, 100, 500, 5, 'pending', '2026', '2026' FRO
 	if conv.CommissionCredits != 3200-300 || owed() != 0 {
 		t.Fatalf("converted %d, owed %d", conv.CommissionCredits, owed())
 	}
+}
+
+// Balance given back by staff and spent again is not taken twice by a return in steps.
+func TestAffiliateRestoredPeriodReturnedInSteps(t *testing.T) {
+	for name, steps := range map[string][]int64{"refunds": {10_000_000, 20_000_000, 29_000_000}, "refund then dispute": {15_000_000, -14_000_000}} {
+		t.Run(name, func(t *testing.T) {
+			s, ctx, now := auSetup(t)
+			auAttr(t, s, "ref", "u1", now)
+			ok(t, e2(s.BindStripeCustomer(ctx, "u1", "cus_u1", now)))
+			ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_p", EventType: "checkout.session.completed", PaymentIntentID: "pi_period",
+				AccountID: "u1", StripeCustomerID: "cus_u1", AmountCredits: 29_000_000, UnlimitedSeats: 1}, now)))
+			ok(t, e2(s.RevokeUnlimited(ctx, RevokeUnlimitedInput{AccountID: "u1", Reason: UnlimitedRevokeReasonOperatorConvertPAYG, RestoreCredits: true, IdempotencyKey: "k"}, uMn(now, 1))))
+			apSpend(t, s, "u1", "r1", 28_000_000, uMn(now, 2))
+			for i, n := range steps {
+				at, ev := uMn(now, 3+i), fmt.Sprint("ev", i)
+				if n < 0 {
+					ok(t, e2(s.ApplyStripeDisputeCreated(ctx, ev, "dp1", "pi_period", -n, at)))
+				} else {
+					ok(t, e2(s.ApplyStripeRefund(ctx, ev, "pi_period", n, at)))
+				}
+			}
+			auWant(t, auDash(t, s, uDy(now, 1)), 0, 0, 0)
+		})
+	}
+}
+
+// Debts whose affiliate has nothing left to take do not hold up the others.
+func TestAffiliateUncollectableDebtsDoNotBlock(t *testing.T) {
+	s, _, now := auSetup(t)
+	mx(t, s, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 122)
+INSERT INTO affiliate_commission_ledger (kind, referrer_account_id, referred_account_id, spend_credits, rate_bps, commission_credits, settled_credits, reversed_credits, owed_credits, status, accrued_at_utc, mature_at_utc)
+SELECT 'card_usage', CASE WHEN i > 120 THEN 'ref' ELSE 'r' || ((i + 1) / 2) END, 'b' || i, 100, 500, CASE WHEN i % 2 = 1 THEN 5 WHEN i > 120 THEN 9 ELSE 0 END,
+       (i % 2) * 5, (i % 2) * 5, (i % 2) * 5, CASE WHEN i % 2 = 1 THEN 'converted' ELSE 'available' END, '2026', '2026' FROM n`)
+	auWant(t, auDash(t, s, now), 0, 4, 9)
 }

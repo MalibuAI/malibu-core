@@ -171,7 +171,33 @@ function assertCompatibleFlopRuntime(api, createOpts, incompatibleErr) {
   }
 }
 
-function wrapGuardedFlopClient(rawApi, tearDown, createOpts, incompatibleErr = null) {
+// Mirrors @flop-labs/sdk HAS_STATUS_RPC passed by FlopClient.createWithKeypair -> connectFlopApi.
+// All FLOP runtime types and signed extensions come from Substrate Metadata V14 during
+// ApiPromise.create(); in-process KeyringPairs sign directly in tx.signAndSend / tx.signAsync,
+// while external wallet signers ({ address, signer }) attach via api.setSigner(pair.signer).
+const FLOP_CUSTOM_RPC = Object.freeze({
+  hasStation: {
+    checkHTLCStatus: {
+      description: "Read HTLC status and its authenticated quote digest",
+      params: [{ name: "hash_lock", type: "Text" }],
+      type: "Json",
+    },
+  },
+});
+
+async function resolveRpcProviderCtor(polkadotApi, kind, deps) {
+  const prop = kind === "ws" ? "WsProvider" : "HttpProvider";
+  if (typeof polkadotApi?.[prop] === "function") {
+    return polkadotApi[prop];
+  }
+  const rpcProviderMod = await (deps.polkadotRpcProvider ?? import("@polkadot/rpc-provider"));
+  if (typeof rpcProviderMod?.[prop] === "function") {
+    return rpcProviderMod[prop];
+  }
+  throw new Error(`missing ${prop} in @polkadot/api and @polkadot/rpc-provider`);
+}
+
+function wrapGuardedFlopClient(rawApi, tearDown, createOpts, incompatibleErr = null, pair = undefined) {
   let runtimeError = null;
   let disconnectPromise = null;
   let onDecorated = null;
@@ -209,6 +235,14 @@ function wrapGuardedFlopClient(rawApi, tearDown, createOpts, incompatibleErr = n
       if (runtimeError) throw runtimeError;
       return rawApi;
     },
+    get signer() {
+      if (runtimeError) throw runtimeError;
+      return pair;
+    },
+    get address() {
+      if (runtimeError) throw runtimeError;
+      return pair?.address;
+    },
     disconnect,
   };
 }
@@ -221,31 +255,48 @@ function wrapGuardedFlopClient(rawApi, tearDown, createOpts, incompatibleErr = n
  * (e.g. 1014062 while @flop-labs/sdk@0.19.1 still caps at 1014058).
  */
 export async function connectCompatibleFlopClient(sdk, rpc, pair, createOpts, deps = {}) {
-  let sdkErr;
+  let sdkErr = null;
   try {
     const client = await sdk.FlopClient.createWithKeypair(rpc, pair, createOpts);
     const rawApi = client.api;
-    if (typeof client?.onRuntimeUpgrade === "function") {
-      if (typeof rawApi?.off === "function") {
-        rawApi.off("decorated", client.onRuntimeUpgrade);
-      } else if (typeof rawApi?.removeListener === "function") {
-        rawApi.removeListener("decorated", client.onRuntimeUpgrade);
-      }
-    } else if (typeof rawApi?.removeAllListeners === "function") {
-      rawApi.removeAllListeners("decorated");
-    } else if (typeof rawApi?.off === "function") {
-      try {
-        rawApi.off("decorated");
-      } catch {
-        // Ignore emitter implementations requiring a listener reference.
-      }
+    const offFn =
+      typeof rawApi?.off === "function"
+        ? rawApi.off.bind(rawApi)
+        : typeof rawApi?.removeListener === "function"
+          ? rawApi.removeListener.bind(rawApi)
+          : null;
+    if (typeof client?.onRuntimeUpgrade === "function" && offFn) {
+      // @flop-labs/sdk@0.19.1 FlopClient (dist/client.js) attaches its own arrow-property
+      // `api.on("decorated", this.onRuntimeUpgrade)` and detaches that exact reference in
+      // `disconnect()`. Remove only that listener so other "decorated" subscribers remain intact.
+      offFn("decorated", client.onRuntimeUpgrade);
+      return wrapGuardedFlopClient(
+        rawApi,
+        () => (typeof client?.disconnect === "function" ? client.disconnect() : rawApi?.disconnect?.()),
+        createOpts,
+        null,
+        pair,
+      );
     }
-    return wrapGuardedFlopClient(
-      rawApi,
-      () => (typeof client?.disconnect === "function" ? client.disconnect() : rawApi?.disconnect?.()),
-      createOpts,
-      null,
-    );
+    const isRealFlopClient =
+      (typeof sdk?.FlopClient === "function" && client instanceof sdk.FlopClient) ||
+      client?.constructor?.name === "FlopClient";
+    if (!isRealFlopClient) {
+      return wrapGuardedFlopClient(
+        rawApi,
+        () => (typeof client?.disconnect === "function" ? client.disconnect() : rawApi?.disconnect?.()),
+        createOpts,
+        null,
+        pair,
+      );
+    }
+    // If a future FlopClient release hides its decorated trap behind a private closure
+    // (no public client.onRuntimeUpgrade reference to detach selectively), tear down the
+    // unguardable FlopClient and connect via our verified @polkadot/api fallback rather
+    // than leaving an active trap or blindly stripping all "decorated" subscribers.
+    await Promise.resolve(
+      typeof client?.disconnect === "function" ? client.disconnect() : rawApi?.disconnect?.(),
+    ).catch(() => {});
   } catch (err) {
     if (!isRuntimeIncompatibleError(err)) {
       throw err;
@@ -263,9 +314,11 @@ export async function connectCompatibleFlopClient(sdk, rpc, pair, createOpts, de
   const polkadotApi = await (deps.polkadotApi ?? import("@polkadot/api"));
   let provider;
   if (protocol === "ws:" || protocol === "wss:") {
-    provider = new polkadotApi.WsProvider(endpoint);
+    const WsProviderCtor = await resolveRpcProviderCtor(polkadotApi, "ws", deps);
+    provider = new WsProviderCtor(endpoint);
   } else if (protocol === "http:" || protocol === "https:") {
-    provider = new polkadotApi.HttpProvider(endpoint);
+    const HttpProviderCtor = await resolveRpcProviderCtor(polkadotApi, "http", deps);
+    provider = new HttpProviderCtor(endpoint);
   } else {
     throw new Error(`unsupported FLOP RPC protocol: ${protocol}`);
   }
@@ -279,6 +332,10 @@ export async function connectCompatibleFlopClient(sdk, rpc, pair, createOpts, de
       provider,
       noInitWarn: true,
       throwOnConnect: true,
+      rpc: createOpts?.rpc ? { ...FLOP_CUSTOM_RPC, ...createOpts.rpc } : FLOP_CUSTOM_RPC,
+      ...(createOpts?.types ? { types: createOpts.types } : {}),
+      ...(createOpts?.typesBundle ? { typesBundle: createOpts.typesBundle } : {}),
+      ...(createOpts?.signedExtensions ? { signedExtensions: createOpts.signedExtensions } : {}),
     });
   } catch (syncErr) {
     await Promise.resolve(provider?.disconnect?.()).catch(() => {});
@@ -314,6 +371,9 @@ export async function connectCompatibleFlopClient(sdk, rpc, pair, createOpts, de
 
   try {
     assertCompatibleFlopRuntime(api, createOpts, sdkErr);
+    if (pair && typeof pair === "object" && "signer" in pair && pair.signer && typeof api?.setSigner === "function") {
+      api.setSigner(pair.signer);
+    }
   } catch (verifyErr) {
     if (typeof api?.disconnect === "function") {
       await Promise.resolve(api.disconnect()).catch(() => {});
@@ -334,17 +394,21 @@ export async function connectCompatibleFlopClient(sdk, rpc, pair, createOpts, de
     },
     createOpts,
     sdkErr,
+    pair,
   );
+}
+
+function priorityTipFloorWei(multiplierRaw, method) {
+  return multiplierRaw >= FIFTY_X_FEE_MULTIPLIER && OPEN_PRIORITY_METHODS.has(method)
+    ? HIGH_CONGESTION_OPEN_TIP_FLOOR_WEI
+    : TIP_FLOOR_WEI;
 }
 
 function computePriorityTipWei(refTime, multiplierRaw, method) {
   if (multiplierRaw < TEN_X_FEE_MULTIPLIER) {
     return 0n;
   }
-  const floorTip =
-    multiplierRaw >= FIFTY_X_FEE_MULTIPLIER && OPEN_PRIORITY_METHODS.has(method)
-      ? HIGH_CONGESTION_OPEN_TIP_FLOOR_WEI
-      : TIP_FLOOR_WEI;
+  const floorTip = priorityTipFloorWei(multiplierRaw, method);
   const factor = refTime > 0n ? PRIORITY_REF_TIME_NUM / refTime : 1n;
   const satTip = factor > 0n ? MAX_U64 / factor : FALLBACK_SAT_TIP_WEI;
   let tip = satTip + TIP_BUFFER_WEI;
@@ -444,10 +508,11 @@ async function resolveDynamicTipWei(tx, signerAddr, method, rawMultiplier) {
       const info = await tx.paymentInfo(signerAddr);
       return computePriorityTipWei(extractRefTime(info), multiplierRaw, method);
     } catch (err) {
+      const fallbackTip = priorityTipFloorWei(multiplierRaw, method);
       process.stderr?.write?.(
-        `flop-bridge: paymentInfo failed under >=10x fee multiplier on ${method}, falling back to floor tip: ${err?.message || err}\n`,
+        `flop-bridge: paymentInfo failed under >=10x fee multiplier on ${method}, falling back to ${fallbackTip} wei floor tip: ${err?.message || err}\n`,
       );
-      return TIP_FLOOR_WEI;
+      return fallbackTip;
     }
   }
   return computePriorityTipWei(0n, multiplierRaw, method);

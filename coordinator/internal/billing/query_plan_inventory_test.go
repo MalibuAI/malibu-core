@@ -73,9 +73,6 @@ func planInventoryCoordinator() []planCase {
 		{name: "reseller crypto-only routed holds", class: "hot", src: "reseller.go",
 			sql:  `SELECT COALESCE(SUM(bound_credits), 0) FROM routed_holds WHERE account_id = ? AND funding = 'prepaid' AND status = 'active' AND crypto_only = 1`,
 			want: []string{"(account_id=? AND status=? AND funding=?)"}},
-		{name: "reseller topup idempotency prune", class: "periodic", src: "key_budget.go",
-			sql:  `DELETE FROM reseller_key_topup_idempotency WHERE rowid IN (SELECT rowid FROM reseller_key_topup_idempotency WHERE created_at_utc < ? LIMIT 100)`,
-			want: []string{"idx_reseller_topup_idem_created"}},
 		{name: "request has open hold", class: "hot", src: "key_budget.go",
 			sql: `SELECT EXISTS(SELECT 1 FROM prepaid_holds WHERE account_id = ?1 AND request_id = ?2 AND status <> 'charged') OR EXISTS(SELECT 1 FROM promo_credit_holds WHERE account_id = ?1 AND request_id = ?2 AND source_type = 'fleet' AND status <> 'charged') OR EXISTS(SELECT 1 FROM routed_holds rh LEFT JOIN routed_billing_charges rc ON rc.hold_id = rh.hold_id WHERE rh.account_id = ?1 AND rh.request_id = ?2 AND rh.funding = 'prepaid' AND rc.hold_id IS NULL) OR EXISTS(SELECT 1 FROM media_holds mh LEFT JOIN media_billing_charges mc ON mc.hold_id = mh.hold_id WHERE mh.account_id = ?1 AND mh.request_id = ?2 AND mh.funding = 'prepaid' AND mc.hold_id IS NULL)`},
 		// --- hot path: routed holds, Unlimited and Pass admission ---

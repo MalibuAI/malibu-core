@@ -1452,9 +1452,6 @@ UPDATE prepaid_key_budgets
 			return fmt.Errorf("key budget: topup: %w", err)
 		}
 		if idempotencyKey != "" {
-			// Opportunistically bound table growth (7-day retention, small batch).
-			cutoffStr := now.UTC().Add(-7 * 24 * time.Hour).Format("2006-01-02T15:04:05.000000000Z")
-			_, _ = conn.ExecContext(ctx, `DELETE FROM reseller_key_topup_idempotency WHERE rowid IN (SELECT rowid FROM reseller_key_topup_idempotency WHERE created_at_utc < ? LIMIT 100)`, cutoffStr)
 			if _, err := conn.ExecContext(ctx, `
 INSERT INTO reseller_key_topup_idempotency
     (account_id, key_id, idempotency_key, delta_credits, budget_after_credits, created_at_utc)

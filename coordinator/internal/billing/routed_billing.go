@@ -494,9 +494,6 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_routed_holds_pass_active ON routed_holds(account_id) WHERE status = 'active' AND pass_applied = 1`); err != nil {
 		return fmt.Errorf("routed billing: ensure idx_routed_holds_pass_active: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_routed_holds_crypto_only_active ON routed_holds(account_id) WHERE funding = 'prepaid' AND status = 'active' AND crypto_only = 1`); err != nil {
-		return fmt.Errorf("routed billing: ensure idx_routed_holds_crypto_only_active: %w", err)
-	}
 	// Authoritative coordinator attribution table linking routed charges to
 	// supplier_offer_id using integer micro-USD credits matching
 	// routed_billing_charges.gross_credits. Follow-up Coordinator seller-ledger
@@ -941,21 +938,19 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		// on a reseller account or an account with any reseller child key,
 		// fail closed so an unattributed request cannot bypass isolation.
 		isChild := in.ChildKey
-		if !isChild {
-			if in.KeyID != "" {
-				dbIsChild, cErr := isResellerChildKeyTx(ctx, conn, in.AccountID, in.KeyID)
-				if cErr != nil {
-					return cErr
-				}
-				isChild = dbIsChild
-			} else {
-				blocked, bErr := resellerUnattributedBlockedTx(ctx, conn, in.AccountID)
-				if bErr != nil {
-					return bErr
-				}
-				if blocked {
-					return ErrChildKeyForbidden
-				}
+		if in.KeyID != "" {
+			dbIsChild, cErr := isResellerChildKeyTx(ctx, conn, in.AccountID, in.KeyID)
+			if cErr != nil {
+				return cErr
+			}
+			isChild = isChild || dbIsChild
+		} else if !isChild {
+			blocked, bErr := resellerUnattributedBlockedTx(ctx, conn, in.AccountID)
+			if bErr != nil {
+				return bErr
+			}
+			if blocked {
+				return ErrChildKeyForbidden
 			}
 		}
 		if isChild {

@@ -194,14 +194,20 @@ func (s *Store) UpsertResellerAccount(ctx context.Context, in ResellerAccountInp
 	maxKeys := in.MaxActiveChildKeys
 	if maxKeys <= 0 {
 		maxKeys = DefaultResellerMaxActiveChildKeys
+	} else if maxKeys > 100_000 {
+		return ResellerAccount{}, ErrPrepaidInvalid
 	}
 	defaultRPM := in.DefaultRPM
 	if defaultRPM <= 0 {
 		defaultRPM = DefaultResellerRPMPerChildKey
+	} else if defaultRPM > 10_000 {
+		return ResellerAccount{}, ErrPrepaidInvalid
 	}
 	defaultConc := in.DefaultConcurrency
 	if defaultConc <= 0 {
 		defaultConc = DefaultResellerConcurrencyPerChild
+	} else if defaultConc > 500 {
+		return ResellerAccount{}, ErrPrepaidInvalid
 	}
 	if note == "" {
 		note = "reseller account allowlist (crypto/wire only)"
@@ -297,6 +303,9 @@ UPDATE reseller_accounts SET status = ?, updated_at_utc = ? WHERE account_id = ?
 		action := "suspend"
 		if status == ResellerStatusActive {
 			action = "resume"
+			if _, err := blockAccountCardsTx(ctx, conn, accountID, "auto-blocked: reseller account (crypto/wire only)", now); err != nil {
+				return err
+			}
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO reseller_admin_audit

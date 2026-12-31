@@ -1458,6 +1458,7 @@ func runCoordinator() (exitCode int) {
 	startUnlimitedRoutedHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	if billingStore != nil {
 		startSellerPromotionJob(shutdownCtx, billingStore, moneySQLiteActivity, logger)
+		startPassNonstopJob(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	}
 	startMediaHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startProviderEarningsRollupRefresher(shutdownCtx, billingStore, moneySQLiteActivity, logger)

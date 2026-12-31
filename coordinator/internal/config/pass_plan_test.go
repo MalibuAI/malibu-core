@@ -85,6 +85,12 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 			p.AbusePacing.SoftPaceUnitsPerHour = 100_000
 			p.AbusePacing.DeepPaceUnitsPerHour = 200_000
 		}},
+		{"negative tier soft pace", func(p *PassPlanConfig) { p.AbusePacing.SoftPaceUnitsPerHourByTier.Pass = -1 }},
+		{"unknown nonstop mode", func(p *PassPlanConfig) { p.AbusePacing.Nonstop.Mode = "on" }},
+		{"nonstop without limits", func(p *PassPlanConfig) { p.AbusePacing.Nonstop.Mode = PassNonstopDryRun }},
+		{"nonstop rolling limit over window", func(p *PassPlanConfig) {
+			p.AbusePacing.Nonstop = PassNonstopConfig{Mode: PassNonstopEnforce, MinRequestsPerHour: 2, MinActiveHours: 4, ConsecutiveDays: 2, ReleaseDays: 2, RepeatWindowDays: 9, RollingHours: 5, RollingMinActiveHours: 6}
+		}},
 		{"scorer interval too low", func(p *PassPlanConfig) { p.AbusePacing.ScorerIntervalSeconds = 10 }},
 	}
 	for _, tc := range badCases {

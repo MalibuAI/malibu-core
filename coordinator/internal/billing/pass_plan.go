@@ -524,9 +524,10 @@ func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanCo
 	effectiveMaxSlots := tierCfg.MaxConcurrentSlots
 	var paceCapUnits int64
 	if pacingActive {
-		effectiveMaxSlots, paceCapUnits = 1, cfg.AbusePacing.SoftPaceUnitsPerHour
+		effectiveMaxSlots, paceCapUnits = 1, cfg.AbusePacing.SoftPaceFor(sub.Tier)
 		if paceTier == PassAbusePaceDeep {
-			paceCapUnits = cfg.AbusePacing.DeepPaceUnitsPerHour
+			// Never looser than the tier's soft pace.
+			paceCapUnits = min(paceCapUnits, cfg.AbusePacing.DeepPaceUnitsPerHour)
 		}
 	}
 	if effectiveMaxSlots <= 0 {
@@ -551,6 +552,9 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		openCount++
 		if openCount >= effectiveMaxSlots {
 			_ = holdRows.Close()
+			if pacingActive {
+				return PassAdmit{}, errPassPacedSlotsBusy
+			}
 			return PassAdmit{}, ErrPassSlotsBusy
 		}
 		openProvisionalUnits = saturatingAddInt64(openProvisionalUnits, passFairUseUnits(tierCfg, maxP, 0, maxO))
@@ -576,10 +580,15 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		}
 	}
 
-	// 1b. Silent slow-lane rolling-1h cap when pacing is active (opt-in PAYG
-	// fallback bypasses the pause and falls through to normal prepaid billing).
+	// 1b. Slow-lane hourly cap when pacing is active (opt-in PAYG fallback
+	// bypasses the pause and falls through to normal prepaid billing). Soft
+	// counts the current UTC clock hour; deep also counts the hour before.
 	if pacingActive && paceCapUnits > 0 {
-		units, _, err := sumPassUsageTx(ctx, conn, accountID, curBucket-passHourMs, curBucket)
+		firstBucket := curBucket
+		if paceTier == PassAbusePaceDeep {
+			firstBucket -= passHourMs
+		}
+		units, _, err := sumPassUsageTx(ctx, conn, accountID, firstBucket, curBucket)
 		if err != nil {
 			return PassAdmit{}, err
 		}
@@ -587,7 +596,12 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 			if sub.PaygFallback {
 				return PassAdmit{PaygFallback: true}, nil
 			}
-			return PassAdmit{}, &PassPaceError{Tier: paceTier, RetryAfter: time.Minute}
+			retry := time.Minute
+			if paceTier == PassAbusePaceSoft && units >= paceCapUnits {
+				// Only the next clock hour makes room again.
+				retry = max(time.Duration(curBucket+passHourMs-nowMs)*time.Millisecond, time.Second)
+			}
+			return PassAdmit{}, &PassPaceError{Tier: paceTier, RetryAfter: retry}
 		}
 	}
 
@@ -925,9 +939,15 @@ func passAbusePaceRank(tier string) int {
 }
 
 // SetPassAbusePaceTier unconditionally sets abuse_pace_tier (operator override/clear).
-// Returns the Stripe subscription ID and whether tier transitioned to deep. Never revokes.
-func (s *Store) SetPassAbusePaceTier(ctx context.Context, accountID, tier string, now time.Time) (string, bool, error) {
-	return s.setPassAbusePaceTier(ctx, accountID, tier, false, now)
+// note is optional and kept in the pace history. Returns the Stripe subscription
+// ID and whether tier transitioned to deep. Never revokes.
+func (s *Store) SetPassAbusePaceTier(ctx context.Context, accountID, tier, note string, now time.Time) (string, bool, error) {
+	if note = strings.TrimSpace(note); note == "" {
+		note = "set by operator"
+	} else if !validAccountFreezeNote(note) {
+		return "", false, ErrPlanInvalidInput
+	}
+	return s.setPassAbusePaceTier(ctx, accountID, tier, passPaceSourceOperator, note, now)
 }
 
 // EscalatePassAbusePaceTier monotonically escalates abuse_pace_tier (none -> soft -> deep).
@@ -935,10 +955,10 @@ func (s *Store) EscalatePassAbusePaceTier(ctx context.Context, accountID, tier s
 	if norm, ok := normalizePassAbusePaceTier(tier); !ok || norm == PassAbusePaceNone {
 		return "", false, ErrPlanInvalidInput
 	}
-	return s.setPassAbusePaceTier(ctx, accountID, tier, true, now)
+	return s.setPassAbusePaceTier(ctx, accountID, tier, passPaceSourceScorer, "abuse score", now)
 }
 
-func (s *Store) setPassAbusePaceTier(ctx context.Context, accountID, tier string, onlyEscalate bool, now time.Time) (subID string, transitionedToDeep bool, err error) {
+func (s *Store) setPassAbusePaceTier(ctx context.Context, accountID, tier, source, reason string, now time.Time) (subID string, transitionedToDeep bool, err error) {
 	accountID = unlimTrim(accountID)
 	normTier, ok := normalizePassAbusePaceTier(tier)
 	if !unlimitedAccountIDPattern.MatchString(accountID) || !ok {
@@ -946,7 +966,6 @@ func (s *Store) setPassAbusePaceTier(ctx context.Context, accountID, tier string
 	}
 	now = utcNow(now)
 	nowMs := now.UnixMilli()
-	stamp := now.Format(unlimTSFmt)
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		sub, active, err := currentPassSubscriptionTx(ctx, conn, accountID, nowMs)
 		if err != nil {
@@ -957,17 +976,20 @@ func (s *Store) setPassAbusePaceTier(ctx context.Context, accountID, tier string
 		}
 		subID = sub.StripeSubscriptionID
 		prevTier := strings.ToLower(strings.TrimSpace(sub.AbusePaceTier))
-		if onlyEscalate && passAbusePaceRank(normTier) <= passAbusePaceRank(prevTier) {
-			return nil
-		}
 		if prevTier == normTier {
+			if normTier != PassAbusePaceSoft {
+				return nil
+			}
+			// Whoever confirms a slowdown of the nonstop rule takes it over, so
+			// that the rule does not release it (SPEC-005 §2.1l).
+			if owner, _, err := passPaceOwnerQ(ctx, conn, subID); err != nil || owner != passPaceSourceNonstop {
+				return err
+			}
+		} else if source == passPaceSourceScorer && passAbusePaceRank(normTier) < passAbusePaceRank(prevTier) {
 			return nil
 		}
-		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractPassPlan); err != nil {
-			return fmt.Errorf("pass: compat floor: %w", err)
-		}
-		if _, err := conn.ExecContext(ctx, `UPDATE pass_subscriptions SET abuse_pace_tier = ?, updated_at_utc = ? WHERE id = ?`, normTier, stamp, sub.ID); err != nil {
-			return fmt.Errorf("pass: update abuse_pace_tier: %w", err)
+		if err := changePassPaceTx(ctx, conn, sub, normTier, source, reason, false, now); err != nil {
+			return err
 		}
 		transitionedToDeep = prevTier != PassAbusePaceDeep && normTier == PassAbusePaceDeep
 		return nil

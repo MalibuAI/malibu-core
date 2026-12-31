@@ -52,6 +52,11 @@ func withPlans(base http.Handler, cfg *config.Config, billingStore *billing.Stor
 		Store:               billingStore,
 		Logger:              logger.With().Str("subsystem", "plans_non_renewal").Logger(),
 	}))
+	mux.Handle(plansapi.PassNonstopNoticesPath, plansapi.NewPassNonstopNoticesHandler(plansapi.UnlimitedNudgeDeps{
+		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
+		Store:               billingStore,
+		Logger:              logger.With().Str("subsystem", "plans_pass_nonstop").Logger(),
+	}))
 	mux.Handle(plansapi.RecentPaymentEventsPath, plansapi.NewRecentPaymentEventsHandler(plansapi.RecentPaymentEventsDeps{
 		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
 		Store:               billingStore,
@@ -121,6 +126,7 @@ func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billi
 	passAdmin := plansapi.NewPassAdminHandler(deps)
 	mux.Handle(plansapi.AdminPassRevokePath, passAdmin)
 	mux.Handle(plansapi.AdminPassPacePath, passAdmin)
+	mux.Handle(plansapi.AdminPassNonstopExemptionPath, passAdmin)
 	mux.Handle(plansapi.AdminUnlimitedGrantPath, plansapi.NewUnlimitedGrantHandler(deps))
 	mux.Handle(plansapi.AdminCreditGrantPath, plansapi.NewCreditGrantHandler(deps))
 	freeze := plansapi.NewAccountFreezeHandler(deps)

@@ -131,7 +131,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "d0900a523d37fe7020067702ae62fda0610bc8bd8a404e2416159df71b03320a",
+      "spec_sha256": "84585d57dad2cf6a2ffe5b9d58b20d8b4a76d02653cf83612bd2d372eadf2396",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -155,6 +155,8 @@
         "coordinator/internal/billing/renewal_locks.go",
         "coordinator/internal/billing/subscription_bans.go",
         "coordinator/internal/plansapi/plan_non_renewal.go",
+        "coordinator/internal/billing/pass_nonstop.go",
+        "coordinator/internal/plansapi/pass_nonstop.go",
         "coordinator/internal/billing/card_payment_pause.go",
         "coordinator/internal/prepaid/stripe_card_pause.go",
         "coordinator/internal/prepaid/stripe_unlimited_period.go",
@@ -298,7 +300,7 @@
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "da8ce8898615e136f5542f71dd7e031b1888034af319c3c58163ff009c7cf8ed",
+      "spec_sha256": "bcab7ba1c03073bb138f748f0e1eda8dfe4f1857f3214f149bc18c11aef651da",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [
@@ -324,7 +326,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "757ba226dc221d8c4872f292648955236d60a5d8200f789c9eac1935319041f7",
+      "spec_sha256": "ea82181e5defa3c991d2f1145018b7c0713f5d3ad80cee83182f0a9a53b90ad1",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "606a45a1ce9b527d6de189da85df4bddfe7bf6641f10821750a65af3dba8643e",
       "modeled_files": [
@@ -332,6 +334,8 @@
         "coordinator/internal/billing/renewal_locks.go",
         "coordinator/internal/billing/subscription_bans.go",
         "coordinator/internal/plansapi/plan_non_renewal.go",
+        "coordinator/internal/billing/pass_nonstop.go",
+        "coordinator/internal/plansapi/pass_nonstop.go",
         "coordinator/internal/billing/prepaid.go",
         "coordinator/internal/billing/prepaid_stripe.go",
         "coordinator/internal/billing/card_payment_pause.go",

@@ -1442,6 +1442,7 @@ INSERT INTO routed_holds (
 		s.notifyKeySpendAlert()
 	}
 	s.alertOnKeyBudgetReached(ctx, err, in.AccountID, in.KeyID, in.Now)
+	s.notePassPacedRefusal(err, in.AccountID, in.Now)
 	if err != nil && overflowCause != nil && isUnlimitedOverflowFundingRefusal(err) {
 		// The overflow could not be funded: refuse as the covered request
 		// would have been refused (429), never with a billing error.

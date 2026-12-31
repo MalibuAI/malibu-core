@@ -431,6 +431,7 @@ type adminPassRevokeRequest struct {
 type adminPassPaceRequest struct {
 	AccountID string `json:"account_id"`
 	Tier      string `json:"tier"`
+	Note      string `json:"note,omitempty"` // kept in the pace history
 }
 
 func (h *PassAdminHandler) now() time.Time {
@@ -450,6 +451,8 @@ func (h *PassAdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveRevoke(w, r)
 	case AdminPassPacePath:
 		h.servePace(w, r)
+	case AdminPassNonstopExemptionPath:
+		h.serveNonstopExemption(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}
@@ -476,7 +479,7 @@ func (h *PassAdminHandler) servePace(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "account_id and tier (none, soft, deep) are required")
 		return
 	}
-	subID, toDeep, err := h.deps.Store.SetPassAbusePaceTier(r.Context(), req.AccountID, tier, h.now())
+	subID, toDeep, err := h.deps.Store.SetPassAbusePaceTier(r.Context(), req.AccountID, tier, req.Note, h.now())
 	if err != nil {
 		if errors.Is(err, billing.ErrPassNotFound) {
 			writeError(w, http.StatusNotFound, "invalid_request_error", "pass_not_found", "No active Pass subscription")

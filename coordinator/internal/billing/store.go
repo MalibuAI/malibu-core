@@ -40,6 +40,10 @@ type Store struct {
 	unlimitedCfg atomic.Pointer[config.UnlimitedPlanConfig]
 	// passCfg is pass_plan config; nil means the defaults (sales off).
 	passCfg atomic.Pointer[config.PassPlanConfig]
+	// passPaced holds the slow lane's refusals until RunPassNonstop stores them.
+	passPaced passPacedCounter
+	// passNonstopDone is the last UTC day (start in ms) that RunPassNonstop finished.
+	passNonstopDone atomic.Int64
 	// freeAccessCfg is free_access config; nil means the defaults (off).
 	freeAccessCfg atomic.Pointer[config.FreeAccessConfig]
 	// freeAccessCapLoggedDay is the UTC day whose global free cap exhaustion

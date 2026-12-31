@@ -554,7 +554,7 @@ func TestPassAbusePacingConcurrencyAndRollingCap(t *testing.T) {
 	if row, ok, _ := store.GetPassSubscriptionByID(ctx, "sub_pace_1"); !ok || row.AbusePaceTier != PassAbusePaceDeep || row.Status != "active" {
 		t.Fatalf("expected active deep sub: %+v", row)
 	}
-	if _, toDeep, err := store.SetPassAbusePaceTier(ctx, "acct_pace", PassAbusePaceNone, now); err != nil || toDeep {
+	if _, toDeep, err := store.SetPassAbusePaceTier(ctx, "acct_pace", PassAbusePaceNone, "", now); err != nil || toDeep {
 		t.Fatalf("operator clear: %v %v", toDeep, err)
 	}
 }
@@ -626,7 +626,7 @@ func TestPassPaygFallbackCapsPacingAndSlots(t *testing.T) {
 				c := zeroedCaps()
 				c.Tiers.Pass.Day1UnitsCap = 500
 				store.SetPassPlanConfig(c)
-				if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, now); err != nil {
+				if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, "", now); err != nil {
 					t.Fatalf("clear pace: %v", err)
 				}
 			},
@@ -644,7 +644,7 @@ func TestPassPaygFallbackCapsPacingAndSlots(t *testing.T) {
 				c.Tiers.Pass.Rolling24hUnitsCap = 500
 				c.Tiers.Pass.Rolling7dUnitsCap = 0
 				store.SetPassPlanConfig(c)
-				if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, now); err != nil {
+				if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, "", now); err != nil {
 					t.Fatalf("clear pace: %v", err)
 				}
 			},
@@ -662,7 +662,7 @@ func TestPassPaygFallbackCapsPacingAndSlots(t *testing.T) {
 				c.AbusePacing.SoftPaceUnitsPerHour = 500
 				c.AbusePacing.DeepPaceUnitsPerHour = 200
 				store.SetPassPlanConfig(c)
-				if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceSoft, now); err != nil {
+				if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceSoft, "", now); err != nil {
 					t.Fatalf("set soft pace: %v", err)
 				}
 			},
@@ -680,7 +680,7 @@ func TestPassPaygFallbackCapsPacingAndSlots(t *testing.T) {
 				c.AbusePacing.SoftPaceUnitsPerHour = 500
 				c.AbusePacing.DeepPaceUnitsPerHour = 200
 				store.SetPassPlanConfig(c)
-				if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceDeep, now); err != nil {
+				if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceDeep, "", now); err != nil {
 					t.Fatalf("set deep pace: %v", err)
 				}
 			},
@@ -781,7 +781,7 @@ VALUES (?, ?, 1, 1, 100000, 100000, ?)`, acct, day, stamp); err != nil {
 		c := zeroedCaps()
 		c.Tiers.Pass.Rolling24hUnitsCap = 500
 		store.SetPassPlanConfig(c)
-		if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, now); err != nil {
+		if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, "", now); err != nil {
 			t.Fatalf("clear pace: %v", err)
 		}
 		_, err := store.LateAdmitRoutedHold(ctx, RoutedLateAdmission{
@@ -812,7 +812,7 @@ VALUES (?, ?, 1, 1, 100000, 100000, ?)`, acct, day, stamp); err != nil {
 	t.Run("slots_busy_still_blocks_with_fallback", func(t *testing.T) {
 		c := zeroedCaps()
 		store.SetPassPlanConfig(c)
-		if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, now); err != nil {
+		if _, _, err := store.SetPassAbusePaceTier(ctx, acct, PassAbusePaceNone, "", now); err != nil {
 			t.Fatalf("clear pace: %v", err)
 		}
 		h1, err := admit("req_slot_1", now)

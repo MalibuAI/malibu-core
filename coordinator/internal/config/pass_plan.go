@@ -39,6 +39,97 @@ type PassAbusePacingConfig struct {
 	TelemetryRetentionHours int   `yaml:"telemetry_retention_hours"`
 	ScorerIntervalSeconds   int   `yaml:"scorer_interval_seconds"`
 	AutoNonRenewOnDeep      bool  `yaml:"auto_non_renew_on_deep"`
+	// SoftPaceUnitsPerHourByTier overrides SoftPaceUnitsPerHour for a tier; 0
+	// keeps the shared value. The deep pace is never looser than the result.
+	SoftPaceUnitsPerHourByTier PassUnitsByTier   `yaml:"soft_pace_units_per_hour_by_tier"`
+	Nonstop                    PassNonstopConfig `yaml:"nonstop"`
+}
+
+// PassUnitsByTier is one unit count per Pass tier.
+type PassUnitsByTier struct {
+	Pass     int64 `yaml:"pass"`
+	PassPlus int64 `yaml:"pass_plus"`
+}
+
+// For returns the value of tier, 0 for an unknown one.
+func (u PassUnitsByTier) For(tier string) int64 {
+	switch strings.ToLower(strings.TrimSpace(tier)) {
+	case PassTierStandard:
+		return u.Pass
+	case PassTierPlus:
+		return u.PassPlus
+	default:
+		return 0
+	}
+}
+
+// SoftPaceFor returns the soft pace of tier.
+func (c PassAbusePacingConfig) SoftPaceFor(tier string) int64 {
+	if v := c.SoftPaceUnitsPerHourByTier.For(tier); v > 0 {
+		return v
+	}
+	return c.SoftPaceUnitsPerHour
+}
+
+// Modes of the nonstop-use rule.
+const (
+	PassNonstopOff     = "off"
+	PassNonstopDryRun  = "dry_run"
+	PassNonstopEnforce = "enforce"
+)
+
+// PassNonstopConfig governs the daily rule that moves a Pass in nonstop use to
+// the soft pace and back (SPEC-005 §2.1l). The limits have no defaults: they
+// are set in the private deployment config and are required unless the mode is
+// off. Enforcing also needs abuse_pacing.enabled; without it the rule only logs.
+type PassNonstopConfig struct {
+	Mode               string          `yaml:"mode"` // off (default), dry_run or enforce
+	MinRequestsPerHour int64           `yaml:"min_requests_per_hour"`
+	MinActiveHours     int             `yaml:"min_active_hours"`
+	ConsecutiveDays    int             `yaml:"consecutive_days"`
+	MinUnitsPerDay     PassUnitsByTier `yaml:"min_units_per_day"`
+	ReleaseDays        int             `yaml:"release_days"`
+	RepeatWindowDays   int             `yaml:"repeat_window_days"`
+	// RollingHours and RollingMinActiveHours describe a second check that is
+	// only recorded, for comparison; 0 turns it off.
+	RollingHours          int `yaml:"rolling_hours"`
+	RollingMinActiveHours int `yaml:"rolling_min_active_hours"`
+}
+
+// On reports whether the rule runs at all.
+func (n PassNonstopConfig) On() bool {
+	return n.Mode == PassNonstopDryRun || n.Mode == PassNonstopEnforce
+}
+
+func (n PassNonstopConfig) validate() error {
+	if n.Mode == "" || n.Mode == PassNonstopOff {
+		return nil
+	}
+	if !n.On() {
+		return fmt.Errorf("pass_plan.abuse_pacing.nonstop.mode must be off, dry_run or enforce")
+	}
+	const maxUnits = int64(1_000_000_000_000)
+	for _, f := range []struct {
+		name       string
+		v, min, mx int64
+	}{
+		{"min_requests_per_hour", n.MinRequestsPerHour, 1, 100_000},
+		{"min_active_hours", int64(n.MinActiveHours), 1, 24},
+		{"consecutive_days", int64(n.ConsecutiveDays), 1, 14},
+		{"min_units_per_day.pass", n.MinUnitsPerDay.Pass, 0, maxUnits},
+		{"min_units_per_day.pass_plus", n.MinUnitsPerDay.PassPlus, 0, maxUnits},
+		{"release_days", int64(n.ReleaseDays), 1, 14},
+		{"repeat_window_days", int64(n.RepeatWindowDays), 1, 366},
+		{"rolling_hours", int64(n.RollingHours), 0, 168},
+	} {
+		if f.v < f.min || f.v > f.mx {
+			return fmt.Errorf("pass_plan.abuse_pacing.nonstop.%s must be in [%d, %d]", f.name, f.min, f.mx)
+		}
+	}
+	if n.RollingHours > 0 && (n.RollingMinActiveHours < 1 || n.RollingMinActiveHours > n.RollingHours) {
+		return fmt.Errorf("pass_plan.abuse_pacing.nonstop.rolling_min_active_hours must be in [1, rolling_hours]")
+	}
+	return nil
 }
 
 // PassTiersConfig holds per-tier limits for Malibu Pass.
@@ -163,6 +254,7 @@ func DefaultPassPlanConfig() PassPlanConfig {
 			TelemetryRetentionHours: 48,
 			ScorerIntervalSeconds:   900,
 			AutoNonRenewOnDeep:      true,
+			Nonstop:                 PassNonstopConfig{Mode: PassNonstopOff},
 		},
 	}
 }
@@ -243,6 +335,12 @@ func (c Config) validatePassPlan() error {
 	const maxUnits = int64(1_000_000_000_000)
 	if ap.SoftPaceUnitsPerHour < 1 || ap.SoftPaceUnitsPerHour > maxUnits || ap.DeepPaceUnitsPerHour < 1 || ap.DeepPaceUnitsPerHour > ap.SoftPaceUnitsPerHour {
 		return fmt.Errorf("pass_plan.abuse_pacing pace limits invalid")
+	}
+	if bt := ap.SoftPaceUnitsPerHourByTier; bt.Pass < 0 || bt.Pass > maxUnits || bt.PassPlus < 0 || bt.PassPlus > maxUnits {
+		return fmt.Errorf("pass_plan.abuse_pacing.soft_pace_units_per_hour_by_tier must be in [0, %d]", maxUnits)
+	}
+	if err := ap.Nonstop.validate(); err != nil {
+		return err
 	}
 	if ap.SoftScoreThreshold < 1 || ap.SoftScoreThreshold > 100 || ap.DeepScoreThreshold <= ap.SoftScoreThreshold || ap.DeepScoreThreshold > 100 {
 		return fmt.Errorf("pass_plan.abuse_pacing score thresholds invalid")

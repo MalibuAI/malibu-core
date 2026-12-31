@@ -1,7 +1,9 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.112 (2026-12-31, Which plans the non-renewal email covers)
+**Version:** 0.6.113 (2026-12-31, Nonstop use of a Pass)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.113 (2026-12-31):** §2.1l (new): a daily rule can move a Malibu Pass in nonstop use to the slow lane and back, with a dry-run mode. Off by default. The soft pace can be set per tier, counts the current UTC clock hour only (it also counted the hour before), and a request refused because the hour is used up gets a `Retry-After` for the next clock hour. The deep pace is never looser than the tier's soft pace. Every pace change is recorded with its source, reason and time. No balance or price changes, and no `billing_compat_contract` floor.
 
 **Change log v0.6.112 (2026-12-31):** §2.1j items 7 and 9. The non-renewal email covers only a plan that was paid for and ran, gives the time it really ended, and says that a plan has ended only while the account is banned. The gateway reads each notice again right before its email. Adds the rollout and rollback order. No route writes a record yet, so no email goes out. No balance or price changes.
 
@@ -1175,6 +1177,21 @@ An operator can switch subscriptions off for an account. The customer cannot swi
 5. **Checkout pages opened earlier.** Pass: a first payment that still arrives grants nothing; it is refunded in full and its subscription is ended. Unlimited: not in this version yet.
 6. **Operator routes.** Not in this version yet.
 7. **Buyer surface.** The `unlimited` and `pass` plan summaries set `subscriptions_unavailable: true`, and `renewal_locked: true` with it. `trial_eligible` is `false` while the Unlimited Plan is locked or the account is banned.
+
+### 2.1l Nonstop use of a Pass (v0.6.113)
+
+A Malibu Pass is for interactive use. A daily rule can slow a Pass that runs nonstop, and undo that when the use is regular again. The limits are deployment config and have no defaults in this repository.
+
+1. **Config.** `pass_plan.abuse_pacing.nonstop`: `mode` (`off`, the default, `dry_run` or `enforce`), `min_requests_per_hour`, `min_active_hours`, `consecutive_days`, `min_units_per_day.{pass,pass_plus}`, `release_days`, `repeat_window_days`, and `rolling_hours` with `rolling_min_active_hours` for a second check that is only recorded. SIGHUP reloads it. The limits are required unless the mode is `off`. While `abuse_pacing.enabled` is `false`, `enforce` acts as `dry_run`, because the slow lane has no effect.
+2. **Nonstop day.** An hour is active from `min_requests_per_hour` served requests, booked on the UTC hour of their admission. A UTC day is nonstop from `min_active_hours` active hours, if its usage reaches the tier's minimum.
+3. **Slowing.** The day is evaluated once per account, 30 minutes or more after it closed. After `consecutive_days` nonstop days in a row the Pass moves from `none` to `soft`. Days before the last pace change or the end of an exemption do not count, so an operator who clears the pace gives the customer a fresh start. A second time within `repeat_window_days` is recorded as `slow_repeat`; the customer gets no email for it, because a person decides what follows.
+4. **Release.** After `release_days` days in a row below `min_active_hours` the pace returns to `none`. Here requests that the slow lane refused count as activity, and there is no minimum usage, so a loop that is mostly refused is not released. Refusals are kept in `pass_paced_hourly`, apart from served usage; they are collected in memory and stored about once a minute, so a restart can lose the last ones.
+5. **Limits of the rule.** It MUST NOT set `deep`, stop a renewal, revoke or refund. It releases only its own slowdowns: the newest row of `pass_pace_events` for the subscription names the owner of the pace (`nonstop`, `scorer` or `operator`), and a scorer or operator who sets `soft` on a Pass that the rule slowed takes it over.
+6. **Records.** `pass_pace_events` (append-only) holds every pace change with source, reason and time. `pass_nonstop_days` holds one row per account and evaluated day, also in `dry_run`, for 90 days; it makes a second run of the same day do nothing.
+7. **Exemption.** `POST /admin/plans/pass/nonstop-exemption` (operator bearer) with `{"account_id", "until_utc", "note"}`, at most 366 days ahead; a time in the past ends it. It stops new slowdowns only. The answer includes the present `pace`, which `POST /admin/plans/pass/pace` clears; that route takes an optional `note` for the history.
+8. **Email.** `GET /internal/plans/pass-nonstop-notices` (gateway service bearer; `limit` 1 to 500, `after_id`) lists first slowdowns of the last 3 days that still apply as `{"id", "account_id", "tier", "slowed_at_utc", "payg_fallback"}`. It is empty unless the rule enforces.
+9. **Soft pace.** `abuse_pacing.soft_pace_units_per_hour_by_tier.{pass,pass_plus}` overrides `soft_pace_units_per_hour` for a tier; `0` keeps the shared value. Soft counts the current UTC clock hour, deep the current and the previous one.
+10. **Rollout and rollback.** Deploy the coordinator before setting the new config keys. Run `dry_run` first. Turning the rule off leaves Passes that it slowed at `soft`; an operator clears them, or `abuse_pacing.enabled: false` lifts every pace. An older coordinator ignores the new tables and keeps the `soft` pace it finds.
 
 ### 2.1b request_log retention and the D1a usage fold (v0.6.24)
 

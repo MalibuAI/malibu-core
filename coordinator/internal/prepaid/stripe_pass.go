@@ -748,7 +748,8 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 			// rather than granted and immediately wiped to canceled.
 			fresh, fErr := s.stripeClient.RetrieveSubscription(ctx, inv.Subscription)
 			if fErr != nil {
-				mintErr = fErr
+				s.cfg.Logger.Warn().Err(fErr).Str("event_id", eventID).Str("subscription_id", inv.Subscription).Msg("pass webhook: re-retrieve subscription failed")
+				mintErr = fmt.Errorf("%w: retrieve pass subscription: %w", ErrStripeUpstream, fErr)
 				return
 			}
 			st = fresh

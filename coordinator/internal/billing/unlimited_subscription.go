@@ -560,6 +560,14 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 		if handled, err := checkUnlimitedInvoiceReplayTx(ctx, conn, cfg, in, now, &out); err != nil || handled {
 			return err
 		}
+		if strings.EqualFold(unlimTrim(in.BillingReason), "subscription_create") {
+			// A Checkout page opened before a ban or lock can still be paid.
+			if err := planPurchaseAllowedQ(ctx, conn, in.AccountID, RenewalLockPlanUnlimited); err != nil {
+				return err
+			}
+		} else if err := planEndedAtOnceQ(ctx, conn, in.AccountID, RenewalLockPlanUnlimited); err != nil {
+			return err // a renewal charged while Stripe had not ended the plan yet
+		}
 		noGrant := false
 		if kind == "trial" {
 			var err error

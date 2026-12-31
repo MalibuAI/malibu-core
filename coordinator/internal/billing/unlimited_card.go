@@ -268,6 +268,9 @@ func (s *Store) MintUnlimitedSeatInvoice(ctx context.Context, in UnlimitedInvoic
 		if handled, err := checkUnlimitedInvoiceReplayTx(ctx, conn, cfg, in, now, &out); err != nil || handled {
 			return err
 		}
+		if err := planEndedAtOnceQ(ctx, conn, in.AccountID, RenewalLockPlanUnlimited); err != nil {
+			return err
+		}
 		var sa, mode, status string
 		err := conn.QueryRowContext(ctx, `SELECT account_id,mode,status FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, in.SubscriptionID).Scan(&sa, &mode, &status)
 		if unlimNoRows(err) {

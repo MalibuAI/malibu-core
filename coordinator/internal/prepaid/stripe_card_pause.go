@@ -136,6 +136,22 @@ func (s *Service) noteCardPaymentFailed(ctx context.Context, ss StripeStore, eve
 // closeOpenCheckouts ends every open Checkout page of the account, top-up and
 // Unlimited alike. A page that was just paid stays paid.
 func (s *Service) closeOpenCheckouts(ctx context.Context, ss StripeStore, accountID, customerID string, cardsOnly bool) error {
+	return s.closeCheckoutsWhere(ctx, ss, accountID, customerID, func(metadata map[string]string) bool {
+		return !cardsOnly || metadata[stripePlanMetadataKey] == "" // a wallet payment takes no card
+	})
+}
+
+// closeSubscriptionCheckouts ends the open pages that start a card
+// subscription of one plan, or of any plan when plan is empty. Top-ups stay open.
+func (s *Service) closeSubscriptionCheckouts(ctx context.Context, ss StripeStore, accountID, plan string) error {
+	product := map[string]string{billing.RenewalLockPlanUnlimited: stripeUnlimitedProduct, billing.RenewalLockPlanPass: stripePassProduct}[plan]
+	return s.closeCheckoutsWhere(ctx, ss, accountID, "", func(metadata map[string]string) bool {
+		got := metadata[malibuProductMetadataKey]
+		return got != "" && (plan == "" || got == product)
+	})
+}
+
+func (s *Service) closeCheckoutsWhere(ctx context.Context, ss StripeStore, accountID, customerID string, match func(metadata map[string]string) bool) error {
 	if customerID == "" {
 		cust, ok, err := ss.GetStripeCustomer(ctx, accountID)
 		if err != nil || !ok {
@@ -148,10 +164,7 @@ func (s *Service) closeOpenCheckouts(ctx context.Context, ss StripeStore, accoun
 		return err
 	}
 	for _, sess := range open {
-		if cardsOnly && sess.Metadata[stripePlanMetadataKey] != "" {
-			continue // a wallet payment takes no card
-		}
-		if sess.Metadata["account_id"] == accountID {
+		if sess.Metadata["account_id"] == accountID && match(sess.Metadata) {
 			err = errors.Join(err, s.closeCheckout(ctx, ss, sess.ID))
 		}
 	}

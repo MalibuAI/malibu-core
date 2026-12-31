@@ -131,7 +131,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "9112a18290446a9d83c9553be067a5587d49bf8e0d72af4e3f973161aac47544",
+      "spec_sha256": "fcc448839516be3cf2edf4c8d70389b90422861f74a7b546f8e71cfae4101ab2",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -154,6 +154,7 @@
         "coordinator/internal/billing/account_card_block.go",
         "coordinator/internal/billing/renewal_locks.go",
         "coordinator/internal/billing/subscription_bans.go",
+        "coordinator/internal/prepaid/renewal_lock.go",
         "coordinator/internal/plansapi/plan_non_renewal.go",
         "coordinator/internal/billing/pass_nonstop.go",
         "coordinator/internal/plansapi/pass_nonstop.go",
@@ -326,13 +327,14 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "8f75edbfeb74c119fd3f2202fa94fa423658be816c4954d1a957b58195372447",
+      "spec_sha256": "7c984bc6e41c97c30459acafabc2b30c86ce2390074fd7de99e9c6cadc3eb6a8",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "606a45a1ce9b527d6de189da85df4bddfe7bf6641f10821750a65af3dba8643e",
       "modeled_files": [
         "coordinator/internal/billing/plans.go",
         "coordinator/internal/billing/renewal_locks.go",
         "coordinator/internal/billing/subscription_bans.go",
+        "coordinator/internal/prepaid/renewal_lock.go",
         "coordinator/internal/plansapi/plan_non_renewal.go",
         "coordinator/internal/billing/pass_nonstop.go",
         "coordinator/internal/plansapi/pass_nonstop.go",

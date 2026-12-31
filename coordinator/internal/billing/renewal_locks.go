@@ -153,6 +153,7 @@ func (s *Store) ensureRenewalLockTables(ctx context.Context) error {
 
 const (
 	planPurchaseLockSQL = `SELECT EXISTS(SELECT 1 FROM plan_renewal_locks WHERE account_id = ? AND plan = ? AND source = 'operator' AND released_at_utc = '')`
+	planEndedAtOnceSQL  = `SELECT EXISTS(SELECT 1 FROM plan_renewal_locks WHERE account_id = ? AND plan = ? AND mode = 'now' AND source = 'operator' AND released_at_utc = '')`
 	planRenewalLockSQL  = `
 SELECT EXISTS(SELECT 1 FROM plan_renewal_locks
  WHERE account_id = ? AND plan = ? AND released_at_utc = ''
@@ -192,6 +193,16 @@ func planRenewalAllowedQ(ctx context.Context, q allowanceDB, accountID, plan, su
 // PlanRenewalAllowed is planRenewalAllowedQ for callers outside a transaction.
 func (s *Store) PlanRenewalAllowed(ctx context.Context, accountID, plan, subID string) error {
 	return planRenewalAllowedQ(ctx, s.db, strings.TrimSpace(accountID), plan, strings.TrimSpace(subID))
+}
+
+// planEndedAtOnceQ is ErrPlanNotRenewed under an active "now" lock: a payment
+// that still arrives buys no more of the plan and is refunded.
+func planEndedAtOnceQ(ctx context.Context, q allowanceDB, accountID, plan string) error {
+	ended, err := hasRow(ctx, q, "renewal lock", planEndedAtOnceSQL, accountID, plan)
+	if err == nil && ended {
+		err = ErrPlanNotRenewed
+	}
+	return err
 }
 
 // planLockFlagsQ returns the two flags of a customer's plan summary: the plan
@@ -250,6 +261,13 @@ func (s *Store) changeRenewalLock(ctx context.Context, query string, args ...any
 		return err
 	})
 	return changed, err
+}
+
+// UnlimitedPeriodRunning reports whether the account has a paid or granted
+// Unlimited period, which can be locked without a card subscription.
+func (s *Store) UnlimitedPeriodRunning(ctx context.Context, accountID string, now time.Time) (bool, error) {
+	return hasRow(ctx, s.db, "running period", `SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND tier = 'unlimited' AND period_end_ms > ? AND `+unrevokedFeeSQL+`)`,
+		strings.TrimSpace(accountID), now.UTC().UnixMilli())
 }
 
 // RenewalLockStatusFor returns the account's plans and its newest locks,
@@ -436,6 +454,57 @@ func (s *Store) ListPlanNonRenewalNotices(ctx context.Context, afterID int64, li
 			n.EndedAtUTC = lockTimeUTC(endMs)
 		}
 		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// UnfinishedPlanStop is a plan that an active lock or ban stops, while the
+// ledger still shows it renewing or, for mode "now", running.
+type UnfinishedPlanStop struct {
+	AccountID, Plan, Mode, StripeSubscriptionID string
+}
+
+// unfinishedPlanStopsSQL: an incomplete subscription is left to its own
+// webhook, and a period granted after the lock is an operator's decision. An
+// unpaid subscription is unfinished even with renewal off: Stripe still retries
+// its payment. The join order and the index are fixed, so that only active bans
+// and locks are read, not every subscription. ?1 is now in ms; ?2 limits the
+// whole list.
+const unfinishedPlanStopsSQL = `
+SELECT l.account_id, l.plan, 'now', COALESCE(u.stripe_subscription_id, p.stripe_subscription_id, '')
+  FROM plan_renewal_locks l INDEXED BY idx_plan_renewal_locks_active
+  LEFT JOIN unlimited_subscriptions u ON l.plan = 'unlimited' AND u.account_id = l.account_id AND u.status IN (` + unlimitedLiveStatusSQL + `)
+  LEFT JOIN pass_subscriptions p ON l.plan = 'pass' AND p.stripe_subscription_id = l.stripe_subscription_id AND p.status IN (` + passLiveStatusSQL + `)
+ WHERE l.released_at_utc = '' AND l.mode = 'now'
+   AND (u.id IS NOT NULL OR p.id IS NOT NULL OR (l.plan = 'unlimited' AND EXISTS (SELECT 1 FROM plan_fee_charges
+        WHERE plan_fee_charges.account_id = l.account_id AND tier = 'unlimited' AND period_end_ms > ?1 AND created_at_utc <= l.locked_at_utc AND ` + unrevokedFeeSQL + `)))
+UNION
+SELECT u.account_id, 'unlimited', 'period_end', u.stripe_subscription_id
+  FROM (SELECT account_id FROM subscription_bans WHERE released_at_utc = ''
+        UNION SELECT account_id FROM plan_renewal_locks INDEXED BY idx_plan_renewal_locks_active WHERE released_at_utc = '' AND plan = 'unlimited' AND mode = 'period_end') s
+  CROSS JOIN unlimited_subscriptions u ON u.account_id = s.account_id AND (u.status IN ('past_due','unpaid','paused') OR (u.status IN ('trialing','active') AND u.cancel_at_period_end = 0))
+UNION
+SELECT p.account_id, 'pass', 'period_end', p.stripe_subscription_id
+  FROM (SELECT account_id, '' AS sub FROM subscription_bans WHERE released_at_utc = ''
+        UNION SELECT account_id, CASE source WHEN 'automatic' THEN stripe_subscription_id ELSE '' END FROM plan_renewal_locks INDEXED BY idx_plan_renewal_locks_active WHERE released_at_utc = '' AND plan = 'pass' AND mode = 'period_end') s
+  CROSS JOIN pass_subscriptions p ON p.account_id = s.account_id AND s.sub IN ('', p.stripe_subscription_id) AND p.status IN (` + passLiveStatusSQL + `) AND (p.status <> 'active' OR p.cancel_at_period_end = 0)
+ LIMIT ?2`
+
+// UnfinishedPlanStops lists the plans whose stop still has to be repeated,
+// because Stripe or the ledger failed.
+func (s *Store) UnfinishedPlanStops(ctx context.Context, limit int, now time.Time) ([]UnfinishedPlanStop, error) {
+	rows, err := s.db.QueryContext(ctx, unfinishedPlanStopsSQL, now.UTC().UnixMilli(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("renewal lock: unfinished: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []UnfinishedPlanStop
+	for rows.Next() {
+		var u UnfinishedPlanStop
+		if err := rows.Scan(&u.AccountID, &u.Plan, &u.Mode, &u.StripeSubscriptionID); err != nil {
+			return nil, fmt.Errorf("renewal lock: scan unfinished: %w", err)
+		}
+		out = append(out, u)
 	}
 	return out, rows.Err()
 }

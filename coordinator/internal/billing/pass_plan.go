@@ -1328,7 +1328,12 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 		if !isExisting && in.AmountCents != tierCfg.PriceCents {
 			return ErrPassInvoiceAmount
 		}
-		if !isExisting {
+		if isExisting {
+			// A renewal charged while Stripe had not ended the plan yet.
+			if err := planEndedAtOnceQ(ctx, conn, in.AccountID, RenewalLockPlanPass); err != nil {
+				return err
+			}
+		} else {
 			// A Checkout page opened before a ban can still be paid.
 			if err := planPurchaseAllowedQ(ctx, conn, in.AccountID, RenewalLockPlanPass); err != nil {
 				return err

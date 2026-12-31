@@ -26,6 +26,8 @@ var planSmallTables = map[string]string{
 var planBoundedIndexes = map[string]string{
 	"idx_prepaid_holds_open":          "WHERE status <> 'charged': prepaid holds not yet charged (in flight)",
 	"idx_routed_holds_active_created": "WHERE status = 'active': open routed holds only",
+	"idx_plan_renewal_locks_active":   "WHERE released_at_utc = '': active plan locks only",
+	"idx_subscription_bans_active":    "WHERE released_at_utc = '': active bans only",
 	"idx_saoj_pending":                "WHERE materialized_at_utc IS NULL AND poisoned_at_utc IS NULL: the unmaterialized backlog",
 	"idx_saoj_poisoned_all":           "WHERE poisoned_at_utc IS NOT NULL: poisoned journal rows only",
 	"idx_saoj_poisoned_open":          "WHERE poisoned and not acknowledged",
@@ -202,6 +204,9 @@ SELECT id, account_scope, request_id, attempt_n, provider_id,
 			sql: `
 DELETE FROM settlement_route_snapshot_journal
  WHERE id = ? AND route_snapshot_digest = ? AND mirrored_at_utc IS NOT NULL`, want: []string{"INTEGER PRIMARY KEY"}},
+		// --- periodic: repeated plan stops (renewal_locks.go); s is the list of active bans and locks ---
+		{name: "unfinished plan stops", src: "code", class: "periodic", sql: unfinishedPlanStopsSQL, allowScan: []string{"s"},
+			want: []string{"l USING INDEX idx_plan_renewal_locks_active", "idx_unlimited_subscriptions_account (account_id=?)", "idx_pass_subscriptions_account (account_id=?"}},
 		// --- periodic: evidence retention and ledger rollup ---
 		{name: "retention candidates", class: "periodic", src: "evidence_retention.go",
 			sql:  `SELECT lrc.id, lrc.request_id, lrc.ts_utc, EXISTS (SELECT 1 FROM settlement_evidence_archived_credits a WHERE a.request_credit_id = lrc.id), COALESCE(h.credit_id <= ?, 0), COALESCE(h.reason, '') FROM ledger_request_credits lrc LEFT JOIN settlement_evidence_retention_holds h ON h.request_id = lrc.request_id WHERE lrc.id > ? ORDER BY lrc.id LIMIT ?`,

@@ -195,6 +195,7 @@ var (
 var _ PassCardStore = (*billing.Store)(nil)
 
 type PassCardStore interface {
+	PlanRenewalAllowed(ctx context.Context, accountID, plan, subID string) error
 	PassPlanConfig() config.PassPlanConfig
 	PassCheckoutPrecheck(ctx context.Context, accountID, tier, inviteCodeHash string, now time.Time) (billing.PassCheckoutCheck, error)
 	GetPassSubscriptionByAccount(ctx context.Context, accountID string, now time.Time) (billing.PassSubscriptionRow, bool, error)
@@ -425,6 +426,10 @@ func (s *Service) CreatePassCheckout(ctx context.Context, req PassCheckoutReques
 		releaseInvite()
 		return UnlimitedCheckoutResult{}, fmt.Errorf("%w: pass checkout session: %v", ErrStripeUpstream, err)
 	}
+	if err := s.recheckNewSubscription(context.WithoutCancel(ctx), ss, req.AccountID, billing.RenewalLockPlanPass, sess.ID); err != nil {
+		releaseInvite()
+		return UnlimitedCheckoutResult{}, err
+	}
 	return UnlimitedCheckoutResult{SessionID: sess.ID, URL: sess.URL}, nil
 }
 
@@ -475,6 +480,11 @@ func (s *Service) SetPassCancelAtPeriodEnd(ctx context.Context, subID string, ca
 	if err != nil {
 		return fmt.Errorf("%w: set pass cancel_at_period_end: %v", ErrStripeUpstream, err)
 	}
+	return s.syncPassSubscription(ctx, ps, st)
+}
+
+// syncPassSubscription mirrors a Pass Stripe subscription into the ledger.
+func (s *Service) syncPassSubscription(ctx context.Context, ps PassCardStore, st stripeSubscription) error {
 	releasedFPs, err := ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), st.canceledAtMs(), s.now().UTC())
 	if err != nil {
 		return err
@@ -809,7 +819,7 @@ func (s *Service) handlePassSubscriptionEvent(ctx context.Context, eventID, subI
 	if err != nil {
 		return unlimitedFail(err)
 	}
-	_, _, isPass := passSubscriptionAccount(st)
+	accountID, _, isPass := passSubscriptionAccount(st)
 	if !isPass {
 		return unlimitedEventResult{}
 	}
@@ -825,6 +835,9 @@ func (s *Service) handlePassSubscriptionEvent(ctx context.Context, eventID, subI
 		}
 		_ = s.voidOpenUnlimitedInvoices(ctx, st.ID)
 		st.Status = "canceled"
+	}
+	if st, _, err = s.reapplyRenewalLock(ctx, ps, st, accountID, billing.RenewalLockPlanPass); err != nil {
+		return unlimitedFail(err)
 	}
 	releasedFPs, err := ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), st.canceledAtMs(), s.now().UTC())
 	if err != nil {

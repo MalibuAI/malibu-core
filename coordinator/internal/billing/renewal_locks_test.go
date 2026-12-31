@@ -452,6 +452,28 @@ func TestPlanNonRenewalNoticesQueryPlan(t *testing.T) {
 	}
 }
 
+// Both parameters of unfinishedPlanStopsSQL: a period paid from balance is
+// unfinished while it runs, and the limit is that of the whole list.
+func TestUnfinishedPlanStopsPeriodAndLimit(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	end := now.Add(time.Hour)
+	for _, acct := range []string{"a", "b"} {
+		mustExecTest(t, store, `INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, period_start_ms, period_end_ms, created_at_utc) VALUES (?, 'unlimited', 'subscribe', 'm', 1, 1, ?, '2026')`, acct, end.UnixMilli())
+		if _, err := store.BanSubscriptions(context.Background(), acct, "terms", now, PlanLock{"unlimited", RenewalLockModeNow, ""}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		at          time.Time
+		limit, want int
+	}{{now, 10, 2}, {now, 1, 1}, {end, 10, 0}} {
+		if got, err := store.UnfinishedPlanStops(context.Background(), tc.limit, tc.at); err != nil || len(got) != tc.want {
+			t.Fatalf("%+v: %+v %v", tc, got, err)
+		}
+	}
+}
+
 // The checks run on every plan purchase and plan summary, and the reminder every
 // few hours: none may read a whole table.
 func TestPlanRefusalQueryPlans(t *testing.T) {
@@ -464,6 +486,7 @@ func TestPlanRefusalQueryPlans(t *testing.T) {
 		"ban":        {subscriptionBanSQL, []any{"a"}, []string{"USING COVERING INDEX idx_subscription_bans_active (account_id=?)"}},
 		"purchase":   {planPurchaseLockSQL, []any{"a", "pass"}, []string{"USING COVERING INDEX idx_plan_renewal_locks_operator (account_id=? AND plan=?)"}},
 		"renewal":    {planRenewalLockSQL, []any{"a", "pass", "s"}, []string{"USING INDEX idx_plan_renewal_locks_account (account_id=? AND plan=?)"}},
+		"ended now":  {planEndedAtOnceSQL, []any{"a", "pass"}, []string{"USING COVERING INDEX idx_plan_renewal_locks_operator (account_id=? AND plan=? AND mode=?)"}},
 		"lift locks": {releaseBanLocksSQL, []any{"a", "x", "n"}, []string{"plan_renewal_locks USING INDEX idx_plan_renewal_locks_account (account_id=?)", "idx_subscription_bans_active (account_id=?)"}},
 		"lift ban":   {releaseBanSQL, []any{"a", "x", "n"}, []string{"idx_subscription_bans_active (account_id=?)"}},
 		"reminder":   {unlimitedEndingPeriodsSQL, []any{0, UnlimitedFundingBalance, 1, 2, 100}, []string{"k USING INDEX idx_plan_renewal_locks_account (account_id=? AND plan=?)", "b USING COVERING INDEX idx_subscription_bans_active (account_id=?)"}},

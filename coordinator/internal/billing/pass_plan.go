@@ -729,7 +729,7 @@ func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPl
 		seatsLeft := max(seatsTotal-n, 0)
 		if cfg.Line.Enabled && seatsLeft > 0 {
 			// Seats held for the line, or that go to it next, are not for sale.
-			held, err := passHeldSeatsQ(ctx, s.db, item.name, nowMs)
+			free, err := passFreeSeatsQ(ctx, s.db, item.name, seatsTotal, nowMs)
 			if err != nil {
 				return PassPlanCatalogEntry{}, err
 			}
@@ -737,7 +737,7 @@ func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPl
 			if err != nil {
 				return PassPlanCatalogEntry{}, err
 			}
-			if seatsLeft = max(seatsLeft-held, 0); waits {
+			if seatsLeft = max(free, 0); waits {
 				seatsLeft = 0
 			}
 		}

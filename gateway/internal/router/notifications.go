@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
@@ -459,17 +460,26 @@ func (s *Server) RunPassWaitlistNotifier(ctx context.Context) {
 	if !cfg.Enabled || cfg.PassWaitlistDisabled {
 		return
 	}
-	s.runTransactionalMail(ctx, "pass waitlist", func(store notifications.PaymentEmailStore, sender notifications.Sender, lookup notifications.PaymentRecipientLookup) (*notifications.PaymentEmailRunner, error) {
-		return notifications.NewPassWaitlistRunner(cfg, store, sender, s.fetchPassWaitlistNotices, lookup, s.notificationsPaused)
-	})
+	// A held seat is urgent, so its emails do not wait behind the others.
+	var wg sync.WaitGroup
+	for _, kind := range []string{"offer", "other"} {
+		wg.Go(func() {
+			s.runTransactionalMail(ctx, "pass waitlist "+kind, func(store notifications.PaymentEmailStore, sender notifications.Sender, lookup notifications.PaymentRecipientLookup) (*notifications.PaymentEmailRunner, error) {
+				return notifications.NewPassWaitlistRunner(cfg, store, sender, s.passWaitlistNoticesFetcher(kind), lookup, s.notificationsPaused)
+			})
+		})
+	}
+	wg.Wait()
 }
 
-func (s *Server) fetchPassWaitlistNotices(ctx context.Context, afterID int64, limit int) ([]notifications.PassWaitlistNotice, error) {
-	var out struct {
-		Notices []notifications.PassWaitlistNotice `json:"notices"`
+func (s *Server) passWaitlistNoticesFetcher(kind string) notifications.PassWaitlistFetcher {
+	return func(ctx context.Context, afterID int64, limit int) ([]notifications.PassWaitlistNotice, error) {
+		var out struct {
+			Notices []notifications.PassWaitlistNotice `json:"notices"`
+		}
+		err := s.fetchUnlimitedMailPage(ctx, passWaitlistNoticesPath, url.Values{"kind": {kind}}, afterID, limit, &out)
+		return out.Notices, err
 	}
-	err := s.fetchUnlimitedMailPage(ctx, passWaitlistNoticesPath, url.Values{}, afterID, limit, &out)
-	return out.Notices, err
 }
 
 // runTransactionalMail builds and runs one transactional email poller.

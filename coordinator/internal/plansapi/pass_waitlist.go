@@ -85,11 +85,12 @@ func NewPassWaitlistNoticesHandler(deps UnlimitedNudgeDeps) http.Handler {
 		q := r.URL.Query()
 		limit, okLimit := parseIntQueryParam(q.Get("limit"), defaultNudgeLimit)
 		afterID, okAfter := parseInt64QueryParam(q.Get("after_id"), 0)
-		if !okLimit || limit < 1 || limit > maxNudgeLimit || !okAfter || afterID < 0 {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_query", "limit must be 1-500 and after_id non-negative")
+		kind := q.Get("kind")
+		if !okLimit || limit < 1 || limit > maxNudgeLimit || !okAfter || afterID < 0 || (kind != "offer" && kind != "other") {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_query", "kind must be offer or other, limit 1-500 and after_id non-negative")
 			return
 		}
-		notices, err := deps.Store.ListPassWaitlistNotices(r.Context(), afterID, limit, deps.Now().UTC())
+		notices, err := deps.Store.ListPassWaitlistNotices(r.Context(), kind == "offer", afterID, limit, deps.Now().UTC())
 		if err != nil {
 			deps.Logger.Warn().Err(err).Msg("pass waitlist notices query failed")
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not query Pass waitlist notices")

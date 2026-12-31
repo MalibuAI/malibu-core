@@ -42,11 +42,13 @@ func TestPassWaitlistNoticesRoute(t *testing.T) {
 		code               int
 		has                string
 	}{
-		{http.MethodGet, "", "gw-tok", http.StatusOK, `"account_id":"acct_w","kind":"joined","tier":"pass","position":1`},
-		{http.MethodGet, "?after_id=1", "gw-tok", http.StatusOK, `"notices":[]`},
+		{http.MethodGet, "?kind=other", "gw-tok", http.StatusOK, `"account_id":"acct_w","kind":"joined","tier":"pass","position":1`},
+		{http.MethodGet, "?kind=other&after_id=1", "gw-tok", http.StatusOK, `"notices":[]`},
 		{http.MethodGet, "", "other", http.StatusUnauthorized, ""},
 		{http.MethodPost, "", "gw-tok", http.StatusMethodNotAllowed, ""},
-		{http.MethodGet, "?limit=501", "gw-tok", http.StatusBadRequest, ""},
+		{http.MethodGet, "?kind=offer", "gw-tok", http.StatusOK, `"notices":[]`},
+		{http.MethodGet, "", "gw-tok", http.StatusBadRequest, ""},
+		{http.MethodGet, "?kind=other&limit=501", "gw-tok", http.StatusBadRequest, ""},
 	} {
 		r := httptest.NewRequest(tc.method, PassWaitlistNoticesPath+tc.query, nil)
 		r.Header.Set("Authorization", "Bearer "+tc.key)

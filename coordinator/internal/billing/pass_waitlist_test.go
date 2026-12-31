@@ -52,6 +52,7 @@ func inviteFriend(t *testing.T, s *Store, by, friend string, age time.Duration, 
 
 func lineStatus(t *testing.T, s *Store, acct string, now time.Time) PassWaitlistStatus {
 	t.Helper()
+	s.passLines.drop()
 	st, err := s.GetPassWaitlistStatus(context.Background(), acct, PassWaitlistFacts{Eligible: -1}, now)
 	if err != nil || len(st.Tiers) != 1 {
 		t.Fatalf("status %s: %+v %v", acct, st, err)
@@ -145,9 +146,16 @@ func TestChoosePassSeatsSharesSeats(t *testing.T) {
 		line[i].friends = 5
 	}
 	line[1].eligible = 0
+	choose := func(line []passLineEntry, seats, ordered, moved int) []PassWaitlistOffer {
+		o, err := choosePassSeats(line, 10, 5, seats, ordered, moved, func(passLineEntry) (bool, error) { return true, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
 	got := map[string]int{}
 	var ids []string
-	for _, o := range choosePassSeats(line, 10, 5, 10, 0, 0) {
+	for _, o := range choose(line, 10, 0, 0) {
 		got[o.Lane]++
 		ids = append(ids, o.AccountID)
 	}
@@ -155,10 +163,10 @@ func TestChoosePassSeatsSharesSeats(t *testing.T) {
 		t.Fatalf("%v %v", got, ids)
 	}
 	// Single seats alternate too.
-	if o := choosePassSeats(line, 10, 5, 1, 3, 2); o[0].Lane != passLaneMoved {
+	if o := choose(line, 1, 3, 2); o[0].Lane != passLaneMoved {
 		t.Fatalf("%+v", o)
 	}
-	if o := choosePassSeats(line[:1], 10, 5, 5, 0, 0); len(o) != 1 {
+	if o := choose(line[:1], 5, 0, 0); len(o) != 1 {
 		t.Fatalf("%+v", o)
 	}
 }
@@ -254,7 +262,7 @@ func TestPassLineOffIsUnchanged(t *testing.T) {
 	if r, err := s.RunPassWaitlist(context.Background(), now); err != nil || r.Welcomed+len(r.Offers) != 0 {
 		t.Fatalf("%+v %v", r, err)
 	}
-	if n, err := s.ListPassWaitlistNotices(context.Background(), 0, 10, now); err != nil || len(n) != 0 {
+	if n, err := s.ListPassWaitlistNotices(context.Background(), false, 0, 10, now); err != nil || len(n) != 0 {
 		t.Fatalf("%+v %v", n, err)
 	}
 	if _, err := s.PassCheckoutPrecheck(context.Background(), "acct_new", "pass", "", now); err != nil {
@@ -287,14 +295,30 @@ func TestPassWaitlistNotices(t *testing.T) {
 	if _, err := s.RunPassWaitlist(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	list, err := s.ListPassWaitlistNotices(ctx, 0, 100, now)
+	list, err := s.ListPassWaitlistNotices(ctx, false, 0, 100, now)
 	if err != nil {
 		t.Fatal(err)
 	}
+	offers, err := s.ListPassWaitlistNotices(ctx, true, 0, 100, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The check before each email reads the same notice by its ID.
+	for i, n := range append(append([]PassWaitlistNotice{}, offers...), list...) {
+		one, err := s.ListPassWaitlistNotices(ctx, i < len(offers), n.ID-1, 1, now)
+		if err != nil || len(one) != 1 || one[0] != n {
+			t.Fatalf("notice %+v read again: %+v %v", n, one, err)
+		}
+	}
+	// An offer that ended takes no room on a page.
+	if late, err := s.ListPassWaitlistNotices(ctx, true, 0, 1, now.Add(48*time.Hour+time.Minute)); err != nil || len(late) != 0 {
+		t.Fatalf("ended offer: %+v %v", late, err)
+	}
+	list = append(list, offers...)
 	kinds := map[string]int{}
 	for i, n := range list {
 		kinds[n.Kind]++
-		if i > 0 && n.ID <= list[i-1].ID {
+		if i > 0 && i < len(list)-len(offers) && n.ID <= list[i-1].ID {
 			t.Fatal("not in order")
 		}
 		switch {
@@ -310,7 +334,147 @@ func TestPassWaitlistNotices(t *testing.T) {
 	if kinds["friend"] != 1 || kinds["offer"] != 1 || kinds["joined"] != 20 {
 		t.Fatalf("%v", kinds)
 	}
-	if list, err = s.ListPassWaitlistNotices(ctx, 0, 100, now.Add(4*24*time.Hour)); err != nil || len(list) != 0 {
+	if list, err = s.ListPassWaitlistNotices(ctx, false, 0, 100, now.Add(4*24*time.Hour)); err != nil || len(list) != 0 {
 		t.Fatalf("old notices: %d %v", len(list), err)
+	}
+}
+
+func runLine(t *testing.T, s *Store, at time.Time) PassWaitlistRun {
+	t.Helper()
+	r, err := s.RunPassWaitlist(context.Background(), at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestPassLineLateRenewalKeepsItsSeat(t *testing.T) {
+	s, cfg := openPassLineStore(t, 1)
+	ctx, price := context.Background(), cfg.Tiers.Pass.PriceCents
+	if err := buyPass(s, "acct_sub", "s", price, lineT0); err != nil {
+		t.Fatal(err)
+	}
+	fillLine(t, s, 1)
+	end := lineT0.Add(30 * 24 * time.Hour)
+	if r := runLine(t, s, end.Add(20*time.Second)); len(r.Offers) != 0 {
+		t.Fatalf("offered the seat of a renewal: %+v", r)
+	}
+	if err := s.setPassPeriodEndForTest(ctx, "sub_s", end.Add(30*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if r := runLine(t, s, end.Add(time.Hour)); len(r.Offers) != 0 {
+		t.Fatalf("%+v", r)
+	}
+	// Without a renewal the seat goes to the next person after the grace.
+	if r := runLine(t, s, end.Add(30*24*time.Hour+passRenewalGrace+time.Minute)); len(r.Offers) != 1 {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func (s *Store) setPassPeriodEndForTest(ctx context.Context, subID string, end time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE pass_subscriptions SET current_period_end_ms = ? WHERE stripe_subscription_id = ?`, end.UnixMilli(), subID)
+	return err
+}
+
+// Who could not take the seat, because the tier filled up, keeps the place.
+func TestPassLineFullTierKeepsPlace(t *testing.T) {
+	s, cfg := openPassLineStore(t, 1)
+	fillLine(t, s, 2)
+	now := lineT0.Add(time.Hour)
+	if r := runLine(t, s, now); len(r.Offers) != 1 {
+		t.Fatalf("%+v", r)
+	}
+	cfg.Tiers.Pass.MaxActiveSubscribers = 0
+	s.SetPassPlanConfig(cfg)
+	later := now.Add(49 * time.Hour)
+	if r := runLine(t, s, later); r.Missed != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if st := lineStatus(t, s, "acct_1", later).Tiers[0]; st.State != PassLineWaiting || st.Position != 1 {
+		t.Fatalf("%+v", st)
+	}
+}
+
+func TestPassLineFriendsCountForOneSeat(t *testing.T) {
+	s, _ := openPassLineStore(t, 1)
+	fillLine(t, s, 30)
+	now := lineT0.Add(time.Hour)
+	inviteFriend(t, s, "acct_30", "acct_f1", time.Minute, 1, now)
+	if _, err := s.db.Exec(`INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, funding, period_start_ms, period_end_ms, idempotency_key, created_at_utc)
+VALUES ('acct_f1','unlimited','subscribe','m',29000000,'stripe_subscription',1,2,'k','2027-01-02T09:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if r := runLine(t, s, now); len(r.Offers) != 1 || r.Offers[0].AccountID != "acct_30" {
+		t.Fatalf("%+v", r)
+	}
+	later := now.Add(49 * time.Hour)
+	runLine(t, s, later)
+	joinLine(t, s, "acct_30", PassWaitlistFacts{Eligible: 1}, later)
+	if st := lineStatus(t, s, "acct_30", later); st.Front || st.Friends != 0 || st.Tiers[0].Position != st.Tiers[0].Waiting {
+		t.Fatalf("not at the end: %+v", st)
+	}
+	// A new friend moves the person up again.
+	inviteFriend(t, s, "acct_30", "acct_f2", time.Minute, 1, later.Add(time.Minute))
+	if st := lineStatus(t, s, "acct_30", later.Add(time.Minute)); st.Friends != 1 {
+		t.Fatalf("%+v", st)
+	}
+}
+
+func TestPassLineTakesSeatBack(t *testing.T) {
+	s, _ := openPassLineStore(t, 1)
+	ctx, now := context.Background(), lineT0.Add(time.Hour)
+	fillLine(t, s, 1)
+	if r := runLine(t, s, now); len(r.Offers) != 1 {
+		t.Fatalf("%+v", r)
+	}
+	eligible := func(v int) {
+		t.Helper()
+		if _, err := s.GetPassWaitlistStatus(ctx, "acct_1", PassWaitlistFacts{Eligible: v}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eligible(0)
+	runLine(t, s, now)
+	// Nobody who can buy waits, so the seat is for sale.
+	if e, err := s.PassPlanCatalogEntry(ctx, now); err != nil || e.Tiers[0].SeatsLeft != 1 {
+		t.Fatalf("%+v %v", e, err)
+	}
+	if st := lineStatus(t, s, "acct_1", now).Tiers[0]; st.State != PassLineWaiting {
+		t.Fatalf("%+v", st)
+	}
+	eligible(1)
+	if r := runLine(t, s, now); len(r.Offers) != 1 {
+		t.Fatalf("%+v", r)
+	}
+	// The second time the account leaves the line.
+	eligible(0)
+	runLine(t, s, now)
+	if st := lineStatus(t, s, "acct_1", now).Tiers[0]; st.State != PassLineMissed {
+		t.Fatalf("%+v", st)
+	}
+}
+
+// Someone who cannot be offered a seat does not stop the sale to others.
+func TestPassLineBlockedAccountDoesNotStopSales(t *testing.T) {
+	s, _ := openPassLineStore(t, 1)
+	ctx, now := context.Background(), lineT0.Add(time.Hour)
+	fillLine(t, s, 1)
+	if _, err := s.LockPlanRenewal(ctx, "acct_1", "pass", "operator", "period_end", "", "terms", lineT0); err != nil {
+		t.Fatal(err)
+	}
+	if r := runLine(t, s, now); len(r.Offers) != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if _, err := s.PassCheckoutPrecheck(ctx, "acct_new", "pass", "", now); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := s.PassPlanCatalogEntry(ctx, now); err != nil || e.Tiers[0].SeatsLeft != 1 || e.Tiers[0].SoldOut {
+		t.Fatalf("%+v %v", e, err)
+	}
+	if _, err := s.db.Exec(`UPDATE plan_renewal_locks SET released_at_utc = '2027-01-02T10:00:00Z'`); err != nil {
+		t.Fatal(err)
+	}
+	if r := runLine(t, s, now.Add(time.Minute)); len(r.Offers) != 1 {
+		t.Fatalf("not offered after the lock: %+v", r)
 	}
 }

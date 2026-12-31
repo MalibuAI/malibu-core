@@ -463,9 +463,9 @@ func TestFetchPassWaitlistNotices(t *testing.T) {
 	})}
 	_, store, _, cfg := newTestHarness(t, fakeOAuth{})
 	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))
-	got, err := s.fetchPassWaitlistNotices(context.Background(), 3, 100)
+	got, err := s.passWaitlistNoticesFetcher("offer")(context.Background(), 3, 100)
 	want := notifications.PassWaitlistNotice{ID: 7, AccountID: "acct_1", Kind: "friend", Tier: "pass", Position: 54, Friends: 1, PlacesPerFriend: 10, MaxFriends: 5, OfferHours: 48, ReferralCode: "abc", CreatedAtUTC: "2027-01-02T09:00:00Z"}
-	if err != nil || len(got) != 1 || got[0] != want || gotURL != "/internal/plans/pass-waitlist-notices?after_id=3&limit=100" {
+	if err != nil || len(got) != 1 || got[0] != want || gotURL != "/internal/plans/pass-waitlist-notices?after_id=3&kind=offer&limit=100" {
 		t.Fatalf("notices=%+v url=%q err=%v", got, gotURL, err)
 	}
 }

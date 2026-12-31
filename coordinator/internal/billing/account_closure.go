@@ -95,6 +95,7 @@ var closureErasedTables = [][2]string{
 	{"prepaid_key_spend_alerts", "account_id"},
 	{"account_payout_wallet_nonces", "account_id"},
 	{"pass_waitlist", "account_id"},
+	{"pass_waitlist_notices", "account_id"},
 }
 
 // allowanceGrantClosureTriggers keep allowance_grants append-only, except that

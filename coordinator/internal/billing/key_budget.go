@@ -1560,6 +1560,9 @@ func (s *Store) UpdateKeyBudget(ctx context.Context, accountID, keyID string, u 
 		if u.SetBudgetCredits {
 			kr.budget = u.BudgetCredits
 		}
+		if u.SetIsResellerChild && u.IsResellerChild {
+			kr.isResellerChild = true
+		}
 		if u.SetBudgetInterval {
 			if kr.isResellerChild && u.BudgetInterval != BudgetIntervalNone {
 				return ErrKeyBudgetTopUpInterval
@@ -1575,6 +1578,8 @@ func (s *Store) UpdateKeyBudget(ctx context.Context, accountID, keyID string, u 
 					return err
 				}
 			}
+		} else if kr.isResellerChild && kr.budgetInterval != BudgetIntervalNone {
+			return ErrKeyBudgetTopUpInterval
 		}
 		if u.SetAllowedModels {
 			kr.allowedModels = normModels
@@ -1622,9 +1627,6 @@ func (s *Store) UpdateKeyBudget(ctx context.Context, accountID, keyID string, u 
 				kr.spendAlertSigningSecret = sec
 				returnedSecret = sec
 			}
-		}
-		if u.SetIsResellerChild && u.IsResellerChild {
-			kr.isResellerChild = true
 		}
 		if u.ResetSpent {
 			kr.epoch = max(now.UTC().UnixNano(), kr.epoch+1)

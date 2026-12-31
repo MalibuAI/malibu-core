@@ -511,4 +511,20 @@ func TestKeyBudgetSingleLookupPaginationAndAtomicTopUp(t *testing.T) {
 	if _, err := store.TopUpKeyBudget(ctx, accountID, "key_rolling_plain", 50, now); !errors.Is(err, ErrChildKeyForbidden) {
 		t.Fatalf("expected ErrChildKeyForbidden on non-child rolling key, got %v", err)
 	}
+	// Combined is_reseller_child + rolling interval (or upgrading an existing
+	// rolling key without resetting interval to 'none') must be refused.
+	if _, _, err := store.UpdateKeyBudget(ctx, accountID, "key_combo_rolling", KeyBudgetUpdate{
+		SetIsResellerChild: true,
+		IsResellerChild:    true,
+		SetBudgetInterval:  true,
+		BudgetInterval:     BudgetIntervalDaily,
+	}, nil, now); !errors.Is(err, ErrKeyBudgetTopUpInterval) {
+		t.Fatalf("expected ErrKeyBudgetTopUpInterval on combined child+daily, got %v", err)
+	}
+	if _, _, err := store.UpdateKeyBudget(ctx, accountID, "key_rolling_plain", KeyBudgetUpdate{
+		SetIsResellerChild: true,
+		IsResellerChild:    true,
+	}, nil, now); !errors.Is(err, ErrKeyBudgetTopUpInterval) {
+		t.Fatalf("expected ErrKeyBudgetTopUpInterval promoting rolling key to child, got %v", err)
+	}
 }

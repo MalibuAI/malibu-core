@@ -19,8 +19,7 @@ const (
 	EmailTemplatePassWaitlistOffer            = "pass_waitlist_offer"
 	EmailTemplatePassWaitlistConnect          = "pass_waitlist_connect"
 	EmailTemplatePassWaitlistConnectReminder  = "pass_waitlist_connect_reminder"
-	EmailTemplatePassWaitlistLine             = "pass_waitlist_line"
-	EmailTemplatePassWaitlistOpen             = "pass_waitlist_open"
+	EmailTemplatePassWaitlistSale             = "pass_waitlist_sale"
 
 	EmailStatusClaimed = "claimed"
 	EmailStatusSent    = "sent"

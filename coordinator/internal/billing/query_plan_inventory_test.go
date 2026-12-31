@@ -318,6 +318,8 @@ DELETE FROM prepaid_key_spend_alerts
 		{name: "pass sale offers made", src: "code", class: "periodic", sql: passOffersMadeSQL, want: []string{"idx_pass_waitlist_offers_sale"}},
 		{name: "pass sale notice", src: "code", class: "periodic", sql: passSaleNoticeSQL, want: []string{"idx_pass_waitlist_line"}},
 		{name: "pass waitlist connect again", src: "code", class: "periodic", sql: passConnectAgainSQL, want: []string{"idx_pass_waitlist_notices_kind"}},
+		{name: "pass waitlist unchecked", src: "code", class: "periodic", sql: passUncheckedSQL, want: []string{"INTEGER PRIMARY KEY (rowid>?)"}},
+		{name: "pass waitlist waits", src: "code", class: "hot", sql: passWaitsSQL, want: []string{"(account_id=? AND tier=?)", "idx_pass_subscriptions_account"}},
 		{name: "pass waitlist renewing seats", src: "code", class: "hot", sql: passLapsedSeatsSQL, want: []string{"idx_pass_subscriptions_tier_status"}},
 		// --- periodic: pool-proven rollup and pool sweeps ---
 		{name: "pool proven capture", src: "code", class: "periodic", sql: poolProvenCaptureSQL(), want: []string{"INTEGER PRIMARY KEY"}},

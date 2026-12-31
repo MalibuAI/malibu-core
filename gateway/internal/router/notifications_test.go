@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -467,5 +468,28 @@ func TestFetchPassWaitlistNotices(t *testing.T) {
 	want := notifications.PassWaitlistNotice{ID: 7, AccountID: "acct_1", Kind: "friend", Tier: "pass", Position: 54, Friends: 1, PlacesPerFriend: 10, MaxFriends: 5, BuyUntilUTC: "2027-01-03T09:00:00Z", Reminder: true, ReferralCode: "abc", CreatedAtUTC: "2027-01-02T09:00:00Z"}
 	if err != nil || len(got) != 1 || got[0] != want || gotURL != "/internal/plans/pass-waitlist-notices?after_id=3&kind=sale&limit=100" {
 		t.Fatalf("notices=%+v url=%q err=%v", got, gotURL, err)
+	}
+}
+
+func TestCheckPassWaitlistAllReadsEveryPage(t *testing.T) {
+	var asked []string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{}`
+		if r.URL.Path == passWaitlistNoticesPath {
+			asked = append(asked, r.URL.Query().Get("kind")+":"+r.URL.Query().Get("after_id"))
+			var list []string
+			if r.URL.Query().Get("after_id") != "100" {
+				for i := 1; i <= 100; i++ {
+					list = append(list, fmt.Sprintf(`{"id":%d,"account_id":"acct_%d","kind":"check"}`, i, i))
+				}
+			}
+			body = `{"notices":[` + strings.Join(list, ",") + `]}`
+		}
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, body), nil
+	})}
+	_, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))
+	if n, err := s.checkPassWaitlistAll(context.Background(), 0); err != nil || n != 100 || strings.Join(asked, " ") != "check:0 check:100" && strings.Join(asked, " ") != "check: check:100" {
+		t.Fatalf("%d %v %v", n, asked, err)
 	}
 }

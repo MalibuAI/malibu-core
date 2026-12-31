@@ -61,6 +61,7 @@ type PaymentEmailResult struct {
 type PaymentEmailRunner struct {
 	name          string // log prefix
 	poll          time.Duration
+	maxPages      int
 	render        paymentEmailRender
 	confirm       func(ctx context.Context, ev PaymentEvent) (bool, error) // optional: still true right before the send?
 	stoppedAt     func(ev PaymentEvent)                                    // optional: the event at which repeated failures ended a pass
@@ -86,7 +87,7 @@ func NewPaymentEmailRunner(cfg config.NotificationsConfig, store PaymentEmailSto
 		return nil, errors.New("payment email runner: invalid timing config")
 	}
 	return &PaymentEmailRunner{
-		name: "payment confirmation", poll: time.Duration(cfg.PaymentEmailsPollOrDefault()) * time.Minute, render: RenderPaymentEmail,
+		name: "payment confirmation", poll: time.Duration(cfg.PaymentEmailsPollOrDefault()) * time.Minute, maxPages: paymentEmailsMaxPages, render: RenderPaymentEmail,
 		cfg: cfg, store: store, sender: sender, fetcher: fetcher, lookup: lookup, paused: paused, now: func() time.Time { return time.Now().UTC() }, sleep: sleepCtx,
 	}, nil
 }
@@ -149,7 +150,7 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 	maxAge := r.cfg.PaymentEmailsMaxAgeOrDefault()
 	interval := time.Second / time.Duration(r.cfg.RateLimitPerSec)
 	attempted, consecTrans, afterTS, afterID := false, 0, "", ""
-	for range paymentEmailsMaxPages {
+	for range r.maxPages {
 		events, err := r.fetcher(ctx, maxAge, paymentEmailsFetchLimit, afterTS, afterID)
 		if err != nil || len(events) == 0 {
 			return res, err

@@ -28,10 +28,10 @@ func TestRenderPassWaitlist(t *testing.T) {
 		{"offer", storage.EmailTemplatePassWaitlistOffer, "Your Malibu Pass Plus seat is ready", func(n *PassWaitlistNotice) {
 			n.Kind, n.Tier, n.BuyUntilUTC = "offer", "pass_plus", "2027-01-04T10:00:00Z"
 		}, []string{"until January 4, 10:00 UTC", "https://malibu.tech/console/balance/?plan=pass_plus&seat=1"}, []string{"?ref="}},
-		{"line", storage.EmailTemplatePassWaitlistLine, "Your turn: Malibu Pass seats are left", func(n *PassWaitlistNotice) {
+		{"line", storage.EmailTemplatePassWaitlistSale, "Your turn: Malibu Pass seats are left", func(n *PassWaitlistNotice) {
 			n.Kind, n.BuyUntilUTC = "line", "2027-01-05T10:00:00Z"
 		}, []string{"until January 5, 10:00 UTC only people in line", "you keep your place"}, []string{"?ref="}},
-		{"open", storage.EmailTemplatePassWaitlistOpen, "Malibu Pass is on open sale now", func(n *PassWaitlistNotice) { n.Kind = "open" },
+		{"open", storage.EmailTemplatePassWaitlistSale, "Malibu Pass is on open sale now", func(n *PassWaitlistNotice) { n.Kind = "open" },
 			[]string{"first come, first served", "https://malibu.tech/console/balance/?plan=pass&seat=1"}, []string{"?ref="}},
 		{"connect", storage.EmailTemplatePassWaitlistConnect, "Connect GitHub to get your number for Malibu Pass", func(n *PassWaitlistNotice) { n.Kind, n.Position = "connect", 0 },
 			[]string{"180 days", "$5 of past use", "14 days ago", "same address as this one", "&waitlist=1"}, []string{"?ref=", "last reminder"}},
@@ -100,5 +100,46 @@ func TestPassWaitlistRunner(t *testing.T) {
 	}
 	if res, err := r.RunOnce(ctx); err != nil || res.Sent != 0 {
 		t.Fatalf("repeat %+v %v", res, err)
+	}
+}
+
+// The line's turn and the open sale share one email per sale.
+func TestPassWaitlistRunnerSaleTurnsOpen(t *testing.T) {
+	ctx, cfg := context.Background(), config.DefaultNotificationsConfig()
+	cfg.Enabled = true
+	n := PassWaitlistNotice{ID: 1, AccountID: "acct_1", Kind: "line", Tier: "pass", BuyUntilUTC: "2026-11-05T01:00:00Z", CreatedAtUTC: "2026-11-03T01:00:00Z"}
+	sending := "open" // the waitlist seats sell out between the page and the email
+	fetch := func(_ context.Context, afterID int64, limit int) ([]PassWaitlistNotice, error) {
+		cur := n
+		if limit == 1 {
+			cur.Kind = sending
+		}
+		if afterID > 0 {
+			return nil, nil
+		}
+		return []PassWaitlistNotice{cur}, nil
+	}
+	lookup := func(context.Context, string) (PaymentRecipient, error) {
+		return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
+	}
+	st, snd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{}
+	r, err := NewPassWaitlistRunner(cfg, st, snd, fetch, func(context.Context, string) bool { return true }, lookup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetClock(func() time.Time { return time.Date(2026, 11, 3, 2, 0, 0, 0, time.UTC) }, func(context.Context, time.Duration) error { return nil })
+	for i, want := range []int{0, 1, 0} {
+		if i == 1 {
+			n.Kind = "open"
+		}
+		if i == 2 {
+			n.Kind, sending = "line", "line"
+		}
+		if res, err := r.RunOnce(ctx); err != nil || res.Sent != want {
+			t.Fatalf("run %d: %+v %v", i, res, err)
+		}
+	}
+	if len(snd.msgs) != 1 || snd.msgs[0].Subject != "Malibu Pass is on open sale now" {
+		t.Fatalf("%+v", snd.msgs)
 	}
 }

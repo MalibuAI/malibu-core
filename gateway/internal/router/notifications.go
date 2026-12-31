@@ -469,7 +469,56 @@ func (s *Server) RunPassWaitlistNotifier(ctx context.Context) {
 			})
 		})
 	}
+	wg.Go(func() { s.runPassWaitlistChecks(ctx) })
 	wg.Wait()
+}
+
+const (
+	passWaitlistCheckDelay = time.Minute
+	passWaitlistCheckEvery = 6 * time.Hour
+	passWaitlistCheckPause = 200 * time.Millisecond
+)
+
+// runPassWaitlistChecks looks again at everyone who waits without a number: a
+// GitHub account gets older, and pay-as-you-go use grows.
+func (s *Server) runPassWaitlistChecks(ctx context.Context) {
+	for wait := passWaitlistCheckDelay; sleepContext(ctx, wait); wait = passWaitlistCheckEvery {
+		if n, err := s.checkPassWaitlistAll(ctx, passWaitlistCheckPause); err != nil && ctx.Err() == nil {
+			slog.Warn("pass waitlist: checks stopped", "checked", n, "error", err)
+		}
+	}
+}
+
+func (s *Server) checkPassWaitlistAll(ctx context.Context, pause time.Duration) (int, error) {
+	const limit = 100
+	fetch, n, afterID := s.passWaitlistNoticesFetcher("check"), 0, int64(0)
+	for {
+		page, err := fetch(ctx, afterID, limit)
+		if err != nil {
+			return n, err
+		}
+		for _, p := range page {
+			if s.notificationsPaused() || !sleepContext(ctx, pause) {
+				return n, ctx.Err()
+			}
+			s.checkPassWaitlist(ctx, p.AccountID)
+			n, afterID = n+1, max(afterID, p.ID)
+		}
+		if len(page) < limit {
+			return n, nil
+		}
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 func (s *Server) passWaitlistNoticesFetcher(kind string) notifications.PassWaitlistFetcher {

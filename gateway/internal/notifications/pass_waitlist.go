@@ -15,6 +15,7 @@ import (
 
 const (
 	passWaitlistPoll        = 5 * time.Minute
+	passWaitlistMaxPages    = 500 // a sale writes to the whole line
 	passWaitlistEventPrefix = "passwaitlist:"
 	passWaitlistBillingURL  = "https://malibu.tech/console/balance/?plan="
 )
@@ -76,7 +77,7 @@ func NewPassWaitlistRunner(cfg config.NotificationsConfig, store PaymentEmailSto
 	if err != nil {
 		return nil, err
 	}
-	r.name, r.poll = "pass waitlist", passWaitlistPoll
+	r.name, r.poll, r.maxPages = "pass waitlist", passWaitlistPoll, passWaitlistMaxPages
 	r.confirm = func(ctx context.Context, ev PaymentEvent) (bool, error) {
 		// Many who wait have a good GitHub account already, and nobody has looked
 		// yet. After this check their notice is gone and they get a number.
@@ -86,7 +87,8 @@ func NewPassWaitlistRunner(cfg config.NotificationsConfig, store PaymentEmailSto
 		// The place may have changed by a few since the page was read. The first
 		// notice above ID-1 is this one, or it is no longer listed.
 		cur, err := fetcher(ctx, page[ev.EventID].ID-1, 1)
-		return err == nil && len(cur) == 1 && cur[0].ID == page[ev.EventID].ID, err
+		// Once the open sale begins, a notice about the line's turn says that instead.
+		return err == nil && len(cur) == 1 && cur[0].ID == page[ev.EventID].ID && cur[0].Kind == page[ev.EventID].Kind, err
 	}
 	r.render = func(ev PaymentEvent) (string, string, string, string, bool) {
 		return RenderPassWaitlist(page[ev.EventID])
@@ -158,13 +160,13 @@ func RenderPassWaitlist(n PassWaitlistNotice) (template, subject, htmlBody, text
 			subject = "Your " + name + " seat is ready"
 			body = fmt.Sprintf("**A %s seat is yours until %s.** We keep it for you until then, so there is no need to hurry. After that, everyone in line can buy it.\n\nTake your seat: %s\n\n", name, until, buy)
 		} else {
-			template = storage.EmailTemplatePassWaitlistLine
+			template = storage.EmailTemplatePassWaitlistSale // one per sale: see open
 			subject = "Your turn: " + name + " seats are left"
 			body = fmt.Sprintf("**You can buy a %s now.** Some waitlist seats are left, and until %s only people in line can buy them. First come, first served.\n\nGet your Pass: %s\n\nIf they sell out before you buy, you keep your place for the next sale, and you can still try the open sale.\n\n", name, until, buy)
 		}
 		body += "Sign in with the same account you used for the waitlist.\n\n"
 	case "open":
-		template = storage.EmailTemplatePassWaitlistOpen
+		template = storage.EmailTemplatePassWaitlistSale
 		subject = name + " is on open sale now"
 		body = fmt.Sprintf("**You can buy a %s now.** The open sale has started, and seats go first come, first served.\n\nGet your Pass: %s\n\nIf you do not buy now, you keep your place for the next sale.\n\n", name, passWaitlistBillingURL+n.Tier+"&seat=1")
 	default:

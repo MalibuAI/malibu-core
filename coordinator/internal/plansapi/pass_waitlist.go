@@ -86,11 +86,17 @@ func NewPassWaitlistNoticesHandler(deps UnlimitedNudgeDeps) http.Handler {
 		limit, okLimit := parseIntQueryParam(q.Get("limit"), defaultNudgeLimit)
 		afterID, okAfter := parseInt64QueryParam(q.Get("after_id"), 0)
 		kind := q.Get("kind")
-		if !okLimit || limit < 1 || limit > maxNudgeLimit || !okAfter || afterID < 0 || (kind != "sale" && kind != "other") {
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_query", "kind must be sale or other, limit 1-500 and after_id non-negative")
+		if !okLimit || limit < 1 || limit > maxNudgeLimit || !okAfter || afterID < 0 || (kind != "sale" && kind != "other" && kind != "check") {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_query", "kind must be sale, other or check, limit 1-500 and after_id non-negative")
 			return
 		}
-		notices, err := deps.Store.ListPassWaitlistNotices(r.Context(), kind == "sale", afterID, limit, deps.Now().UTC())
+		var notices []billing.PassWaitlistNotice
+		var err error
+		if kind == "check" {
+			notices, err = deps.Store.ListPassWaitlistUnchecked(r.Context(), afterID, limit)
+		} else {
+			notices, err = deps.Store.ListPassWaitlistNotices(r.Context(), kind == "sale", afterID, limit, deps.Now().UTC())
+		}
 		if err != nil {
 			deps.Logger.Warn().Err(err).Msg("pass waitlist notices query failed")
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not query Pass waitlist notices")

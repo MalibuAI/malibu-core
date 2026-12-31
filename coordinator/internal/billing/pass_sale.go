@@ -26,6 +26,7 @@ const (
 	PassSaleGuaranteed = "guaranteed"
 	PassSaleLine       = "line"
 	PassSaleOpen       = "open"
+	PassSaleWaiting    = "waiting" // only in PassSaleState
 
 	passSeatLine   = "line"
 	passSeatOpen   = "open"
@@ -62,6 +63,7 @@ type passSale struct {
 
 	seats, lineSeats int
 	sold, lineSold   int
+	current          bool // the config names it
 }
 
 // passSaleSQL reads the sale that the config names, or else the latest one.
@@ -92,7 +94,8 @@ func passSaleQ(ctx context.Context, q allowanceDB, line config.PassWaitlistLineC
 	if err != nil {
 		return passSale{}, false, fmt.Errorf("pass sale: read: %w", err)
 	}
-	return s, !named || s.startsAtMs == startMs, nil
+	s.current = planned && s.startsAtMs == startMs
+	return s, !named || s.current, nil
 }
 
 // phase never goes back, because a purchase stays counted when its Pass ends.
@@ -161,12 +164,14 @@ const passHasNumberSQL = `SELECT EXISTS(SELECT 1 FROM pass_waitlist WHERE accoun
 // already taken, or ErrPassSoldOut. openPage is before the card page opens;
 // without it a payment is checked.
 func passSeatQ(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig, accountID, tier string, n, seats int, openPage, invited bool, nowMs int64) (passSeat, error) {
-	if n >= seats {
-		return passSeat{}, ErrPassSoldOut
-	}
 	if !cfg.Line.Enabled {
+		if n >= seats {
+			return passSeat{}, ErrPassSoldOut
+		}
 		return passSeat{}, nil
 	}
+	// A guaranteed seat is good even if the tier filled up in the meantime, for
+	// example by a renewal that was recorded very late.
 	if saleID, _, err := passOfferQ(ctx, q, accountID, tier, nowMs); err != nil {
 		return passSeat{}, err
 	} else if saleID > 0 {
@@ -183,7 +188,7 @@ func passSeatQ(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig, ac
 	if err != nil {
 		return passSeat{}, err
 	}
-	if !on {
+	if !on || (invited && !sale.current) {
 		if invited {
 			return passSeat{}, nil // we give an invite code out for a seat that is free
 		}
@@ -268,11 +273,18 @@ func passSaleInfo(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig,
 		if start.UnixMilli() <= nowMs || plan.WaitlistSeats+plan.OpenSeats == 0 {
 			return nil, 0, nil
 		}
+		// Announce no more than could be sold today.
+		free, err := passFreeSeatsQ(ctx, q, tier, seats, nowMs)
+		if err != nil || free <= 0 {
+			return nil, 0, err
+		}
+		total := min(plan.WaitlistSeats+plan.OpenSeats, free)
+		lineSeats := min(plan.WaitlistSeats, total)
 		guaranteed := start.Add(time.Duration(cfg.Line.Sale.GuaranteedHours) * time.Hour)
 		return &PassSaleInfo{
 			Phase: PassSalePlanned, StartsAtUTC: start.Format(time.RFC3339), LineStartsAtUTC: guaranteed.Format(time.RFC3339),
 			OpenStartsAtUTC: guaranteed.Add(time.Duration(cfg.Line.Sale.LineHours) * time.Hour).Format(time.RFC3339),
-			Seats:           plan.WaitlistSeats + plan.OpenSeats, WaitlistSeats: plan.WaitlistSeats, WaitlistSeatsLeft: plan.WaitlistSeats,
+			Seats:           total, WaitlistSeats: lineSeats, WaitlistSeatsLeft: lineSeats,
 		}, 0, nil
 	}
 	free, err := passFreeSeatsQ(ctx, q, tier, seats, nowMs)
@@ -326,6 +338,13 @@ func (s *Store) RunPassWaitlist(ctx context.Context, now time.Time) (PassWaitlis
 		if opened != nil {
 			run.Sales = append(run.Sales, *opened)
 		}
+		st, err := s.passSaleState(ctx, cfg, tier, now)
+		if err != nil {
+			return run, err
+		}
+		if st != nil {
+			run.States = append(run.States, *st)
+		}
 		offers, err := s.offerPassSeats(ctx, cfg, tier, now)
 		run.Offers = append(run.Offers, offers...)
 		if err != nil {
@@ -340,6 +359,24 @@ func (s *Store) RunPassWaitlist(ctx context.Context, now time.Time) (PassWaitlis
 	n, err := s.welcomePassWaitlist(ctx, now)
 	run.Queued += n
 	return run, err
+}
+
+// passSaleState describes the current sale for the log. A sale that is due but
+// has not begun, because no seat is free, has the phase "waiting".
+func (s *Store) passSaleState(ctx context.Context, cfg config.PassPlanConfig, tier string, now time.Time) (*PassSaleState, error) {
+	start, planned := cfg.Line.Sale.Start()
+	plan := cfg.Line.Sale.Tier(tier)
+	if !planned || start.After(now) {
+		return nil, nil
+	}
+	sale, on, err := passSaleQ(ctx, s.db, cfg.Line, tier, true)
+	if err != nil || (!on && plan.WaitlistSeats+plan.OpenSeats == 0) {
+		return nil, err
+	}
+	if !on {
+		return &PassSaleState{Tier: tier, Phase: PassSaleWaiting, Seats: plan.WaitlistSeats + plan.OpenSeats}, nil
+	}
+	return &PassSaleState{Tier: tier, Phase: sale.phase(now.UnixMilli()), Seats: sale.seats, Sold: sale.sold, SoldOut: sale.sold >= sale.seats}, nil
 }
 
 // endPassOffers closes the held seats whose time is over, and takes back those
@@ -370,27 +407,21 @@ func (s *Store) endPassOffers(ctx context.Context, cfg config.PassPlanConfig, ti
 	if err != nil {
 		return 0, fmt.Errorf("pass waitlist: open offers: %w", err)
 	}
-	tierCfg, _ := cfg.TierConfig(tier)
 	missed, nowMs := 0, now.UnixMilli()
 	for _, o := range list {
 		ended := o.expiresMs <= nowMs
-		if !ended && o.eligible == 1 {
-			if ok, err := passMayBuyQ(ctx, s.db, o.acct); err != nil {
+		mayBuy := o.eligible == 1
+		if mayBuy {
+			if mayBuy, err = passMayBuyQ(ctx, s.db, o.acct); err != nil {
 				return missed, err
-			} else if ok {
-				continue
 			}
+		}
+		if !ended && mayBuy {
+			continue
 		}
 		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 			// The place is kept by those who could not buy, or had little time to.
-			keep := !ended || !passCheckoutOpen(cfg) || o.expiresMs-o.offeredMs < passOfferFairTime.Milliseconds()
-			if !keep {
-				taken, err := passTakenSeatsQ(ctx, conn, tier, nowMs)
-				if err != nil {
-					return err
-				}
-				keep = taken >= tierCfg.MaxActiveSubscribers
-			}
+			keep := !mayBuy || !passCheckoutOpen(cfg) || o.expiresMs-o.offeredMs < passOfferFairTime.Milliseconds()
 			lost, err := endPassOfferTx(ctx, conn, o.id, o.acct, tier, keep, now)
 			if lost {
 				missed++
@@ -461,7 +492,7 @@ ON CONFLICT(tier, starts_at_ms) DO NOTHING`, tier, start.UnixMilli(), seats, min
 			return fmt.Errorf("pass sale: open: %w", err)
 		}
 		if n, _ := res.RowsAffected(); n == 1 {
-			opened = &PassSaleOpened{Tier: tier, Seats: seats, LineSeats: min(plan.WaitlistSeats, seats)}
+			opened = &PassSaleOpened{Tier: tier, Seats: seats, LineSeats: min(plan.WaitlistSeats, seats), Planned: plan.WaitlistSeats + plan.OpenSeats}
 		}
 		return nil
 	})
@@ -567,16 +598,18 @@ func (s *Store) holdPassSeat(ctx context.Context, sale passSale, accountID, tier
 	return held && err == nil, err
 }
 
-// passSaleNoticeSQL lists who has a number and was not told yet about the line's
-// turn or the open sale: one of the two is enough.
+// passSaleNoticeSQL lists who has a number and no notice for the sale yet. Each
+// person gets one email per sale: about the line's turn, or about the open sale if
+// that has begun when the email goes out.
 const passSaleNoticeSQL = `
 SELECT w.account_id, w.tier FROM pass_waitlist w
  WHERE w.tier = ?1 AND w.state = 'waiting' AND w.eligible = 1
    AND ` + passNoPassSQL + `
-   AND NOT EXISTS (SELECT 1 FROM pass_waitlist_notices n WHERE n.account_id = w.account_id AND n.kind IN ('line','open') AND n.ref = ?2)
+   AND NOT EXISTS (SELECT 1 FROM pass_waitlist_notices n WHERE n.account_id = w.account_id AND n.kind = 'sale' AND n.ref = ?2)
  ORDER BY w.created_at_utc, w.id LIMIT ?4`
 
-// passSaleNoticeQ returns the email that the sale's phase calls for, or "".
+// passSaleNoticeQ returns what a sale notice says in the sale's phase, or "" when
+// none is sent.
 func (s *Store) passSaleNoticeQ(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig, tier string, now time.Time) (string, passSale, error) {
 	nowMs := now.UnixMilli()
 	sale, on, err := passSaleQ(ctx, q, cfg.Line, tier, true)
@@ -609,7 +642,7 @@ func (s *Store) queuePassSaleNotices(ctx context.Context, cfg config.PassPlanCon
 	}
 	return len(people), s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		for _, p := range people {
-			if err := addPassWaitlistNoticeTx(ctx, conn, p[0], kind, ref, tier, now); err != nil {
+			if err := addPassWaitlistNoticeTx(ctx, conn, p[0], passWaitlistNoticeSale, ref, tier, now); err != nil {
 				return err
 			}
 		}

@@ -46,6 +46,7 @@ func TestPassWaitlistNoticesRoute(t *testing.T) {
 		{http.MethodGet, "?kind=other&after_id=1", "gw-tok", http.StatusOK, `"notices":[]`},
 		{http.MethodGet, "", "other", http.StatusUnauthorized, ""},
 		{http.MethodPost, "", "gw-tok", http.StatusMethodNotAllowed, ""},
+		{http.MethodGet, "?kind=check", "gw-tok", http.StatusOK, `"notices":[]`},
 		{http.MethodGet, "?kind=sale", "gw-tok", http.StatusOK, `"notices":[]`},
 		{http.MethodGet, "", "gw-tok", http.StatusBadRequest, ""},
 		{http.MethodGet, "?kind=other&limit=501", "gw-tok", http.StatusBadRequest, ""},

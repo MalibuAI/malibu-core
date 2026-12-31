@@ -421,6 +421,14 @@ func (c Config) validatePassPlan() error {
 	if err := p.Line.validate(); err != nil {
 		return err
 	}
+	if _, planned := p.Line.Sale.Start(); planned {
+		for _, tier := range []string{PassTierStandard, PassTierPlus} {
+			t, _ := p.TierConfig(tier)
+			if s := p.Line.Sale.Tier(tier); s.WaitlistSeats+s.OpenSeats > t.MaxActiveSubscribers {
+				return fmt.Errorf("pass_plan.waitlist_line.sale.%s has more seats than tiers.%s.max_active_subscribers", tier, tier)
+			}
+		}
+	}
 	if ap.SoftScoreThreshold < 1 || ap.SoftScoreThreshold > 100 || ap.DeepScoreThreshold <= ap.SoftScoreThreshold || ap.DeepScoreThreshold > 100 {
 		return fmt.Errorf("pass_plan.abuse_pacing score thresholds invalid")
 	}

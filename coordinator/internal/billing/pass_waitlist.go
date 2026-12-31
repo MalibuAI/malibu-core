@@ -31,6 +31,10 @@ const (
 	PassWaitlistNoticeLine    = "line"  // the whole line may buy now
 	PassWaitlistNoticeOpen    = "open"  // everyone may buy now
 
+	// passWaitlistNoticeSale is stored for both line and open: which of them it
+	// says depends on the sale when it is read.
+	passWaitlistNoticeSale = "sale"
+
 	// passConnectReminderAfter is when an account without a number is told a
 	// second and last time.
 	passConnectReminderAfter = 3 * 24 * time.Hour
@@ -97,7 +101,7 @@ CREATE INDEX IF NOT EXISTS idx_pass_waitlist_offers_sale ON pass_waitlist_offers
 CREATE TABLE IF NOT EXISTS pass_waitlist_notices (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('joined','connect','friend','offer','line','open')),
+    kind TEXT NOT NULL CHECK(kind IN ('joined','connect','friend','offer','sale')),
     ref TEXT NOT NULL,
     tier TEXT NOT NULL,
     created_at_ms INTEGER NOT NULL,
@@ -105,6 +109,14 @@ CREATE TABLE IF NOT EXISTS pass_waitlist_notices (
 );
 CREATE INDEX IF NOT EXISTS idx_pass_waitlist_notices_kind ON pass_waitlist_notices(kind, created_at_ms);
 `
+
+const passBoughtBeforeSQL = `
+UPDATE pass_waitlist SET state = 'bought'
+ WHERE account_id IN (SELECT b.account_id FROM pass_subscriptions b
+                       WHERE b.tier IN ('pass','pass_plus') AND b.status IN (` + passLiveStatusSQL + `) AND b.current_period_end_ms > ?1)
+   AND EXISTS (SELECT 1 FROM pass_subscriptions p
+                WHERE p.account_id = pass_waitlist.account_id AND p.status IN (` + passLiveStatusSQL + `)
+                  AND p.current_period_end_ms > ?1 AND julianday(p.created_at_utc) >= julianday(pass_waitlist.created_at_utc))`
 
 func (s *Store) ensurePassWaitlistTables(ctx context.Context) error {
 	for _, col := range []struct{ name, ddl string }{
@@ -123,6 +135,12 @@ func (s *Store) ensurePassWaitlistTables(ctx context.Context) error {
 		}
 		if _, err := s.db.ExecContext(ctx, col.ddl); err != nil {
 			return fmt.Errorf("pass waitlist: add column %s: %w", col.name, err)
+		}
+		if col.name == "state" {
+			// Who bought a Pass before the line existed does not wait for one.
+			if _, err := s.db.ExecContext(ctx, passBoughtBeforeSQL, time.Now().UnixMilli()); err != nil {
+				return fmt.Errorf("pass waitlist: mark buyers: %w", err)
+			}
 		}
 	}
 	if _, err := s.db.ExecContext(ctx, passWaitlistSchema); err != nil {
@@ -189,6 +207,7 @@ type PassWaitlistRun struct {
 	Queued int // emails
 	Missed int
 	Sales  []PassSaleOpened
+	States []PassSaleState
 	Offers []PassWaitlistOffer
 }
 
@@ -197,6 +216,16 @@ type PassSaleOpened struct {
 	Tier      string
 	Seats     int
 	LineSeats int
+	Planned   int // seats in the config
+}
+
+// PassSaleState is where a tier's sale stands.
+type PassSaleState struct {
+	Tier    string
+	Phase   string
+	Seats   int
+	Sold    int
+	SoldOut bool
 }
 
 // PassWaitlistOffer is a seat held for one account.
@@ -236,6 +265,9 @@ func (c *passLineCache) drop() {
 const passNoPassSQL = `NOT EXISTS (SELECT 1 FROM pass_subscriptions p
                     WHERE p.account_id = w.account_id AND p.status IN (` + passLiveStatusSQL + `)
                       AND (p.current_period_end_ms > ?3 OR (p.cancel_at_period_end = 0 AND p.current_period_end_ms > ?3 - ` + passRenewalGraceMsSQL + `)))`
+
+// passWaitsSQL reports whether the account is in the line, for one that has a row.
+const passWaitsSQL = `SELECT EXISTS(SELECT 1 FROM pass_waitlist w WHERE w.account_id = ?1 AND w.tier = ?2 AND ` + passNoPassSQL + `)`
 
 // passLineSQL lists who has a number for a tier, in joining order.
 const passLineSQL = `
@@ -559,7 +591,7 @@ func (s *Store) passWaitlistTierStatus(ctx context.Context, cfg config.PassPlanC
 	if r.eligible != 1 {
 		return st, place, nil
 	}
-	if _, hasPass, err := currentPassSubscriptionTx(ctx, s.db, accountID, nowMs); err != nil || hasPass {
+	if waits, err := hasRow(ctx, s.db, "pass waitlist waits", passWaitsSQL, accountID, r.tier, nowMs); err != nil || !waits {
 		return st, place, err
 	}
 	if st.Position = cur.index[accountID]; st.Position > 0 {
@@ -685,6 +717,35 @@ func (s *Store) welcomePassWaitlist(ctx context.Context, now time.Time) (int, er
 	return len(people), err
 }
 
+// passUncheckedSQL lists who waits without a number.
+const passUncheckedSQL = `SELECT id, account_id, tier FROM pass_waitlist WHERE id > ? AND state = 'waiting' AND eligible <> 1 ORDER BY id LIMIT ?`
+
+// ListPassWaitlistUnchecked returns, by ascending id above afterID, the accounts
+// that wait without a number. The gateway looks at them again from time to time,
+// because a GitHub account gets older and pay-as-you-go use grows.
+func (s *Store) ListPassWaitlistUnchecked(ctx context.Context, afterID int64, limit int) ([]PassWaitlistNotice, error) {
+	if afterID < 0 || limit < 1 || limit > maxPassWaitlistNotices {
+		return nil, ErrPlanInvalidInput
+	}
+	out := []PassWaitlistNotice{}
+	if !s.PassPlanConfig().Line.Enabled {
+		return out, nil
+	}
+	rows, err := s.reader().QueryContext(ctx, passUncheckedSQL, afterID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("pass waitlist: unchecked: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		n := PassWaitlistNotice{Kind: "check"}
+		if err := rows.Scan(&n.ID, &n.AccountID, &n.Tier); err != nil {
+			return nil, fmt.Errorf("pass waitlist: scan unchecked: %w", err)
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
 const passWaitlistNoticesSQL = `
 SELECT n.id, n.account_id, n.kind, n.tier, n.created_at_ms, n.ref = '` + passConnectReminderRef + `',
        COALESCE((SELECT o.expires_at_ms FROM pass_waitlist_offers o WHERE n.kind = 'offer' AND o.id = CAST(n.ref AS INTEGER) AND o.result = ''), 0),
@@ -694,7 +755,7 @@ SELECT n.id, n.account_id, n.kind, n.tier, n.created_at_ms, n.ref = '` + passCon
   FROM pass_waitlist_notices n
  WHERE n.kind IN (?4, ?5, ?6) AND n.created_at_ms > ?1 AND +n.id > ?2
    AND (n.kind <> 'offer' OR EXISTS (SELECT 1 FROM pass_waitlist_offers o WHERE o.id = CAST(n.ref AS INTEGER) AND o.result = '' AND o.expires_at_ms > ?7))
-   AND (n.kind NOT IN ('line','open') OR n.kind || ':' || n.ref IN (?8, ?9))
+   AND (n.kind <> 'sale' OR n.ref IN (?8, ?9))
    AND EXISTS (SELECT 1 FROM pass_waitlist w WHERE w.account_id = n.account_id AND w.tier = n.tier
                 AND w.state = CASE n.kind WHEN 'offer' THEN 'offered' ELSE 'waiting' END
                 AND (w.eligible = 1) = (n.kind <> 'connect'))
@@ -722,18 +783,21 @@ func (s *Store) ListPassWaitlistNotices(ctx context.Context, sale bool, afterID 
 	if limit == 1 {
 		query = passWaitlistNoticeSQL
 	}
-	// The sale email that each tier's phase allows, and until when it holds.
+	// What the sale of each tier allows to say now, and until when it holds.
 	var current [2]string
-	until := map[string]int64{}
+	says, until := map[string]string{}, map[string]int64{}
 	if sale {
-		kinds = [3]string{PassWaitlistNoticeOffer, PassWaitlistNoticeLine, PassWaitlistNoticeOpen}
+		if !passCheckoutOpen(cfg) {
+			return out, nil
+		}
+		kinds = [3]string{PassWaitlistNoticeOffer, passWaitlistNoticeSale}
 		for i, tier := range []string{PassTierStandard, PassTierPlus} {
 			kind, cur, err := s.passSaleNoticeQ(ctx, s.reader(), cfg, tier, now)
 			if err != nil {
 				return nil, err
 			}
 			if kind != "" {
-				current[i] = kind + ":" + strconv.FormatInt(cur.id, 10)
+				current[i], says[tier] = strconv.FormatInt(cur.id, 10), kind
 			}
 			if kind == PassWaitlistNoticeLine {
 				until[tier] = cur.lineUntilMs
@@ -752,8 +816,8 @@ func (s *Store) ListPassWaitlistNotices(ctx context.Context, sale bool, afterID 
 			return nil, fmt.Errorf("pass waitlist: scan notice: %w", err)
 		}
 		n.CreatedAtUTC = passUTC(createdMs)
-		if n.Kind == PassWaitlistNoticeLine {
-			endsMs = until[n.Tier]
+		if n.Kind == passWaitlistNoticeSale {
+			n.Kind, endsMs = says[n.Tier], until[n.Tier]
 		}
 		if endsMs > 0 {
 			n.BuyUntilUTC = passUTC(endsMs)

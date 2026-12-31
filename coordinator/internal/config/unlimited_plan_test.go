@@ -183,7 +183,7 @@ func TestValidateUnlimitedPlanSlowLaneBucket(t *testing.T) {
 func TestValidateUnlimitedPlanSlowLaneTaper(t *testing.T) {
 	def := DefaultUnlimitedPlanConfig()
 	if def.SlowLaneTaperMidPct != 33 || def.SlowLaneTaperHighPct != 66 || def.SlowLaneTaperMidInflightPerSeat != 2 ||
-		def.SlowLaneCloseDebitCapMaxS != 165 || def.SlowLaneDebtWarningPct != 65 {
+		def.SlowLaneCloseDebitCapMaxS != 75 || def.SlowLaneDebtWarningPct != 65 {
 		t.Fatalf("taper defaults: %+v", def)
 	}
 	// The ramp's top stays under the gateway's default 210 s slow-lane hold.

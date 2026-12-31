@@ -742,5 +742,11 @@
     "kind": "reused",
     "review_sha256": "3210df3922cb46a8d9dba2c700a171ee373a0b584c6883ca1fe22a00779815c3",
     "reason": "PrunePassClientTelemetry DELETE statement is unchanged; caller PrunePassClientTelemetryRetention only raises batch size (500->1000), max batches (24->100), and adds a truncation warning log on the same retention cutoff"
+  },
+  {
+    "table": "demand_events",
+    "kind": "data_migration",
+    "review_sha256": "d36aecf81bf6256e171b0c232bac0814f54d046874171525598c0fc47c566c07",
+    "reason": "PruneDemandEvents only gains a slow-step timer around each batch (Epic #355); the pruneDemandEventsBatchSQL statement, its arguments and batching are unchanged and old binaries already run it"
   }
 ]

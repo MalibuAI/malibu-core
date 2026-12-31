@@ -406,3 +406,20 @@ func TestFetchUnlimitedLongWaits(t *testing.T) {
 		t.Fatalf("request path=%q query=%q", gotPath, gotQuery)
 	}
 }
+
+func TestFetchPlanNonRenewalNotices(t *testing.T) {
+	var gotURL, gotAuth string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotURL, gotAuth = r.URL.RequestURI(), r.Header.Get("Authorization")
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","notices":[{"id":7,"account_id":"acct_1","tier":"unlimited","period_end_utc":"2027-01-28T15:04:00Z","locked_at_utc":"2026-12-30T11:00:00Z","subscriptions_banned":true}]}`), nil
+	})}
+	_, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))
+	got, err := s.fetchPlanNonRenewalNotices(context.Background(), 3, 100)
+	if err != nil || len(got) != 1 || got[0].ID != 7 || !got[0].Banned || got[0].Tier != "unlimited" || got[0].PeriodEndUTC != "2027-01-28T15:04:00Z" {
+		t.Fatalf("notices=%+v err=%v", got, err)
+	}
+	if gotURL != "/internal/plans/non-renewal-notices?after_id=3&limit=100" || gotAuth != "Bearer "+cfg.Coordinator.UpstreamCoordinatorBearer() {
+		t.Fatalf("request %q", gotURL)
+	}
+}

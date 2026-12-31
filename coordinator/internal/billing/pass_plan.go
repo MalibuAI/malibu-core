@@ -276,13 +276,20 @@ type PassPlanCatalogEntry struct {
 
 // PassStatus is an authenticated account's Pass status and usage summary.
 type PassStatus struct {
-	Active             bool   `json:"active"`
-	Tier               string `json:"tier,omitempty"`
-	Model              string `json:"model,omitempty"`
-	Status             string `json:"status,omitempty"`
-	PeriodStartUTC     string `json:"period_start_utc,omitempty"`
-	PeriodEndUTC       string `json:"period_end_utc,omitempty"`
-	CancelAtPeriodEnd  bool   `json:"cancel_at_period_end"`
+	Active            bool   `json:"active"`
+	Tier              string `json:"tier,omitempty"`
+	Model             string `json:"model,omitempty"`
+	Status            string `json:"status,omitempty"`
+	PeriodStartUTC    string `json:"period_start_utc,omitempty"`
+	PeriodEndUTC      string `json:"period_end_utc,omitempty"`
+	CancelAtPeriodEnd bool   `json:"cancel_at_period_end"`
+	// RenewalLocked means Malibu does not renew this Pass. Without an active
+	// Pass it means the account cannot buy one; the automatic lock of an ended
+	// Pass subscription does not stop a new purchase and is not shown.
+	RenewalLocked bool `json:"renewal_locked,omitempty"`
+	// SubscriptionsUnavailable means the account can have no plan at all.
+	SubscriptionsUnavailable bool `json:"subscriptions_unavailable,omitempty"`
+
 	PaygFallback       bool   `json:"payg_fallback"`
 	AbusePaceTier      string `json:"-"`
 	MaxConcurrentSlots int    `json:"max_concurrent_slots,omitempty"`
@@ -746,12 +753,18 @@ func passStatusTx(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig,
 	if err != nil {
 		return PassStatus{}, err
 	}
+	// sub is the current subscription, or empty without one. Another
+	// subscription's automatic lock never matches (TestPassSummaryShowsAutomaticLock).
+	renewalLocked, unavailable, err := planLockFlagsQ(ctx, q, accountID, RenewalLockPlanPass, sub.StripeSubscriptionID)
+	if err != nil {
+		return PassStatus{}, err
+	}
 	if !active {
-		return PassStatus{Active: false}, nil
+		return PassStatus{Active: false, RenewalLocked: renewalLocked, SubscriptionsUnavailable: unavailable}, nil
 	}
 	tierCfg, ok := cfg.TierConfig(sub.Tier)
 	if !ok {
-		return PassStatus{Active: false}, nil
+		return PassStatus{Active: false, RenewalLocked: renewalLocked, SubscriptionsUnavailable: unavailable}, nil
 	}
 	curBucket := unlimitedHourBucketMs(nowMs)
 	periodUnits, periodReqs, err := sumPassUsageTx(ctx, q, accountID, unlimitedHourBucketMs(sub.CurrentPeriodStartMs), curBucket)
@@ -779,13 +792,17 @@ func passStatusTx(ctx context.Context, q allowanceDB, cfg config.PassPlanConfig,
 		}
 	}
 	return PassStatus{
-		Active:             true,
-		Tier:               sub.Tier,
-		Model:              passCoveredModel(cfg),
-		Status:             sub.Status,
-		PeriodStartUTC:     time.UnixMilli(sub.CurrentPeriodStartMs).UTC().Format(time.RFC3339),
-		PeriodEndUTC:       time.UnixMilli(sub.CurrentPeriodEndMs).UTC().Format(time.RFC3339),
-		CancelAtPeriodEnd:  sub.CancelAtPeriodEnd,
+		Active:            true,
+		Tier:              sub.Tier,
+		Model:             passCoveredModel(cfg),
+		Status:            sub.Status,
+		PeriodStartUTC:    time.UnixMilli(sub.CurrentPeriodStartMs).UTC().Format(time.RFC3339),
+		PeriodEndUTC:      time.UnixMilli(sub.CurrentPeriodEndMs).UTC().Format(time.RFC3339),
+		CancelAtPeriodEnd: sub.CancelAtPeriodEnd,
+		RenewalLocked:     renewalLocked,
+
+		SubscriptionsUnavailable: unavailable,
+
 		PaygFallback:       sub.PaygFallback,
 		AbusePaceTier:      sub.AbusePaceTier,
 		MaxConcurrentSlots: tierCfg.MaxConcurrentSlots,
@@ -812,6 +829,17 @@ func (s *Store) GetPassSubscriptionByAccount(ctx context.Context, accountID stri
 		return PassSubscriptionRow{}, false, ErrPlanInvalidInput
 	}
 	return currentPassSubscriptionTx(ctx, s.db, accountID, utcNow(now).UnixMilli())
+}
+
+// GetLivePassSubscription returns the account's newest Pass subscription that
+// Stripe can still charge, also when its paid period is over and the renewal is
+// unpaid.
+func (s *Store) GetLivePassSubscription(ctx context.Context, accountID string) (PassSubscriptionRow, bool, error) {
+	accountID = unlimTrim(accountID)
+	if !unlimitedAccountIDPattern.MatchString(accountID) {
+		return PassSubscriptionRow{}, false, ErrPlanInvalidInput
+	}
+	return currentPassSubscriptionTx(ctx, s.db, accountID, 0)
 }
 
 // GetPassSubscriptionByID returns a Pass subscription row by Stripe subscription ID.
@@ -1186,6 +1214,9 @@ func (s *Store) PassCheckoutPrecheck(ctx context.Context, accountID, tier, invit
 	if err := cardPaymentsAllowedQ(ctx, tx, accountID); err != nil {
 		return PassCheckoutCheck{}, err
 	}
+	if err := planPurchaseAllowedQ(ctx, tx, accountID, RenewalLockPlanPass); err != nil {
+		return PassCheckoutCheck{}, err
+	}
 	if _, active, err := currentPassSubscriptionTx(ctx, tx, accountID, nowMs); err != nil {
 		return PassCheckoutCheck{}, err
 	} else if active {
@@ -1276,6 +1307,10 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 			return ErrPassInvoiceAmount
 		}
 		if !isExisting {
+			// A Checkout page opened before a ban can still be paid.
+			if err := planPurchaseAllowedQ(ctx, conn, in.AccountID, RenewalLockPlanPass); err != nil {
+				return err
+			}
 			// Enforce one live Pass subscription per account atomically inside the mint tx.
 			if _, active, err := currentPassSubscriptionTx(ctx, conn, in.AccountID, nowMs); err != nil {
 				return err

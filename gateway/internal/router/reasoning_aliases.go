@@ -1,7 +1,6 @@
 package router
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -437,6 +436,12 @@ func (s *Server) sortResolvedCandidateModels(ctx context.Context, cands []resolv
 }
 
 func rewriteBodyForCandidateModelWithReasoning(body []byte, candidateModel, aliasEffort string, allowAliasEffortOverride bool) ([]byte, error) {
+	if _, err := validateRequestFieldNames(body, "reasoning_effort", "thinking", "reasoning"); err != nil {
+		return nil, &routedClientRequestError{
+			code:    "invalid_request",
+			message: err.Error(),
+		}
+	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return nil, err
@@ -456,26 +461,20 @@ func rewriteBodyForCandidateModelWithReasoning(body []byte, candidateModel, alia
 
 	if aliasEffort != "" {
 		normAlias := strings.ToLower(strings.TrimSpace(aliasEffort))
-		if rawEff, hasEff := obj["reasoning_effort"]; hasEff && !bytes.Equal(bytes.TrimSpace(rawEff), []byte("null")) {
-			var explicit string
-			if err := json.Unmarshal(rawEff, &explicit); err != nil {
+		ctrl, err := extractChatReasoningEffortControls(obj)
+		if err != nil {
+			return nil, err
+		}
+		if ctrl.present && ctrl.effort != normAlias && !allowAliasEffortOverride {
+			if ctrl.source == "reasoning_effort" {
 				return nil, &routedClientRequestError{
 					code:    "invalid_request",
-					message: "reasoning_effort must be a string",
+					message: fmt.Sprintf("model alias reasoning effort %q conflicts with explicit reasoning_effort %q", normAlias, ctrl.effort),
 				}
 			}
-			normExplicit := strings.ToLower(strings.TrimSpace(explicit))
-			if normExplicit == "" {
-				return nil, &routedClientRequestError{
-					code:    "invalid_request",
-					message: "reasoning_effort must be a non-empty string",
-				}
-			}
-			if normExplicit != normAlias && !allowAliasEffortOverride {
-				return nil, &routedClientRequestError{
-					code:    "invalid_request",
-					message: fmt.Sprintf("model alias reasoning effort %q conflicts with explicit reasoning_effort %q", normAlias, normExplicit),
-				}
+			return nil, &routedClientRequestError{
+				code:    "invalid_request",
+				message: fmt.Sprintf("model alias reasoning effort %q conflicts with explicit %s %q", normAlias, ctrl.source, ctrl.effort),
 			}
 		}
 		encodedEff, err := json.Marshal(normAlias)
@@ -483,8 +482,35 @@ func rewriteBodyForCandidateModelWithReasoning(body []byte, candidateModel, alia
 			return nil, err
 		}
 		obj["reasoning_effort"] = encodedEff
+		// Always drop raw thinking/reasoning keys (including null, {}, or
+		// metadata-only objects such as {"summary":"auto"}) so OpenAI-compatible
+		// upstreams never receive unknown top-level parameters.
+		delete(obj, "thinking")
+		delete(obj, "reasoning")
+	} else if _, hasThinking := obj["thinking"]; hasThinking || hasMapKey(obj, "reasoning") {
+		ctrl, err := extractChatReasoningEffortControls(obj)
+		if err != nil {
+			return nil, err
+		}
+		if ctrl.present {
+			encodedEff, err := json.Marshal(ctrl.effort)
+			if err != nil {
+				return nil, err
+			}
+			obj["reasoning_effort"] = encodedEff
+		}
+		// Intentionally drop raw thinking/reasoning even when ctrl.present is
+		// false (null, {}, or metadata-only {"summary":"auto"}) so outbound
+		// OpenAI-compatible payloads never carry raw thinking/reasoning fields.
+		delete(obj, "thinking")
+		delete(obj, "reasoning")
 	}
 	return json.Marshal(obj)
+}
+
+func hasMapKey(m map[string]json.RawMessage, k string) bool {
+	_, ok := m[k]
+	return ok
 }
 
 func extractModelAliasStrings(raw any) []string {

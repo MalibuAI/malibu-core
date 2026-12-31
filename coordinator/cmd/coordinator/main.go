@@ -219,6 +219,9 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "logging: %v\n", err)
 		os.Exit(1)
 	}
+	// Slow-step warnings for coordinator database write steps (Epic #355),
+	// set before any store opens so startup work honours the config.
+	sqliteutil.SetSlowStepThreshold(time.Duration(cfg.Billing.SlowStepWarnMS) * time.Millisecond)
 	bootConfigLoadedAt := time.Now()
 	if *validateConfig {
 		fmt.Println("config: ok")
@@ -1995,6 +1998,40 @@ func runCoordinator() (exitCode int) {
 			Str("archive_sha256", report.ArchiveSHA256).
 			Str("reason", report.Error).
 			Msg("nightly ledger rollup finished")
+	})
+	// Epic #355: paced retention of closed prepaid_request_keys rows plus the
+	// shared, bounded incremental vacuum of the coordinator database.
+	routedRetention := billing.NewRoutedRetention(billingStore)
+	routedRetention.SetOptions(billing.RoutedRetentionOptionsFromConfig(cfg.Billing.RoutedRetention))
+	routedRetentionJob.Store(routedRetention)
+	routedRetention.Start(shutdownCtx, func(report billing.RoutedRetentionReport, err error) {
+		event := logger.Info()
+		switch {
+		case err != nil:
+			event = logger.Warn().Err(err)
+		case report.VacuumError != "":
+			event = logger.Warn()
+		}
+		event.Str("event", "routed_retention").
+			Str("status", report.Status).
+			Str("cutoff", report.CutoffUTC).
+			Int64("deleted_rows", report.DeletedRows).
+			Int64("kept_rows", report.KeptRows).
+			Int64("scanned_rows", report.ScannedRows).
+			Bool("caught_up", report.CaughtUp).
+			Bool("pass_budget_spent", report.PassBudgetSpent).
+			Int("batches", report.Batches).
+			Int64("longest_write_hold_ms", report.LongestWriteHoldMS).
+			Int("contended_batches", report.ContendedBatches).
+			Str("auto_vacuum", report.AutoVacuumMode).
+			Int64("freelist_pages_before", report.FreelistBefore).
+			Int64("freelist_pages_after", report.FreelistAfter).
+			Int64("pages_reclaimed", report.PagesReclaimed).
+			Int64("wal_wait_ms", report.WALWaitMS).
+			Str("vacuum_skipped", report.VacuumSkipped).
+			Str("vacuum_error", report.VacuumError).
+			Int64("duration_ms", report.DurationMS).
+			Msg("routed retention pass finished")
 	})
 	flushSettlementReceiptAuditOutbox := startSettlementReceiptAuditOutboxDrainer(shutdownCtx, billingStore, settlementReceiptAuditStore, time.Duration(cfg.Storage.SettlementReceiptAuditOutboxDrainedRetentionHours)*time.Hour, metricsHandle, moneySQLiteActivity, logger)
 	startRequestLogRetentionPruner(shutdownCtx, foldingRequestLogPruner{fold: billingStore, log: reqLogStore}, cfg.Storage.RequestLogRetentionDays, cfg.Storage.RequestLogPruneOnStartup, logger)
@@ -5028,6 +5065,10 @@ var configureDefaultStrict = tier2.ConfigureDefaultStrict
 // to inject a billing failure.
 var reloadBillingConfigV05 = (*billing.Store).ReloadBillingConfigV05
 
+// routedRetentionJob is the Epic #355 routed retention job; SIGHUP installs
+// new options on it once startup has wired it.
+var routedRetentionJob atomic.Pointer[billing.RoutedRetention]
+
 // activeReleaseBindingGuard is the #608 post-load Tier-2 guard shared by the
 // SIGHUP reload and --validate-autotune-release.
 func activeReleaseBindingGuard(autotuneCatalog *autotune.Catalog) func(*tier2.Catalog) error {
@@ -5395,6 +5436,9 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		billingStores[0].SetHardwareClassProviderShares(cfg.Billing.HardwareClassProviderShares)
 		billingStores[0].SetLongContextPrefillTiers(cfg.Billing.LongContextPrefillTiers)
 		billingStores[0].SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
+		if job := routedRetentionJob.Load(); job != nil {
+			job.SetOptions(billing.RoutedRetentionOptionsFromConfig(cfg.Billing.RoutedRetention))
+		}
 		billingStores[0].SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))
 		if err := billingStores[0].SetCeilingRestatementEnabled(context.Background(), cfg.Billing.CeilingRestatementEnabled, "sighup"); err != nil {
 			logger.Error().Err(err).Msg("billing ceiling-restatement flag reload rejected")
@@ -5407,6 +5451,9 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 			Str("event", "spec005_v0_4_route_layer_flag_reload").
 			Msg("quarantine force-void route-layer flag reloaded")
 	}
+	// billing.slow_step_warn_ms is process-wide (every coordinator SQLite
+	// store), so it applies whether or not a billing store is wired.
+	sqliteutil.SetSlowStepThreshold(time.Duration(cfg.Billing.SlowStepWarnMS) * time.Millisecond)
 	wsServer.SetTier2Config(cfg.Tier2)
 	buyerServer.SetTier2Config(cfg.Tier2)
 	if len(billingStores) > 0 && billingStores[0] != nil {

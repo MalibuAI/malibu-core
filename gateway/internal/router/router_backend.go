@@ -2175,7 +2175,7 @@ func buildRoutedRequestPayloadDetailed(
 	for _, key := range []string{
 		"temperature", "top_p", "stop", "presence_penalty",
 		"frequency_penalty", "seed", "response_format", "tools", "tool_choice",
-		"reasoning_effort", "parallel_tool_calls",
+		"parallel_tool_calls",
 	} {
 		if val, ok := rawMap[key]; ok && !bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
 			var decoded any
@@ -2183,16 +2183,6 @@ func buildRoutedRequestPayloadDetailed(
 				return nil, nil, &routedClientRequestError{code: "invalid_request", message: fmt.Sprintf("invalid %s", key)}
 			}
 			switch key {
-			case "reasoning_effort":
-				s, ok := decoded.(string)
-				if !ok {
-					return nil, nil, &routedClientRequestError{code: "invalid_request", message: "reasoning_effort must be a string"}
-				}
-				norm, valid := config.NormalizeRoutedReasoningEffort(modelCfg, s)
-				if !valid {
-					return nil, nil, &routedClientRequestError{code: "unsupported_parameter", message: fmt.Sprintf("reasoning_effort %q is not supported", strings.TrimSpace(s))}
-				}
-				decoded = norm
 			case "tools":
 				normTools, emuNames, fnNames, err := validateAndNormalizeRoutedToolsWithEmulation(decoded, nativeCustomAllowed, emulateCustomTools)
 				if err != nil {
@@ -2239,6 +2229,34 @@ func buildRoutedRequestPayloadDetailed(
 			}
 			out[key] = decoded
 		}
+	}
+	reasoningCtrl, err := extractChatReasoningEffortControls(rawMap)
+	if err != nil {
+		return nil, nil, err
+	}
+	if reasoningCtrl.present {
+		if !modelCfg.Reasoning && reasoningCtrl.effort != "none" {
+			code := "unsupported_parameter"
+			if reasoningCtrl.source != "reasoning_effort" {
+				code = "invalid_request"
+			}
+			return nil, nil, &routedClientRequestError{
+				code:    code,
+				message: fmt.Sprintf("%s %q is not supported on this model", reasoningCtrl.source, strings.TrimSpace(reasoningCtrl.effort)),
+			}
+		}
+		norm, valid := config.NormalizeRoutedReasoningEffort(modelCfg, reasoningCtrl.effort)
+		if !valid {
+			code := "unsupported_parameter"
+			if reasoningCtrl.source != "reasoning_effort" {
+				code = "invalid_request"
+			}
+			return nil, nil, &routedClientRequestError{
+				code:    code,
+				message: fmt.Sprintf("%s %q is not supported", reasoningCtrl.source, strings.TrimSpace(reasoningCtrl.effort)),
+			}
+		}
+		out["reasoning_effort"] = norm
 	}
 	// GPT-5/6 family routes reject reasoning_effort="none" when tools are
 	// supplied; promote "none" to "low" (when supported) so tool calls succeed.
@@ -3219,31 +3237,17 @@ func spilloverBodyCompatible(modelCfg config.RouterBackendModelConfig, promptEst
 			}
 		}
 	}
-	if rawEffort, ok := fields["reasoning_effort"]; ok {
-		trimmed := bytes.TrimSpace(rawEffort)
-		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-			var effort string
-			if err := json.Unmarshal(trimmed, &effort); err != nil {
+	reasoningCtrl, err := extractChatReasoningEffortControls(fields)
+	if err != nil {
+		return false
+	}
+	if reasoningCtrl.present {
+		if reasoningCtrl.effort == "none" {
+			if modelCfg.Reasoning && !config.ModelSupportsReasoningEffortAlias(modelCfg, "none") {
 				return false
 			}
-			norm := strings.ToLower(strings.TrimSpace(effort))
-			if norm != "" && norm != "none" {
-				if !modelCfg.Reasoning {
-					return false
-				}
-				if supported := modelCfg.EffectiveSupportedReasoningEfforts(); len(supported) > 0 {
-					matched := false
-					for _, s := range supported {
-						if strings.EqualFold(strings.TrimSpace(s), norm) {
-							matched = true
-							break
-						}
-					}
-					if !matched {
-						return false
-					}
-				}
-			}
+		} else if !config.ModelSupportsReasoningEffortAlias(modelCfg, reasoningCtrl.effort) {
+			return false
 		}
 	}
 	var requestedMaxTokens int64

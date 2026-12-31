@@ -131,6 +131,9 @@ func (h *SupportGrantsHandler) handleUnlimited(w http.ResponseWriter, r *http.Re
 	res, err := h.deps.Store.GrantSupportUnlimited(r.Context(), billing.GrantUnlimitedInput{
 		AccountID: req.AccountID, Note: req.Note, IdempotencyKey: req.IdempotencyKey,
 	}, h.deps.Now())
+	if writeGrantRefusal(w, err) {
+		return
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, billing.ErrPlanInvalidInput):

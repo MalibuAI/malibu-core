@@ -451,9 +451,14 @@ type UnlimitedStatus struct {
 	SubscriptionStatus string `json:"subscription_status,omitempty"`
 	RenewalDateUTC     string `json:"renewal_date_utc,omitempty"`
 	CancelAtPeriodEnd  bool   `json:"cancel_at_period_end"`
-	TrialActive        bool   `json:"trial_active"`
-	TrialEndsUTC       string `json:"trial_ends_utc,omitempty"`
-	TrialEligible      bool   `json:"trial_eligible"`
+	// RenewalLocked means Malibu does not renew the plan for this account: it
+	// cannot be resumed or bought again. It is also set without a live plan.
+	RenewalLocked bool `json:"renewal_locked,omitempty"`
+	// SubscriptionsUnavailable means the account can have no plan at all.
+	SubscriptionsUnavailable bool   `json:"subscriptions_unavailable,omitempty"`
+	TrialActive              bool   `json:"trial_active"`
+	TrialEndsUTC             string `json:"trial_ends_utc,omitempty"`
+	TrialEligible            bool   `json:"trial_eligible"`
 	// TrialCardRefusedUTC is when a trial payment of this account was last
 	// refused because its card already had a trial on another account, for
 	// UnlimitedTrialCardRefusalTTL. It is set while TrialEligible, and while the
@@ -2454,7 +2459,7 @@ VALUES (?, 'unlimited', ?, ?, ?, ?, ?, ?, ?, ?)`,
 // isUnlimitedRefusal reports whether err is a rule that stops the purchase of a
 // period, rather than a failure worth another try.
 func isUnlimitedRefusal(err error) bool {
-	for _, refusal := range []error{ErrPlanInsufficientDeposit, ErrUnlimitedStripeSubscriptionActive, ErrUnlimitedNotRenewableYet, ErrUnlimitedSalesClosed, ErrUnlimitedSoldOut, ErrPlanInvalidInput} {
+	for _, refusal := range []error{ErrPlanInsufficientDeposit, ErrUnlimitedStripeSubscriptionActive, ErrUnlimitedNotRenewableYet, ErrUnlimitedSalesClosed, ErrUnlimitedSoldOut, ErrPlanNotRenewed, ErrSubscriptionsUnavailable, ErrPlanInvalidInput} {
 		if errors.Is(err, refusal) {
 			return true
 		}
@@ -2474,6 +2479,9 @@ type unlimitedBalancePeriod struct {
 func nextUnlimitedBalancePeriodTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedPlanConfig, accountID string, agents int, nowMs int64) (unlimitedBalancePeriod, error) {
 	if !cfg.SalesEnabled {
 		return unlimitedBalancePeriod{}, ErrUnlimitedSalesClosed
+	}
+	if err := planPurchaseAllowedQ(ctx, q, accountID, RenewalLockPlanUnlimited); err != nil {
+		return unlimitedBalancePeriod{}, err
 	}
 	var liveStripe int
 	if err := q.QueryRowContext(ctx, `

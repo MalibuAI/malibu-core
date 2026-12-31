@@ -51,6 +51,10 @@ type NotificationsConfig struct {
 	// with a long slow-lane wait about PAYG overflow. Ships enabled whenever
 	// notifications.enabled is true.
 	UnlimitedLongWaitTipDisabled bool `yaml:"unlimited_long_wait_tip_disabled"`
+	// PlanNonRenewalDisabled turns off the email that tells a customer before
+	// the renewal date that Malibu does not renew their plan. Ships enabled
+	// whenever notifications.enabled is true.
+	PlanNonRenewalDisabled bool `yaml:"plan_non_renewal_disabled"`
 	// PaymentEmailsDisabled turns off transactional payment confirmation emails.
 	// Ships enabled whenever notifications.enabled is true.
 	PaymentEmailsDisabled      bool `yaml:"payment_emails_disabled"`

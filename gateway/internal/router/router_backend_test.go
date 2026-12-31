@@ -4644,3 +4644,266 @@ func TestMergeRouterBackendModelsEdgeCasesRound2(t *testing.T) {
 		t.Fatalf("expected org/no-avail-field to have local caps stripped: %+v", noAvail)
 	}
 }
+
+func TestChatReasoningEffortControlsPayloadAndFiltering(t *testing.T) {
+	reasoningCfg := config.RouterBackendModelConfig{
+		ID:                        "deepseek/deepseek-v4.1-flash-uncensored",
+		UpstreamID:                "deepseek/deepseek-v4.1-flash-uncensored",
+		MaxOutputTokens:           32768,
+		ContextWindow:             131072,
+		Tools:                     true,
+		Reasoning:                 true,
+		SupportedReasoningEfforts: []string{"none", "low", "medium", "high"},
+	}
+	mappedCfg := config.RouterBackendModelConfig{
+		ID:                        "custom/mapped-reasoner",
+		UpstreamID:                "custom/mapped-reasoner",
+		MaxOutputTokens:           16384,
+		ContextWindow:             131072,
+		Tools:                     true,
+		Reasoning:                 true,
+		SupportedReasoningEfforts: []string{"low", "medium", "high"},
+		ReasoningEffortMap:        map[string]string{"none": "low"},
+	}
+	nonReasoningCfg := config.RouterBackendModelConfig{
+		ID:              "meta-llama/llama-3.1-8b-instruct",
+		UpstreamID:      "meta-llama/llama-3.1-8b-instruct",
+		MaxOutputTokens: 8192,
+		ContextWindow:   131072,
+		Reasoning:       false,
+	}
+	gpt6Cfg := config.RouterBackendModelConfig{
+		ID:                        "openai/gpt-6.2-astra",
+		UpstreamID:                "openai/gpt-6.2-astra",
+		MaxOutputTokens:           65536,
+		ContextWindow:             200000,
+		Tools:                     true,
+		Reasoning:                 true,
+		SupportedReasoningEfforts: []string{"none", "low", "medium", "high", "xhigh"},
+	}
+
+	t.Run("valid mappings emit only canonical reasoning_effort", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			cfg        config.RouterBackendModelConfig
+			extra      string
+			wantSet    bool
+			wantEffort string
+		}{
+			{name: "thinking disabled", cfg: reasoningCfg, extra: `,"thinking":{"type":"disabled"}`, wantSet: true, wantEffort: "none"},
+			{name: "thinking disabled null budget", cfg: reasoningCfg, extra: `,"thinking":{"type":"disabled","budget_tokens":null}`, wantSet: true, wantEffort: "none"},
+			{name: "thinking disabled zero budget", cfg: reasoningCfg, extra: `,"thinking":{"type":"disabled","budget_tokens":0}`, wantSet: true, wantEffort: "none"},
+			{name: "thinking disabled display", cfg: reasoningCfg, extra: `,"thinking":{"type":"disabled","display":"omitted"}`, wantSet: true, wantEffort: "none"},
+			{name: "thinking false", cfg: reasoningCfg, extra: `,"thinking":false`, wantSet: true, wantEffort: "none"},
+			{name: "thinking true", cfg: reasoningCfg, extra: `,"thinking":true`, wantSet: true, wantEffort: "medium"},
+			{name: "thinking null", cfg: reasoningCfg, extra: `,"thinking":null`, wantSet: false},
+			{name: "thinking enabled no budget", cfg: reasoningCfg, extra: `,"thinking":{"type":"enabled"}`, wantSet: true, wantEffort: "medium"},
+			{name: "thinking enabled budget 0", cfg: reasoningCfg, extra: `,"thinking":{"type":"enabled","budget_tokens":0}`, wantSet: true, wantEffort: "none"},
+			{name: "thinking enabled budget 1024", cfg: reasoningCfg, extra: `,"thinking":{"type":"enabled","budget_tokens":1024}`, wantSet: true, wantEffort: "medium"},
+			{name: "thinking enabled budget 16384", cfg: reasoningCfg, extra: `,"thinking":{"type":"enabled","budget_tokens":16384}`, wantSet: true, wantEffort: "high"},
+			{name: "thinking adaptive", cfg: reasoningCfg, extra: `,"thinking":{"type":"adaptive"}`, wantSet: true, wantEffort: "medium"},
+			{name: "reasoning enabled false", cfg: reasoningCfg, extra: `,"reasoning":{"enabled":false}`, wantSet: true, wantEffort: "none"},
+			{name: "reasoning false", cfg: reasoningCfg, extra: `,"reasoning":false`, wantSet: true, wantEffort: "none"},
+			{name: "reasoning true", cfg: reasoningCfg, extra: `,"reasoning":true`, wantSet: true, wantEffort: "medium"},
+			{name: "reasoning null", cfg: reasoningCfg, extra: `,"reasoning":null`, wantSet: false},
+			{name: "reasoning effort off", cfg: reasoningCfg, extra: `,"reasoning":{"effort":"off"}`, wantSet: true, wantEffort: "none"},
+			{name: "reasoning effort none", cfg: reasoningCfg, extra: `,"reasoning":{"effort":"none"}`, wantSet: true, wantEffort: "none"},
+			{name: "reasoning effort high", cfg: reasoningCfg, extra: `,"reasoning":{"effort":"HIGH","exclude":true,"summary":"auto"}`, wantSet: true, wantEffort: "high"},
+			{name: "reasoning max_tokens 0", cfg: reasoningCfg, extra: `,"reasoning":{"max_tokens":0}`, wantSet: true, wantEffort: "none"},
+			{name: "reasoning max_tokens 1024", cfg: reasoningCfg, extra: `,"reasoning":{"max_tokens":1024}`, wantSet: true, wantEffort: "medium"},
+			{name: "reasoning max_tokens 16384", cfg: reasoningCfg, extra: `,"reasoning":{"max_tokens":16384}`, wantSet: true, wantEffort: "high"},
+			{name: "reasoning enabled true max_tokens 16384", cfg: reasoningCfg, extra: `,"reasoning":{"enabled":true,"max_tokens":16384}`, wantSet: true, wantEffort: "high"},
+			{name: "reasoning enabled true no budget", cfg: reasoningCfg, extra: `,"reasoning":{"enabled":true}`, wantSet: true, wantEffort: "medium"},
+			{name: "reasoning effort beats max_tokens", cfg: reasoningCfg, extra: `,"reasoning":{"enabled":true,"effort":"low","max_tokens":16384}`, wantSet: true, wantEffort: "low"},
+			{name: "reasoning summary only", cfg: reasoningCfg, extra: `,"reasoning":{"summary":"auto","exclude":true}`, wantSet: false},
+			{name: "reasoning stale preset disabled with high effort", cfg: reasoningCfg, extra: `,"reasoning":{"enabled":false,"effort":"high"}`, wantSet: true, wantEffort: "none"},
+			{name: "reasoning stale preset disabled with max_tokens", cfg: reasoningCfg, extra: `,"reasoning":{"enabled":false,"max_tokens":16384}`, wantSet: true, wantEffort: "none"},
+			{name: "reasoning max_tokens 0 overrides enabled and effort", cfg: reasoningCfg, extra: `,"reasoning":{"enabled":true,"effort":"high","max_tokens":0}`, wantSet: true, wantEffort: "none"},
+			{name: "reasoning effort off overrides enabled and max_tokens", cfg: reasoningCfg, extra: `,"reasoning":{"enabled":true,"effort":"off","max_tokens":16384}`, wantSet: true, wantEffort: "none"},
+			{name: "agreeing controls all off", cfg: reasoningCfg, extra: `,"reasoning_effort":"none","thinking":{"type":"disabled"},"reasoning":{"enabled":false}`, wantSet: true, wantEffort: "none"},
+			{name: "agreeing controls all high", cfg: reasoningCfg, extra: `,"reasoning_effort":"HIGH","thinking":{"type":"enabled","budget_tokens":20000},"reasoning":{"effort":"high"}`, wantSet: true, wantEffort: "high"},
+			{name: "reasoning_effort_map none to low via thinking", cfg: mappedCfg, extra: `,"thinking":{"type":"disabled"}`, wantSet: true, wantEffort: "low"},
+			{name: "reasoning_effort_map none to low via reasoning", cfg: mappedCfg, extra: `,"reasoning":{"enabled":false}`, wantSet: true, wantEffort: "low"},
+			{name: "non-reasoning model allows thinking disabled", cfg: nonReasoningCfg, extra: `,"thinking":{"type":"disabled"}`, wantSet: true, wantEffort: "none"},
+			{name: "non-reasoning model allows reasoning enabled false", cfg: nonReasoningCfg, extra: `,"reasoning":{"enabled":false}`, wantSet: true, wantEffort: "none"},
+			{name: "gpt-6 tool promotion guard with thinking disabled", cfg: gpt6Cfg, extra: `,"thinking":{"type":"disabled"},"tools":[{"type":"function","function":{"name":"ping","parameters":{"type":"object"}}}]`, wantSet: true, wantEffort: "low"},
+			{name: "gpt-6 tool promotion guard with reasoning disabled", cfg: gpt6Cfg, extra: `,"reasoning":{"enabled":false},"tools":[{"type":"function","function":{"name":"ping","parameters":{"type":"object"}}}]`, wantSet: true, wantEffort: "low"},
+			{name: "gpt-6 without tools keeps none", cfg: gpt6Cfg, extra: `,"thinking":{"type":"disabled"}`, wantSet: true, wantEffort: "none"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(`{"model":"` + tc.cfg.ID + `","messages":[{"role":"user","content":"hi"}]` + tc.extra + `}`)
+				outBytes, _, err := buildRoutedRequestPayloadDetailed(raw, chatRequest{Model: tc.cfg.ID}, tc.cfg, tc.cfg.UpstreamID, 256, "", nil, "")
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				var out map[string]any
+				if err := json.Unmarshal(outBytes, &out); err != nil {
+					t.Fatalf("unmarshal outbound payload: %v", err)
+				}
+				if _, leaked := out["thinking"]; leaked {
+					t.Fatalf("raw thinking key leaked onto outbound payload: %s", outBytes)
+				}
+				if _, leaked := out["reasoning"]; leaked {
+					t.Fatalf("raw reasoning key leaked onto outbound payload: %s", outBytes)
+				}
+				got, hasEff := out["reasoning_effort"]
+				if hasEff != tc.wantSet {
+					t.Fatalf("reasoning_effort present=%v (val=%v), want %v (payload=%s)", hasEff, got, tc.wantSet, outBytes)
+				}
+				if tc.wantSet && got != tc.wantEffort {
+					t.Fatalf("reasoning_effort=%v, want %q", got, tc.wantEffort)
+				}
+			})
+		}
+	})
+
+	t.Run("conflicts and malformed inputs return 400 invalid_request", func(t *testing.T) {
+		badCases := []struct {
+			name  string
+			extra string
+		}{
+			{name: "reasoning_effort vs thinking disabled", extra: `,"reasoning_effort":"high","thinking":{"type":"disabled"}`},
+			{name: "reasoning_effort vs reasoning disabled", extra: `,"reasoning_effort":"low","reasoning":{"enabled":false}`},
+			{name: "thinking vs reasoning conflict", extra: `,"thinking":{"type":"enabled","budget_tokens":1024},"reasoning":{"effort":"high"}`},
+			{name: "thinking disabled with positive budget", extra: `,"thinking":{"type":"disabled","budget_tokens":100}`},
+			{name: "thinking disabled with negative budget", extra: `,"thinking":{"type":"disabled","budget_tokens":-1}`},
+			{name: "thinking enabled with negative budget", extra: `,"thinking":{"type":"enabled","budget_tokens":-5}`},
+			{name: "thinking enabled with float budget", extra: `,"thinking":{"type":"enabled","budget_tokens":1024.5}`},
+			{name: "thinking enabled with string budget", extra: `,"thinking":{"type":"enabled","budget_tokens":"1024"}`},
+			{name: "thinking enabled with negative zero budget", extra: `,"thinking":{"type":"enabled","budget_tokens":-0}`},
+			{name: "thinking enabled with scientific budget", extra: `,"thinking":{"type":"enabled","budget_tokens":1e3}`},
+			{name: "thinking enabled with int64 overflow budget", extra: `,"thinking":{"type":"enabled","budget_tokens":99999999999999999999}`},
+			{name: "thinking adaptive with zero budget", extra: `,"thinking":{"type":"adaptive","budget_tokens":0}`},
+			{name: "thinking adaptive with positive budget", extra: `,"thinking":{"type":"adaptive","budget_tokens":16384}`},
+			{name: "thinking string type", extra: `,"thinking":"disabled"`},
+			{name: "thinking array", extra: `,"thinking":[]`},
+			{name: "thinking missing type", extra: `,"thinking":{}`},
+			{name: "thinking unknown type", extra: `,"thinking":{"type":"auto"}`},
+			{name: "thinking unknown key", extra: `,"thinking":{"type":"disabled","extra":true}`},
+			{name: "thinking non-string display", extra: `,"thinking":{"type":"enabled","display":123}`},
+			{name: "thinking duplicate keys", extra: `,"thinking":{"type":"disabled","type":"enabled"}`},
+			{name: "reasoning string", extra: `,"reasoning":"off"`},
+			{name: "reasoning array", extra: `,"reasoning":[]`},
+			{name: "reasoning unknown key", extra: `,"reasoning":{"enabled":false,"foo":"bar"}`},
+			{name: "reasoning non-bool enabled", extra: `,"reasoning":{"enabled":"false"}`},
+			{name: "reasoning non-string effort", extra: `,"reasoning":{"effort":123}`},
+			{name: "reasoning empty effort", extra: `,"reasoning":{"effort":"   "}`},
+			{name: "reasoning invalid effort", extra: `,"reasoning":{"effort":"turbo"}`},
+			{name: "reasoning disabled with invalid effort", extra: `,"reasoning":{"enabled":false,"effort":"turbo"}`},
+			{name: "reasoning negative max_tokens", extra: `,"reasoning":{"max_tokens":-1}`},
+			{name: "reasoning float max_tokens", extra: `,"reasoning":{"max_tokens":12.5}`},
+			{name: "reasoning string max_tokens", extra: `,"reasoning":{"max_tokens":"1024"}`},
+			{name: "reasoning non-bool exclude", extra: `,"reasoning":{"exclude":"yes"}`},
+			{name: "reasoning non-string summary", extra: `,"reasoning":{"summary":true}`},
+			{name: "reasoning duplicate keys", extra: `,"reasoning":{"enabled":false,"enabled":true}`},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := []byte(`{"model":"` + reasoningCfg.ID + `","messages":[{"role":"user","content":"hi"}]` + tc.extra + `}`)
+				_, _, err := buildRoutedRequestPayloadDetailed(raw, chatRequest{Model: reasoningCfg.ID}, reasoningCfg, reasoningCfg.UpstreamID, 256, "", nil, "")
+				var reqErr *routedClientRequestError
+				if !errors.As(err, &reqErr) || reqErr.code != "invalid_request" {
+					t.Fatalf("expected routedClientRequestError(invalid_request), got %#v", err)
+				}
+				if spilloverBodyCompatible(reasoningCfg, 10, raw) {
+					t.Fatalf("expected spilloverBodyCompatible to reject malformed/conflicting body")
+				}
+			})
+		}
+	})
+
+	t.Run("spilloverBodyCompatible honors non-reasoning and reasoning_effort_map", func(t *testing.T) {
+		if !spilloverBodyCompatible(nonReasoningCfg, 10, []byte(`{"model":"m","messages":[],"thinking":{"type":"disabled"}}`)) {
+			t.Fatalf("non-reasoning model should allow thinking disabled")
+		}
+		if !spilloverBodyCompatible(nonReasoningCfg, 10, []byte(`{"model":"m","messages":[],"reasoning":{"enabled":false}}`)) {
+			t.Fatalf("non-reasoning model should allow reasoning enabled=false")
+		}
+		if spilloverBodyCompatible(nonReasoningCfg, 10, []byte(`{"model":"m","messages":[],"thinking":{"type":"enabled"}}`)) {
+			t.Fatalf("non-reasoning model must reject thinking enabled")
+		}
+		if spilloverBodyCompatible(nonReasoningCfg, 10, []byte(`{"model":"m","messages":[],"reasoning":{"effort":"high"}}`)) {
+			t.Fatalf("non-reasoning model must reject reasoning effort=high")
+		}
+		if spilloverBodyCompatible(nonReasoningCfg, 10, []byte(`{"model":"m","messages":[],"reasoning":{"max_tokens":1024}}`)) {
+			t.Fatalf("non-reasoning model must reject reasoning max_tokens=1024")
+		}
+		if !spilloverBodyCompatible(mappedCfg, 10, []byte(`{"model":"m","messages":[],"thinking":{"type":"disabled"}}`)) {
+			t.Fatalf("mapped model should allow thinking disabled (maps none->low in payload)")
+		}
+		if !spilloverBodyCompatible(mappedCfg, 10, []byte(`{"model":"m","messages":[],"reasoning":{"enabled":false}}`)) {
+			t.Fatalf("mapped model should allow reasoning enabled=false (maps none->low in payload)")
+		}
+		if spilloverBodyCompatible(mappedCfg, 10, []byte(`{"model":"m","messages":[],"reasoning":{"effort":"xhigh"}}`)) {
+			t.Fatalf("mapped model must reject unsupported reasoning effort=xhigh")
+		}
+		mappedMedCfg := config.RouterBackendModelConfig{
+			ID:                        "custom/mapped-med",
+			UpstreamID:                "custom/mapped-med",
+			MaxOutputTokens:           16384,
+			ContextWindow:             131072,
+			Reasoning:                 true,
+			SupportedReasoningEfforts: []string{"low", "high"},
+			ReasoningEffortMap:        map[string]string{"medium": "low"},
+		}
+		if !spilloverBodyCompatible(mappedMedCfg, 10, []byte(`{"model":"m","messages":[],"thinking":{"type":"enabled"}}`)) {
+			t.Fatalf("mapped model should allow thinking enabled when medium is in reasoning_effort_map")
+		}
+		mandatoryReasonerCfg := config.RouterBackendModelConfig{
+			ID:                        "moonshotai/kimi-k3.1-pro-uncensored",
+			UpstreamID:                "moonshotai/kimi-k3.1-pro-uncensored",
+			MaxOutputTokens:           16384,
+			ContextWindow:             131072,
+			Reasoning:                 true,
+			SupportedReasoningEfforts: []string{"low", "high", "max"},
+		}
+		if spilloverBodyCompatible(mandatoryReasonerCfg, 10, []byte(`{"model":"m","messages":[],"thinking":{"type":"disabled"}}`)) {
+			t.Fatalf("mandatory reasoning model without none/map must reject thinking disabled on spillover")
+		}
+		if spilloverBodyCompatible(mandatoryReasonerCfg, 10, []byte(`{"model":"m","messages":[],"reasoning":{"enabled":false}}`)) {
+			t.Fatalf("mandatory reasoning model without none/map must reject reasoning enabled=false on spillover")
+		}
+		// Direct routed buildRoutedRequestPayloadDetailed rejects non-"none" controls on non-reasoning models.
+		for _, extra := range []string{
+			`,"thinking":{"type":"enabled","budget_tokens":16384}`,
+			`,"reasoning":{"effort":"high"}`,
+			`,"reasoning_effort":"medium"`,
+		} {
+			raw := []byte(`{"model":"` + nonReasoningCfg.ID + `","messages":[{"role":"user","content":"hi"}]` + extra + `}`)
+			if _, _, err := buildRoutedRequestPayloadDetailed(raw, chatRequest{Model: nonReasoningCfg.ID}, nonReasoningCfg, nonReasoningCfg.UpstreamID, 256, "", nil, ""); err == nil {
+				t.Fatalf("expected non-reasoning model to reject %s", extra)
+			}
+		}
+		// Unsupported top-level reasoning_effort returns unsupported_parameter even when paired with thinking/reasoning.
+		for _, extra := range []string{
+			`,"reasoning_effort":"off","thinking":{"type":"disabled"}`,
+			`,"reasoning_effort":"turbo","reasoning":{"enabled":false}`,
+		} {
+			raw := []byte(`{"model":"` + reasoningCfg.ID + `","messages":[{"role":"user","content":"hi"}]` + extra + `}`)
+			_, _, err := buildRoutedRequestPayloadDetailed(raw, chatRequest{Model: reasoningCfg.ID}, reasoningCfg, reasoningCfg.UpstreamID, 256, "", nil, "")
+			var reqErr *routedClientRequestError
+			if !errors.As(err, &reqErr) || reqErr.code != "unsupported_parameter" {
+				t.Fatalf("expected unsupported_parameter for %s, got %#v", extra, err)
+			}
+		}
+		// Direct strict int parser check for non-JSON leading plus literal.
+		if _, err := parseStrictNonNegativeInt64Field(json.RawMessage(`+1024`), "thinking.budget_tokens"); err == nil {
+			t.Fatalf("expected parseStrictNonNegativeInt64Field to reject +1024")
+		}
+		// Top-level duplicate, Unicode-escaped, and case-variant keys rejected by validateChatRequestFieldNames.
+		for _, body := range []string{
+			`{"model":"m","messages":[],"thinking":{"type":"disabled"},"thinking":{"type":"enabled","budget_tokens":32768}}`,
+			`{"model":"m","messages":[],"\u0074hinking":{"type":"disabled"},"thinking":{"type":"enabled"}}`,
+			`{"model":"m","messages":[],"reasoning":{"enabled":false},"reasoning":{"effort":"high"}}`,
+			`{"model":"m","messages":[],"reasoning_effort":"none","reasoning_effort":"high"}`,
+			`{"model":"m","messages":[],"Thinking":{"type":"disabled"}}`,
+			`{"model":"m","messages":[],"REASONING":{"enabled":false}}`,
+			`{"model":"m","messages":[],"Reasoning_Effort":"high"}`,
+		} {
+			if err := validateChatRequestFieldNames([]byte(body)); err == nil {
+				t.Fatalf("expected validateChatRequestFieldNames error for %s", body)
+			}
+		}
+	})
+}

@@ -665,6 +665,9 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND idempotenc
 				return ErrPlanIdempotencyConflict
 			}
 		}
+		if err := subscriptionsAllowedQ(ctx, conn, accountID); err != nil {
+			return err
+		}
 
 		eventType := "subscribe"
 		expiresAtTime := nowUTC.Add(PlanDuration)

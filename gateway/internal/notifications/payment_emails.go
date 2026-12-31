@@ -35,6 +35,9 @@ type PaymentEvent struct {
 	OccurredAtUTC string `json:"occurred_at_utc"`
 }
 
+// paymentEmailRender returns the email for one event, or ok=false to skip it.
+type paymentEmailRender func(ev PaymentEvent) (template, subject, htmlBody, textBody string, ok bool)
+
 type PaymentEventFetcher func(ctx context.Context, maxAgeMinutes, limit int, afterTS, afterEventID string) ([]PaymentEvent, error)
 type PaymentRecipient struct {
 	Email    string
@@ -54,8 +57,11 @@ type PaymentEmailResult struct {
 }
 
 // PaymentEmailRunner polls the coordinator and sends transactional Malibu
-// receipt emails at most once per (event_id, template).
+// emails (receipts, non-renewal notices) at most once per (event_id, template).
 type PaymentEmailRunner struct {
+	name          string // log prefix
+	poll          time.Duration
+	render        paymentEmailRender
 	cfg           config.NotificationsConfig
 	store         PaymentEmailStore
 	claimReader   PaymentEmailClaimReader
@@ -77,7 +83,10 @@ func NewPaymentEmailRunner(cfg config.NotificationsConfig, store PaymentEmailSto
 	if cfg.RateLimitPerSec <= 0 || cfg.PaymentEmailsPollMinutes < 0 || cfg.PaymentEmailsMaxAgeMinutes < 0 {
 		return nil, errors.New("payment email runner: invalid timing config")
 	}
-	return &PaymentEmailRunner{cfg: cfg, store: store, sender: sender, fetcher: fetcher, lookup: lookup, paused: paused, now: func() time.Time { return time.Now().UTC() }, sleep: sleepCtx}, nil
+	return &PaymentEmailRunner{
+		name: "payment confirmation", poll: time.Duration(cfg.PaymentEmailsPollOrDefault()) * time.Minute, render: RenderPaymentEmail,
+		cfg: cfg, store: store, sender: sender, fetcher: fetcher, lookup: lookup, paused: paused, now: func() time.Time { return time.Now().UTC() }, sleep: sleepCtx,
+	}, nil
 }
 
 func (r *PaymentEmailRunner) SetClaimReader(fn PaymentEmailClaimReader)  { r.claimReader = fn }
@@ -105,10 +114,9 @@ func (r *PaymentEmailRunner) Run(ctx context.Context) {
 	if err := r.sleep(ctx, paymentEmailsInitialDelay); err != nil {
 		return
 	}
-	poll := time.Duration(r.cfg.PaymentEmailsPollOrDefault()) * time.Minute
 	for {
 		r.tick(ctx)
-		if err := r.sleep(ctx, poll); err != nil {
+		if err := r.sleep(ctx, r.poll); err != nil {
 			return
 		}
 	}
@@ -122,11 +130,11 @@ func (r *PaymentEmailRunner) tick(ctx context.Context) {
 	if errors.Is(err, ErrProviderStop) {
 		n := r.now().UTC()
 		r.stoppedUntil = time.Date(n.Year(), n.Month(), n.Day()+1, 0, 0, 0, 0, time.UTC)
-		slog.Error("payment confirmation emails stopped by provider until next UTC day", "error", err, "stopped_until", r.stoppedUntil.Format(time.RFC3339), "sent", res.Sent, "failed", res.Failed)
+		slog.Error(r.name+" emails stopped by provider until next UTC day", "error", err, "stopped_until", r.stoppedUntil.Format(time.RFC3339), "sent", res.Sent, "failed", res.Failed)
 		return
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
-		slog.Warn("payment confirmation email pass incomplete", "error", err)
+		slog.Warn(r.name+" email pass incomplete", "error", err)
 	}
 }
 
@@ -153,11 +161,11 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 				return res, errors.New("service paused mid-run")
 			}
 			occurredAt, err := time.Parse(time.RFC3339Nano, ev.OccurredAtUTC)
-			if err != nil || ev.EventID == "" || ev.AccountID == "" || ev.AmountCredits <= 0 {
+			if err != nil || ev.EventID == "" || ev.AccountID == "" {
 				res.SkippedIneligible++
 				continue
 			}
-			tmpl, subj, htmlBody, textBody, ok := RenderPaymentEmail(ev)
+			tmpl, subj, htmlBody, textBody, ok := r.render(ev)
 			if !ok {
 				res.SkippedIneligible++
 				continue
@@ -167,12 +175,12 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 					res.AlreadyClaimed++
 					continue
 				} else if err != nil {
-					slog.Warn("payment confirmation claim pre-check failed", "event_id", ev.EventID, "error", err)
+					slog.Warn(r.name+" claim pre-check failed", "event_id", ev.EventID, "error", err)
 				}
 			}
 			rec, err := r.lookup(ctx, ev.AccountID)
 			if err != nil {
-				slog.Warn("payment confirmation recipient lookup failed", "event_id", ev.EventID, "account_id", ev.AccountID, "error", err)
+				slog.Warn(r.name+" recipient lookup failed", "event_id", ev.EventID, "account_id", ev.AccountID, "error", err)
 				continue
 			}
 			if !rec.Eligible || !auth.DeliverableEmail(rec.Email) {
@@ -181,7 +189,7 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 			}
 			if r.cfg.DryRun {
 				res.DryRun++
-				slog.Info("payment confirmation dry run", "event_id", ev.EventID, "template", tmpl, "account_id", ev.AccountID)
+				slog.Info(r.name+" dry run", "event_id", ev.EventID, "template", tmpl, "account_id", ev.AccountID)
 				continue
 			}
 			if attempted {
@@ -195,10 +203,10 @@ func (r *PaymentEmailRunner) RunOnce(ctx context.Context) (PaymentEmailResult, e
 					return res, err
 				}
 				if consecTrans >= paymentEmailsMaxConsecutiveTrans {
-					slog.Warn("payment confirmation pass stopping after repeated transient failures", "count", consecTrans)
+					slog.Warn(r.name+" pass stopping after repeated transient failures", "count", consecTrans)
 					return res, nil
 				}
-				slog.Warn("payment confirmation skipped after per-event error", "event_id", ev.EventID, "template", tmpl, "error", err)
+				slog.Warn(r.name+" skipped after per-event error", "event_id", ev.EventID, "template", tmpl, "error", err)
 				continue
 			}
 		}
@@ -251,7 +259,7 @@ func (r *PaymentEmailRunner) sendOne(ctx context.Context, ev PaymentEvent, tmpl,
 	})
 	if err != nil {
 		res.Failed++
-		slog.Warn("payment confirmation send failed", "event_id", ev.EventID, "template", tmpl, "account_id", ev.AccountID, "error", err)
+		slog.Warn(r.name+" send failed", "event_id", ev.EventID, "template", tmpl, "account_id", ev.AccountID, "error", err)
 		if errors.Is(err, ErrProviderStop) {
 			r.releaseClaim(ctx, ev.EventID, tmpl)
 			return err
@@ -282,7 +290,7 @@ func (r *PaymentEmailRunner) finish(ctx context.Context, eventID, template, stat
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), paymentEmailsFinishTimeout)
 	defer cancel()
 	if err := r.store.FinishPaymentEmail(fctx, eventID, template, status, msgID, r.now().UTC()); err != nil {
-		slog.Warn("payment confirmation finish log failed", "event_id", eventID, "template", template, "status", status, "error", err)
+		slog.Warn(r.name+" finish log failed", "event_id", eventID, "template", template, "status", status, "error", err)
 	}
 }
 
@@ -290,6 +298,9 @@ func (r *PaymentEmailRunner) releaseClaim(ctx context.Context, eventID, template
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), paymentEmailsFinishTimeout)
 	defer cancel()
 	if err := r.store.ReleasePaymentEmailClaim(rctx, eventID, template); err != nil {
-		slog.Warn("payment confirmation release claim failed", "event_id", eventID, "template", template, "error", err)
+		slog.Warn(r.name+" release claim failed", "event_id", eventID, "template", template, "error", err)
 	}
 }
+
+// PollInterval is the time between two polls.
+func (r *PaymentEmailRunner) PollInterval() time.Duration { return r.poll }

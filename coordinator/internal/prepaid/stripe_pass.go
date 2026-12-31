@@ -720,21 +720,22 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 	}
 	now := s.now().UTC()
 	if rejectReason != "" {
-		return s.rejectPassInvoice(ctx, ps, eventID, rejectReason, in, st, !inv.chargeReversed())
+		return s.rejectPassInvoice(ctx, ps, eventID, rejectReason, in, st, !inv.chargeReversed(), true)
 	}
 	granted, replay, err := ps.CheckAndMintPassInvoice(ctx, in, now)
 	if err != nil {
-		if errors.Is(err, billing.ErrPassCardMissing) || errors.Is(err, billing.ErrPassCardInUse) ||
+		_, _, refused := billing.PlanRefusal(err)
+		if refused || errors.Is(err, billing.ErrPassCardMissing) || errors.Is(err, billing.ErrPassCardInUse) ||
 			errors.Is(err, billing.ErrPassSoldOut) || errors.Is(err, billing.ErrPassInvoiceAmount) ||
 			errors.Is(err, billing.ErrPassInviteInvalid) || errors.Is(err, billing.ErrPassAlreadyActive) ||
 			errors.Is(err, billing.ErrPassSubscriptionExpired) || errors.Is(err, billing.ErrPlanInvalidInput) {
-			return s.rejectPassInvoice(ctx, ps, eventID, err.Error(), in, st, !inv.chargeReversed())
+			return s.rejectPassInvoice(ctx, ps, eventID, err.Error(), in, st, !inv.chargeReversed(), !refused)
 		}
 		return unlimitedFail(err)
 	}
 	if replay && !granted {
 		// Retry idempotent refund/cancel in case an earlier delivery failed transiently.
-		return s.rejectPassInvoice(ctx, ps, eventID, "replay_rejected", in, st, !inv.chargeReversed())
+		return s.rejectPassInvoice(ctx, ps, eventID, "replay_rejected", in, st, !inv.chargeReversed(), false)
 	}
 	if granted && !replay && card.Fingerprint != "" {
 		// Immediately sync the active card fingerprint to Radar; periodic tick acts as fallback.
@@ -762,7 +763,10 @@ func (s *Service) handlePassCheckoutExpired(ctx context.Context, raw json.RawMes
 	return unlimitedEventResult{handled: true, product: stripePassProduct}
 }
 
-func (s *Service) rejectPassInvoice(ctx context.Context, ps PassCardStore, eventID, reason string, in billing.PassInvoiceInput, st stripeSubscription, refund bool) unlimitedEventResult {
+// rejectPassInvoice sends a Pass payment back and ends its subscription. strike
+// counts it towards the checkout pause; a payment refused by Malibu's own
+// decision (billing.PlanRefusal) does not count.
+func (s *Service) rejectPassInvoice(ctx context.Context, ps PassCardStore, eventID, reason string, in billing.PassInvoiceInput, st stripeSubscription, refund, strike bool) unlimitedEventResult {
 	s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", in.InvoiceID).Str("subscription_id", st.ID).Str("account_id", in.AccountID).Str("reason", reason).Msg("pass webhook: invoice rejected; refunding and canceling")
 	inserted, err := ps.RecordPassInvoiceRejected(ctx, in, s.now().UTC())
 	if err != nil {
@@ -773,7 +777,7 @@ func (s *Service) rejectPassInvoice(ctx context.Context, ps PassCardStore, event
 	}
 	// Record post-charge rejection strike at most once per rejected invoice so
 	// Stripe webhook redeliveries never falsely trip the checkout pause.
-	if inserted {
+	if inserted && strike {
 		_ = ps.RecordPassRejectionStrike(ctx, in.AccountID, s.now().UTC())
 	}
 	if refund && in.PaymentIntentID != "" && in.AmountCents > 0 {

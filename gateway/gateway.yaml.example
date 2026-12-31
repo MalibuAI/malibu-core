@@ -60,6 +60,11 @@ storage:
   # false leaves it to the write connection. Versions before this setting refuse
   # it: remove it before going back to one.
   background_wal_checkpoint: true
+  # Warn (sqlite_slow_step, at most once a minute per operation, no ids) when
+  # one gateway.db write transaction or prune statement takes this long.
+  # 0 turns it off; read at startup. Leave it out to keep the default 500:
+  # an older binary refuses the key.
+  # slow_step_warn_ms: 500
   # SPEC-006 §14.3a: off | dry_run | delete per table. The retention
   # periods (35 / 8 days) are fixed in code and in the database triggers.
   retention:

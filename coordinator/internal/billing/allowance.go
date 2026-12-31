@@ -221,6 +221,10 @@ func (s *Store) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) err
 	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
 		return err
 	}
+	// Slow-step warning under the calling function's name (rate-limited, no
+	// ids), counted from the lock; registered first so it runs last, after
+	// COMMIT or ROLLBACK.
+	defer sqliteutil.ObserveSlowStepCaller(1, time.Now(), -1)
 	committed := false
 	defer func() {
 		if !committed {

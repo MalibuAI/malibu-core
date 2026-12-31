@@ -116,7 +116,7 @@ func (h *Handler) cardUnavailable(w http.ResponseWriter) bool {
 }
 
 func (h *Handler) writeCardError(w http.ResponseWriter, accountID, op string, err error) {
-	if writePromoError(w, err) {
+	if writePromoError(w, err) || writePlanRefusal(w, err) {
 		return
 	}
 	var paused *billing.CardPaymentsPausedError

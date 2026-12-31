@@ -85,6 +85,10 @@ func (t *holdTimer) stop() {
 		t.tail = now
 	}
 	t.holds.record(t.op, t.body.Sub(t.start), t.tail.Sub(t.body), now.Sub(t.tail))
+	// The same hold, without the begin phase (which includes waiting for
+	// another process's lock), feeds the rate-limited sqlite_slow_step
+	// warning; the row count is not known here.
+	ObserveSlowStep(t.op, now.Sub(t.body), -1)
 }
 
 // callerOp names the function skip frames above its caller. Names come from

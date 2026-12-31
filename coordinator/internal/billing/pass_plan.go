@@ -280,7 +280,7 @@ type PassPlanCatalogEntry struct {
 	// WaitlistLine means that the waitlist is a line in which inviting friends
 	// moves people up.
 	WaitlistLine bool `json:"waitlist_line"`
-	// Leaderboard is set while the waitlist is a line.
+	// Leaderboard is set while the waitlist is a line, unless it is turned off.
 	Leaderboard *PassLeaderboard      `json:"leaderboard,omitempty"`
 	Tiers       []PassPlanCatalogTier `json:"tiers"`
 }
@@ -750,11 +750,8 @@ func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPl
 			Sale:            sale,
 		})
 	}
-	if cfg.Line.Enabled {
-		// Sales go on without the leaderboard when it cannot be read.
-		if b, err := s.passBoard(ctx, utcNow(now)); err == nil {
-			entry.Leaderboard = &b.public
-		}
+	if b := s.passBoard(ctx, utcNow(now)); b != nil {
+		entry.Leaderboard = &b.public
 	}
 	return entry, nil
 }

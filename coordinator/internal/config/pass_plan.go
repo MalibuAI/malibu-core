@@ -33,10 +33,12 @@ type PassPlanConfig struct {
 // through someone's link move that person up, and free seats are sold in sales in
 // which the front of the line goes first. Outside a sale nothing is sold.
 type PassWaitlistLineConfig struct {
-	Enabled         bool           `yaml:"enabled"`
-	PlacesPerFriend int            `yaml:"places_per_friend"`
-	MaxFriends      int            `yaml:"max_friends"`
-	Sale            PassSaleConfig `yaml:"sale"`
+	Enabled         bool `yaml:"enabled"`
+	PlacesPerFriend int  `yaml:"places_per_friend"`
+	MaxFriends      int  `yaml:"max_friends"`
+	// LeaderboardDisabled hides the public list of who brought in the most friends.
+	LeaderboardDisabled bool           `yaml:"leaderboard_disabled"`
+	Sale                PassSaleConfig `yaml:"sale"`
 }
 
 // PassSaleConfig plans one sale. StartsAt also names it: a new time is a new

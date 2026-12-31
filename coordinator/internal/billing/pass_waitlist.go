@@ -143,7 +143,7 @@ func (s *Store) ensurePassWaitlistTables(ctx context.Context) error {
 			}
 		}
 	}
-	if _, err := s.db.ExecContext(ctx, passWaitlistSchema); err != nil {
+	if _, err := s.db.ExecContext(ctx, passWaitlistSchema+passBoardSchema); err != nil {
 		return fmt.Errorf("pass waitlist schema: %w", err)
 	}
 	return nil
@@ -577,10 +577,7 @@ func (s *Store) GetPassWaitlistStatus(ctx context.Context, accountID string, fac
 	if out.ReferralCode, err = s.passReferralCode(ctx, accountID, now); err != nil {
 		return PassWaitlistStatus{}, err
 	}
-	// The place in the line matters more than the leaderboard.
-	if board, err := s.passBoard(ctx, now); err == nil {
-		out.Leaderboard = board.place(accountID)
-	}
+	out.Leaderboard = s.passBoardPlace(ctx, accountID, now)
 	waits := false
 	for _, r := range mine {
 		st, place, err := s.passWaitlistTierStatus(ctx, cfg, accountID, r, now)

@@ -453,7 +453,7 @@ func (s *Service) startPlanStopRetry(ctx context.Context) {
 }
 
 func (s *Service) retryPlanStops(parentCtx context.Context, ls renewalLockStore) {
-	ctx, cancel := context.WithTimeout(parentCtx, planStopPassCap)
+	ctx, cancel := context.WithTimeout(parentCtx, s.planStopBudget)
 	defer cancel()
 	now := s.now().UTC()
 	startedEmpty := s.planStopsCursor.AccountID == ""

@@ -381,6 +381,44 @@ UPDATE affiliate_commission_ledger
 		{name: "affiliate last plan fee", class: "periodic", src: "affiliate_queue.go",
 			sql: `
 SELECT COALESCE(MAX(id), ?1) FROM (SELECT id FROM plan_fee_charges WHERE id > ?1 ORDER BY id LIMIT ?2)`, want: []string{"INTEGER PRIMARY KEY (rowid>?)"}, allowScan: []string{"(subquery-2)", "(subquery-1)"}},
+		{name: "affiliate first payment", class: "periodic", src: "affiliate_commissions.go",
+			srcText: "`\nSELECT COALESCE(MIN(p.period_start_ms), 0) FROM plan_fee_charges p\n WHERE p.account_id = ? AND p.funding <> 'operator_grant'\n   AND NOT EXISTS (SELECT 1 FROM unlimited_subscription_invoices i WHERE `+unlimitedTrialInvoiceMatchSQL+`)`", want: []string{"(account_id=?)"}},
+		{name: "affiliate available rows", class: "periodic", src: "affiliate.go",
+			sql: `
+SELECT 'affiliate_ledger' AS src, id, commission_credits, settled_credits, referred_account_id
+  FROM affiliate_ledger
+ WHERE referrer_account_id = ?1
+   AND status = 'available'
+   AND settled_credits < commission_credits
+UNION ALL
+SELECT 'affiliate_commission_ledger', id, commission_credits, settled_credits, referred_account_id
+  FROM affiliate_commission_ledger
+ WHERE referrer_account_id = ?1
+   AND status = 'available'
+   AND settled_credits < commission_credits
+ ORDER BY 1, 2`, want: []string{"idx_al_referrer_status", "idx_acl_referrer_status"}},
+		{name: "affiliate owed by one referrer", class: "hot", src: "affiliate.go",
+			sql: `SELECT COALESCE(SUM(owed_credits), 0) FROM affiliate_commission_ledger WHERE referrer_account_id = ? AND owed_credits > 0`, want: []string{"idx_acl_owed"}},
+		{name: "affiliate returned spend", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+UPDATE affiliate_commission_ledger
+   SET spend_credits = ?, commission_credits = ?, reversed_credits = ?, owed_credits = ?, status = ?,
+       reversed_at_utc = ?, settlement_ref = CASE WHEN ? <> '' THEN ? ELSE settlement_ref END
+ WHERE id = ?`, want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "affiliate partner check", class: "hot", src: "affiliate_commissions.go",
+			sql: `SELECT EXISTS(SELECT 1 FROM partners WHERE account_id = ?)`, want: []string{"(account_id=?)"}},
+		{name: "affiliate referral check", class: "hot", src: "affiliate_commissions.go",
+			sql: `SELECT EXISTS(SELECT 1 FROM affiliate_attributions WHERE referred_account_id = ?)`, want: []string{"(referred_account_id=?)"}},
+		{name: "affiliate dashboard totals", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+SELECT COALESCE(SUM(CASE WHEN status = 'pending' THEN commission_credits ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status = 'available' THEN commission_credits - settled_credits ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status <> 'void' AND kind <> 'payout_return' THEN commission_credits - reversed_credits ELSE 0 END), 0)
+  FROM affiliate_commission_ledger WHERE referrer_account_id = ?`, want: []string{"idx_acl_referrer_status"}},
+		{name: "affiliate dashboard entries", class: "hot", src: "affiliate_commissions.go",
+			sql: `
+SELECT id, kind, referred_account_id, spend_credits, rate_bps, commission_credits, settled_credits, reversed_credits, status, accrued_at_utc, mature_at_utc
+  FROM affiliate_commission_ledger WHERE referrer_account_id = ? AND kind <> 'payout_return' ORDER BY id DESC LIMIT ?`, want: []string{"(referrer_account_id=?"}},
 		{name: "affiliate card funds", class: "hot", src: "affiliate_commissions.go",
 			sql: `
 SELECT COALESCE((SELECT SUM(credited_credits - clawback_offset_credits - refunded_credits) FROM prepaid_stripe_payments WHERE account_id = ?1), 0)
@@ -459,6 +497,7 @@ var planLowCardinalityColumns = map[string]bool{
 var planSrcValues = map[string]string{
 	"accountFrozenSQL":                accountFrozenSQL,
 	"prepaidRequestRowsSQL":           prepaidRequestRowsSQL,
+	"unlimitedTrialInvoiceMatchSQL":   unlimitedTrialInvoiceMatchSQL,
 	`sqliteTimeBefore("ts_utc")`:      sqliteTimeBefore("ts_utc"),
 	"prkRetentionEligibleSQL":         prkRetentionEligibleSQL,
 	"ph":                              "?, ?",

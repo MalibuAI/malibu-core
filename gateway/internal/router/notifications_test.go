@@ -412,7 +412,7 @@ func TestFetchPlanNonRenewalNotices(t *testing.T) {
 	var gotURL, gotAuth string
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		gotURL, gotAuth = r.URL.RequestURI(), r.Header.Get("Authorization")
-		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","notices":[{"id":7,"account_id":"acct_1","tier":"unlimited","period_end_utc":"2027-01-28T15:04:00Z","locked_at_utc":"2026-12-30T11:00:00Z","subscriptions_banned":true}]}`), nil
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","notices":[{"id":7,"account_id":"acct_1","tier":"unlimited","period_end_utc":"2027-01-28T15:04:00Z","locked_at_utc":"2026-12-30T11:00:00Z","subscriptions_banned":true,"source":"operator"}]}`), nil
 	})}
 	_, store, _, cfg := newTestHarness(t, fakeOAuth{})
 	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))

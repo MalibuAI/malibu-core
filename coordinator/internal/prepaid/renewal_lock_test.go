@@ -159,8 +159,8 @@ func TestUnlimitedRenewalLockEndsUnpaidPlan(t *testing.T) {
 	if _, err := svc.LockPlanRenewal(ctx, "acct_p", "unlimited", "terms", false); err != nil {
 		t.Fatal(err)
 	}
-	// The email about an ended plan is for banned accounts only.
-	if got, err := store.ListPlanNonRenewalNotices(ctx, 0, 100, *now); err != nil || len(got) != 0 {
+	// Without a ban the email says that the last payment did not go through.
+	if got, err := store.ListPlanNonRenewalNotices(ctx, 0, 100, *now); err != nil || len(got) != 1 || got[0].Banned || got[0].Source != "operator" || got[0].EndedAtUTC == "" {
 		t.Fatalf("notices without a ban %+v %v", got, err)
 	}
 	if _, err := svc.BanSubscriptions(ctx, "acct_p", billing.RenewalLockModePeriodEnd, "terms"); err != nil {

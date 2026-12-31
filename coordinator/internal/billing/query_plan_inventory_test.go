@@ -255,6 +255,8 @@ SELECT id, account_scope, request_id, attempt_n, provider_id,
 			sql: `
 DELETE FROM settlement_route_snapshot_journal
  WHERE id = ? AND route_snapshot_digest = ? AND mirrored_at_utc IS NOT NULL`, want: []string{"INTEGER PRIMARY KEY"}},
+		// --- periodic: non-renewal email poll (renewal_locks.go) ---
+		{name: "plan non-renewal notices", src: "code", class: "periodic", sql: planNonRenewalNoticesSQL, want: []string{"l USING INDEX idx_plan_renewal_locks_active"}},
 		// --- periodic: repeated plan stops (renewal_locks.go); s (active bans and locks) and stops (the list built from them) are derived tables ---
 		{name: "unfinished plan stops", src: "code", class: "periodic", sql: unfinishedPlanStopsSQL, allowScan: []string{"s", "stops"},
 			want: []string{"l USING INDEX idx_plan_renewal_locks_active", "idx_unlimited_subscriptions_account (account_id=?)", "idx_pass_subscriptions_account (account_id=?", "idx_plan_renewal_locks_operator (account_id=? AND plan=? AND mode=?)"}},

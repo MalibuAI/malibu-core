@@ -631,6 +631,11 @@ func (s *Service) cancelUnlimitedNow(ctx context.Context, us UnlimitedCardStore,
 	// voiding, within a bounded timeout so retries cannot stall indefinitely.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), planStopCap)
 	defer cancel()
+	if op == renewalLockEventOp {
+		if err := s.recordFailedPlanPayment(ctx, st); err != nil {
+			return err
+		}
+	}
 	st, err := s.endUnlimitedSubscriptionNow(ctx, st)
 	if err != nil {
 		return err

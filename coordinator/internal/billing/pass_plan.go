@@ -1671,7 +1671,8 @@ SELECT stripe_subscription_id, account_id, refund_cents, banned_card
 		}
 		if _, err := conn.ExecContext(ctx, `
 UPDATE pass_subscriptions
-   SET status = 'revoked', cancel_at_period_end = 0, canceled_at_ms = ?, updated_at_utc = ?
+   SET canceled_at_ms = CASE WHEN status IN ('canceled','revoked') AND canceled_at_ms > 0 THEN canceled_at_ms ELSE ? END, -- a refund keeps the time the plan ended
+       status = 'revoked', cancel_at_period_end = 0, updated_at_utc = ?
  WHERE stripe_subscription_id = ?`, now.UnixMilli(), stamp, subID); err != nil {
 			return fmt.Errorf("pass: revoke update: %w", err)
 		}

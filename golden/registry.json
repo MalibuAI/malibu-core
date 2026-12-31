@@ -425,6 +425,7 @@
         "billing.sqlite:account_closure_self_dealing",
         "billing.sqlite:account_card_blocks",
         "billing.sqlite:plan_renewal_locks",
+        "billing.sqlite:plan_failed_payments",
         "billing.sqlite:subscription_bans",
         "billing.sqlite:card_payment_failures",
         "billing.sqlite:prepaid_stripe_auto_recharge",

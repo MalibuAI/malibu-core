@@ -2020,6 +2020,7 @@ func runCoordinator() (exitCode int) {
 			Int64("scanned_rows", report.ScannedRows).
 			Bool("caught_up", report.CaughtUp).
 			Bool("pass_budget_spent", report.PassBudgetSpent).
+			Int("batches", report.Batches).
 			Int64("longest_write_hold_ms", report.LongestWriteHoldMS).
 			Int("contended_batches", report.ContendedBatches).
 			Str("auto_vacuum", report.AutoVacuumMode).

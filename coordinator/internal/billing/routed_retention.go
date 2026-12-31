@@ -533,8 +533,8 @@ ON CONFLICT(name) DO UPDATE SET value = excluded.value`, cursorName, store); err
 // A SIGHUP kill switch (stillEnabled false) stops the vacuum before its next
 // transaction; routedRetentionVacuum then reports true and records no vacuum
 // error. The vacuum's pacer figures join the delete phase's in the report:
-// the longest write hold is the larger of the two, contended batches and WAL
-// wait are summed.
+// the longest write hold is the larger of the two; batches, contended
+// batches and WAL wait are summed.
 func routedRetentionVacuum(ctx context.Context, db *sql.DB, opts RoutedRetentionOptions, stillEnabled func() bool, report *RoutedRetentionReport) (disabled bool) {
 	out := boundedIncrementalVacuum(ctx, db, vacuumPolicy{
 		StepPages: opts.VacuumMaxPagesPerPass,
@@ -553,12 +553,15 @@ func routedRetentionVacuum(ctx context.Context, db *sql.DB, opts RoutedRetention
 	report.AutoVacuumMode = out.ModeName
 	report.FreelistBefore, report.FreelistAfter = out.FreelistBefore, out.FreelistAfter
 	report.PagesReclaimed = max(out.FreelistBefore-out.FreelistAfter, 0)
+	report.Batches += out.Batches
 	report.LongestWriteHoldMS = max(report.LongestWriteHoldMS, out.LongestHold.Milliseconds())
 	report.ContendedBatches += out.ContendedBatches
 	report.WALWaitMS += out.WALWaited.Milliseconds()
-	if errors.Is(out.Err, errRoutedRetentionDisabled) {
+	switch {
+	case errors.Is(out.Err, errRoutedRetentionDisabled):
 		disabled = true
-	} else if out.Err != nil {
+	case out.Err != nil && ctx.Err() == nil:
+		// A shutdown (ctx ended) is not a vacuum error.
 		report.VacuumError = out.Err.Error()
 	}
 	switch {

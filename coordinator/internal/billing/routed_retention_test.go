@@ -499,6 +499,10 @@ func TestBoundedIncrementalVacuumCapsPagesPerTransaction(t *testing.T) {
 	if !sawCap {
 		t.Fatalf("pacer never grew to the cap: %v", *steps)
 	}
+	// The pacer figures reach the outcome.
+	if out.LongestHold <= 0 {
+		t.Fatalf("outcome carries no pacer figures: %+v", out)
+	}
 }
 
 // The nightly evidence retention vacuum shares the cap and still drains the
@@ -526,7 +530,14 @@ func TestNightlyIncrementalVacuumDrainsUnderCap(t *testing.T) {
 func TestRoutedRetentionVacuumStopsWhenDisabled(t *testing.T) {
 	db := freelistTestDB(t, 3000)
 	enabled := true
-	steps := recordVacuumSteps(t, func(int) { enabled = false })
+	calls := 0
+	// Disable once the third transaction is under way.
+	steps := recordVacuumSteps(t, func(int) {
+		calls++
+		if calls == 3 {
+			enabled = false
+		}
+	})
 	opts := routedRetentionTestOptions()
 	opts.VacuumMaxPagesPerPass = 8192
 	report := RoutedRetentionReport{LongestWriteHoldMS: 1 << 40, ContendedBatches: 3, WALWaitMS: 7}
@@ -534,11 +545,19 @@ func TestRoutedRetentionVacuumStopsWhenDisabled(t *testing.T) {
 	if !disabled || report.VacuumError != "" {
 		t.Fatalf("disabled=%t report %+v, want a clean disabled stop", disabled, report)
 	}
-	if len(*steps) != 1 || report.FreelistAfter == 0 || report.PagesReclaimed > retentionMaxVacuumPagesPerTx {
-		t.Fatalf("vacuum went on after the kill switch: steps %v report %+v", *steps, report)
+	var live int64
+	if err := db.QueryRow(`PRAGMA freelist_count`).Scan(&live); err != nil {
+		t.Fatal(err)
+	}
+	released := int64(0)
+	for _, n := range *steps {
+		released += int64(n)
+	}
+	if len(*steps) != 3 || report.FreelistAfter != live || report.PagesReclaimed != released || live == 0 {
+		t.Fatalf("vacuum after the kill switch: steps %v live freelist %d report %+v", *steps, live, report)
 	}
 	// Pacer figures merge into the delete phase's: max hold, summed counts.
-	if report.LongestWriteHoldMS != 1<<40 || report.ContendedBatches < 3 || report.WALWaitMS < 7 {
+	if report.LongestWriteHoldMS != 1<<40 || report.ContendedBatches < 3 || report.WALWaitMS < 7 || report.Batches != 3 {
 		t.Fatalf("pacer figures not merged: %+v", report)
 	}
 }

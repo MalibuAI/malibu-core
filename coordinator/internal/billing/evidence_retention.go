@@ -2897,7 +2897,7 @@ func vacuumPages(ctx context.Context, db *sql.DB, pacer *retentionPacer, pages i
 				return false, err
 			}
 		}
-		n := min(pages, pacer.size, pacer.maxBatch)
+		n := min(pages, pacer.size, pacer.maxBatch, retentionMaxVacuumPagesPerTx)
 		conn, err := db.Conn(ctx)
 		if err != nil {
 			return false, err

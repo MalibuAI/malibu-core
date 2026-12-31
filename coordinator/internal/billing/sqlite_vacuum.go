@@ -39,8 +39,9 @@ type vacuumOutcome struct {
 	FreelistAfter  int64
 	Steps          int
 	Err            error
-	// Pacer figures of the vacuum transactions: the longest one, how many a
+	// Pacer figures of the vacuum transactions: how many, the longest one, how many a
 	// live write waited for, and the time spent waiting for the WAL.
+	Batches          int
 	LongestHold      time.Duration
 	ContendedBatches int
 	WALWaited        time.Duration
@@ -51,8 +52,7 @@ type vacuumOutcome struct {
 // the routed retention job (which never run at once: they share
 // evidenceRetentionRun). It never runs a full VACUUM and releases nothing
 // outside auto_vacuum=INCREMENTAL; callers report the mode.
-func boundedIncrementalVacuum(ctx context.Context, db *sql.DB, p vacuumPolicy) vacuumOutcome {
-	var out vacuumOutcome
+func boundedIncrementalVacuum(ctx context.Context, db *sql.DB, p vacuumPolicy) (out vacuumOutcome) {
 	if err := db.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&out.Mode); err != nil {
 		out.ModeName, out.ModeUnreadable, out.Mode = "unknown", true, -1
 		return out
@@ -76,6 +76,7 @@ func boundedIncrementalVacuum(ctx context.Context, db *sql.DB, p vacuumPolicy) v
 	pacer.size = min(retentionFirstPages, pacer.maxBatch)
 	pacer.mayRun = p.MayRun
 	defer func() {
+		out.Batches = pacer.batches
 		out.LongestHold = pacer.longestHold
 		out.ContendedBatches = pacer.contendedBatches
 		out.WALWaited = pacer.walWaited
@@ -89,6 +90,11 @@ func boundedIncrementalVacuum(ctx context.Context, db *sql.DB, p vacuumPolicy) v
 		done, err := vacuumPages(ctx, db, pacer, n, until)
 		if err != nil {
 			out.Err = err
+			// Transactions before the failing one (or the kill switch) did
+			// commit: report the freelist as it is now.
+			if ctx.Err() == nil {
+				_ = db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&out.FreelistAfter)
+			}
 			break
 		}
 		if done {

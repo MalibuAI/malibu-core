@@ -1,16 +1,217 @@
 package plansapi
 
 import (
+	"context"
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/prepaid"
+)
+
+// Operator-only routes on the provider surface that stop an account's plans.
+//
+// Non-renewal of one plan, "unlimited" or "pass" (SPEC-005 §2.1j). It also bans
+// the account from subscriptions unless "ban" is false:
+//
+//	GET  /admin/plans/non-renewal               active locks of all accounts
+//	GET  /admin/plans/non-renewal?account_id=X  one account's plans and history
+//	POST /admin/plans/non-renewal               {"account_id", "plan", "note", "ban"}
+//	POST /admin/plans/non-renewal/clear         {"account_id", "plan", "note"}
+//
+// Subscription bans (SPEC-005 §2.1k); mode is "period_end" or "now":
+//
+//	GET  /admin/accounts/subscription-ban               active bans of all accounts
+//	GET  /admin/accounts/subscription-ban?account_id=X  one account's plans and history
+//	POST /admin/accounts/subscription-ban               {"account_id", "mode", "note"}
+//	POST /admin/accounts/subscription-unban             {"account_id", "note"}
+const (
+	AdminPlanNonRenewalPath           = "/admin/plans/non-renewal"
+	AdminPlanNonRenewalClearPath      = "/admin/plans/non-renewal/clear"
+	AdminAccountSubscriptionBanPath   = "/admin/accounts/subscription-ban"
+	AdminAccountSubscriptionUnbanPath = "/admin/accounts/subscription-unban"
+
+	// nonRenewalBansByDefault is the choice when a non-renewal leaves out "ban".
+	nonRenewalBansByDefault = true
 )
 
 // PlanNonRenewalNoticesPath mounts the read-only internal query the gateway
 // uses to email customers whose plan is not renewed.
 const PlanNonRenewalNoticesPath = "/internal/plans/non-renewal-notices"
+
+// PlanRenewalLocker stops plans in the ledger and in Stripe (implemented by
+// prepaid.Service).
+type PlanRenewalLocker interface {
+	LockPlanRenewal(ctx context.Context, accountID, plan, note string, ban bool) (changed bool, err error)
+	BanSubscriptions(ctx context.Context, accountID, mode, note string) (changed bool, err error)
+}
+
+// PlanNonRenewalHandler serves the operator non-renewal and ban routes.
+type PlanNonRenewalHandler struct {
+	deps AdminDeps
+}
+
+// NewPlanNonRenewalHandler constructs the operator non-renewal handler.
+func NewPlanNonRenewalHandler(deps AdminDeps) *PlanNonRenewalHandler {
+	if deps.Now == nil {
+		deps.Now = func() time.Time { return time.Now().UTC() }
+	}
+	return &PlanNonRenewalHandler{deps: deps}
+}
+
+// planStopRequest is the body of every POST here. A field that the route does
+// not take is refused.
+type planStopRequest struct {
+	AccountID string  `json:"account_id"`
+	Note      string  `json:"note"`
+	Plan      *string `json:"plan"`
+	Mode      *string `json:"mode"`
+	Ban       *bool   `json:"ban"`
+}
+
+func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.TrimSpace(h.deps.OperatorKey) == "" || !auth.OperatorOnlyBearerMatches(r.Header, h.deps.OperatorKey) {
+		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "operator bearer token required")
+		return
+	}
+	path := r.URL.Path
+	set := path == AdminPlanNonRenewalPath || path == AdminAccountSubscriptionBanPath
+	if !set && path != AdminPlanNonRenewalClearPath && path != AdminAccountSubscriptionUnbanPath {
+		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
+		return
+	}
+	if r.Method != http.MethodPost && (!set || r.Method != http.MethodGet) {
+		allow := http.MethodPost
+		if set {
+			allow = "GET, POST"
+		}
+		w.Header().Set("Allow", allow)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if h.deps.Store == nil || (set && r.Method == http.MethodPost && h.deps.RenewalLocker == nil) {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "non_renewal_unavailable", "Stopping plans is unavailable")
+		return
+	}
+	if r.Method == http.MethodGet {
+		h.get(w, r)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req planStopRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
+		return
+	}
+	if !accountIDPattern.MatchString(req.AccountID) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_account", "Invalid account")
+		return
+	}
+	onePlan := path == AdminPlanNonRenewalPath || path == AdminPlanNonRenewalClearPath
+	if onePlan != (req.Plan != nil) || (onePlan && !billing.ValidRenewalLockPlan(*req.Plan)) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_plan", `plan must be "unlimited" or "pass" for a non-renewal, and left out for a ban`)
+		return
+	}
+	needsMode := path == AdminAccountSubscriptionBanPath
+	if needsMode != (req.Mode != nil) || (needsMode && *req.Mode != billing.RenewalLockModePeriodEnd && *req.Mode != billing.RenewalLockModeNow) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_mode", `mode must be "period_end" or "now" for a ban, and left out otherwise`)
+		return
+	}
+	if req.Ban != nil && path != AdminPlanNonRenewalPath {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_ban", "ban applies only to a non-renewal")
+		return
+	}
+	var changed bool
+	var err error
+	switch path {
+	case AdminPlanNonRenewalPath:
+		ban := nonRenewalBansByDefault
+		if req.Ban != nil {
+			ban = *req.Ban
+		}
+		changed, err = h.deps.RenewalLocker.LockPlanRenewal(r.Context(), req.AccountID, *req.Plan, req.Note, ban)
+	case AdminPlanNonRenewalClearPath:
+		changed, err = h.deps.Store.UnlockPlanRenewal(r.Context(), req.AccountID, *req.Plan, req.Note, h.deps.Now())
+	case AdminAccountSubscriptionBanPath:
+		changed, err = h.deps.RenewalLocker.BanSubscriptions(r.Context(), req.AccountID, *req.Mode, req.Note)
+	default:
+		changed, err = h.deps.Store.UnbanSubscriptions(r.Context(), req.AccountID, req.Note, h.deps.Now())
+	}
+	h.deps.Logger.Warn().Err(err).Str("account_id", req.AccountID).Str("path", path).Bool("changed", changed).Msg("operator plan stop request")
+	switch {
+	case err == nil:
+	case errors.Is(err, billing.ErrPlanInvalidInput):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_note", "note is required: 1 to 500 characters without control characters")
+		return
+	case errors.Is(err, prepaid.ErrRenewalLockNoPlan):
+		writeError(w, http.StatusNotFound, "invalid_request_error", "plan_not_found", "The account has no running plan of this kind")
+		return
+	case errors.Is(err, billing.ErrUnlimitedRevocationDisabled):
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "revocation_disabled", "Unlimited plan revocation is disabled (unlimited_plan.revocation_enabled), so a running Unlimited Plan cannot end at once and the account may not be banned; check its state, or use mode period_end")
+		return
+	case errors.Is(err, prepaid.ErrStripeUpstream), errors.Is(err, prepaid.ErrUnlimitedCardUnavailable), errors.Is(err, prepaid.ErrPassCardUnavailable):
+		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "The decision is saved, but stopping the plan in Stripe did not finish, so it may still renew. It is tried again every few minutes; check renewal_off, or stop the subscription in Stripe")
+		return
+	default:
+		h.unavailable(w, err, req.AccountID)
+		return
+	}
+	st, err := h.deps.Store.RenewalLockStatusFor(r.Context(), req.AccountID, h.deps.Now())
+	if err != nil {
+		h.unavailable(w, err, req.AccountID)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Changed bool `json:"changed"`
+		billing.RenewalLockStatus
+	}{changed, st})
+}
+
+func (h *PlanNonRenewalHandler) get(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if !q.Has("account_id") {
+		var key string
+		var list any
+		var err error
+		if r.URL.Path == AdminAccountSubscriptionBanPath {
+			key = "bans"
+			list, err = h.deps.Store.ActiveSubscriptionBans(r.Context())
+		} else {
+			key = "locks"
+			list, err = h.deps.Store.ActiveRenewalLocks(r.Context())
+		}
+		if err != nil {
+			h.unavailable(w, err, "")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{key: list})
+		return
+	}
+	accountID := q.Get("account_id")
+	if !accountIDPattern.MatchString(accountID) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_account", "Invalid account")
+		return
+	}
+	st, err := h.deps.Store.RenewalLockStatusFor(r.Context(), accountID, h.deps.Now())
+	if err != nil {
+		h.unavailable(w, err, accountID)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (h *PlanNonRenewalHandler) unavailable(w http.ResponseWriter, err error, accountID string) {
+	h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("plan stop request failed")
+	writeError(w, http.StatusServiceUnavailable, "server_error", "non_renewal_failed", "Could not read or change the account's plans")
+}
 
 // NewPlanNonRenewalNoticesHandler serves GET /internal/plans/non-renewal-notices
 // behind internal gateway bearer auth. It returns ids, plan names and times

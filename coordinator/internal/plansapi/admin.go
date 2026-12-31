@@ -24,8 +24,10 @@ type AdminDeps struct {
 	UnlimitedCanceler UnlimitedSubscriptionCanceler
 	// PassCard handles Pass operator revocations (cancel, optional refund, optional card ban).
 	PassCard PassCard
-	Logger   zerolog.Logger
-	Now      func() time.Time
+	// RenewalLocker records that a plan is not renewed and turns renewal off in Stripe.
+	RenewalLocker PlanRenewalLocker
+	Logger        zerolog.Logger
+	Now           func() time.Time
 }
 
 // UnlimitedSubscriptionCanceler cancels exact Unlimited Stripe subscription IDs

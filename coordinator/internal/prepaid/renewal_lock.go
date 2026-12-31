@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
@@ -293,6 +294,10 @@ func (s *Service) stopPass(ctx context.Context, accountID, subID string, atOnce 
 	if !ok {
 		return ErrPassCardUnavailable
 	}
+	v, _ := s.passStopLocks.LoadOrStore(accountID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
 	if stillStopped != nil {
 		active, err := stillStopped(ctx, subID)
 		if err != nil || !active {

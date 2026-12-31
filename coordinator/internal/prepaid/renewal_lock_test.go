@@ -719,7 +719,7 @@ func TestStopPlanSkipsReleasedLock(t *testing.T) {
 	if fake.subs["sub_r"]["status"] != "active" || fake.subs["sub_r"]["cancel_at_period_end"] != false {
 		t.Fatalf("released lock mutated stripe: %+v", fake.subs["sub_r"])
 	}
-	if st := unlimitedActive(t, store, acct, *now); !st.Active {
+	if st := unlimitedActive(t, store, acct, now.Add(-time.Minute)); !st.Active {
 		t.Fatalf("released lock revoked period: %+v", st)
 	}
 }

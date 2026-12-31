@@ -222,9 +222,11 @@ type Service struct {
 	passRadarSync     sync.Mutex
 	// planStops allows one pass over unfinished plan stops at a time and
 	// guards planStopsRetryAt and planStopsCursor.
-	planStops           sync.Mutex
-	planStopsRetryAt    time.Time
-	planStopsCursor     billing.UnfinishedPlanStop
+	planStops        sync.Mutex
+	planStopsRetryAt time.Time
+	planStopsCursor  billing.UnfinishedPlanStop
+	// passStopLocks serializes Pass stop calls per account.
+	passStopLocks       sync.Map
 	passCheckoutLimiter passCheckoutRateLimiter
 	background          sync.WaitGroup
 	cardHoldReport      sync.Mutex

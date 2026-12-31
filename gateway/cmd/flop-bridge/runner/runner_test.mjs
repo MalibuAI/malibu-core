@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   BoundedDirectError,
+  connectCompatibleFlopClient,
   createBoundedDirectRuntime,
   parseSignedOfferRow,
   wrapComputeChannelTx,
@@ -3318,3 +3319,408 @@ test("pool_worker spend cancel/unwind, slow journal nonces, victim close lock, a
   assert.deepEqual([(await lateP).ok, w.getActiveSessions(), closes], [false, 0, cb + 1]);
   hEnd.reject(new Error("cleanup"));
 }));
+
+test("connectCompatibleFlopClient accepts wire-compatible 1014062 fallback, fails closed on wire mismatches, and guards decorated upgrades", async () => {
+  const GENESIS = `0x${"ab".repeat(32)}`;
+  const EXPECTED_ARITIES = {
+    openChannel: 11,
+    openChannelWithOffer: 8,
+    openChannelWithProfiledOffer: 9,
+    forceOpen: 9,
+    topUpEscrow: 2,
+    timeout: 1,
+    settle: 7,
+  };
+
+  const makeMockExtrinsic = (arity) => {
+    const fn = () => ({
+      paymentInfo: async () => ({
+        partialFee: { toString: () => "1000000000000000" },
+        weight: { refTime: { toString: () => "1000000000" } },
+      }),
+      signAndSend: async () => () => {},
+      signAsync: async () => "0xsigned",
+    });
+    fn.meta = {
+      args: Array.from({ length: arity }, (_, i) => ({
+        name: `arg${i}`,
+        type: { toString: () => "u64" },
+      })),
+    };
+    return fn;
+  };
+
+  const makeFallbackEnv = ({
+    genesisHex = GENESIS,
+    specName = "flop-testnet",
+    specVersion = 1_014_062,
+    transactionVersion = 2,
+    extrinsicVersion = 4,
+    arityOverrides = {},
+    omitMethod = null,
+    hangConnect = false,
+  } = {}) => {
+    const listeners = new Map();
+    let apiDisconnected = 0;
+    let providerDisconnected = 0;
+    const providerLog = [];
+    let createOptsSeen = null;
+
+    const computeChannel = {};
+    for (const [method, arity] of Object.entries({ ...EXPECTED_ARITIES, ...arityOverrides })) {
+      if (method === omitMethod) continue;
+      computeChannel[method] = makeMockExtrinsic(arity);
+    }
+
+    const api = {
+      genesisHash: {
+        toHex: () => genesisHex,
+        toU8a: () => new Uint8Array(32).fill(0xab),
+      },
+      extrinsicVersion,
+      runtimeVersion: {
+        specName: { toString: () => specName },
+        specVersion: { toNumber: () => specVersion, toString: () => String(specVersion) },
+        transactionVersion: { toNumber: () => transactionVersion, toString: () => String(transactionVersion) },
+      },
+      createType: () => 0,
+      tx: { computeChannel },
+      query: {
+        transactionPayment: { nextFeeMultiplier: async () => 10n ** 18n },
+        system: { account: async () => ({ data: { free: 1000n * 10n ** 18n, frozen: 0n } }) },
+      },
+      rpc: {
+        chain: {
+          getFinalizedHead: async () => "0xfin",
+          getHeader: async () => ({ number: { toString: () => "100" } }),
+        },
+        system: { accountNextIndex: async () => ({ toNumber: () => 1 }) },
+      },
+      on(evt, fn) {
+        const set = listeners.get(evt) ?? new Set();
+        set.add(fn);
+        listeners.set(evt, set);
+        return this;
+      },
+      off(evt, fn) {
+        if (!fn) {
+          listeners.delete(evt);
+        } else {
+          listeners.get(evt)?.delete(fn);
+        }
+        return this;
+      },
+      emit(evt) {
+        for (const fn of [...(listeners.get(evt) ?? [])]) {
+          fn();
+        }
+      },
+      async disconnect() {
+        apiDisconnected += 1;
+      },
+    };
+
+    class WsProvider {
+      constructor(endpoint) {
+        this.kind = "ws";
+        this.endpoint = endpoint;
+        providerLog.push({ kind: "ws", endpoint });
+      }
+      async disconnect() {
+        providerDisconnected += 1;
+      }
+    }
+    class HttpProvider {
+      constructor(endpoint) {
+        this.kind = "http";
+        this.endpoint = endpoint;
+        providerLog.push({ kind: "http", endpoint });
+      }
+      async disconnect() {
+        providerDisconnected += 1;
+      }
+    }
+
+    const polkadotApi = {
+      WsProvider,
+      HttpProvider,
+      ApiPromise: {
+        create: (opts) => {
+          createOptsSeen = opts;
+          if (hangConnect) {
+            return new Promise(() => {});
+          }
+          return Promise.resolve(api);
+        },
+      },
+    };
+
+    const incompatibleErr = Object.assign(
+      new Error("Unsupported runtime spec version 1014062; qualified spec versions are 1014058."),
+      { code: "RUNTIME_INCOMPATIBLE" },
+    );
+    const sdk = {
+      getFlopNetworkProfile: () => ({
+        rpc: "wss://testnet.flop.network",
+        expectedGenesisHash: GENESIS.toUpperCase().replace(/^0X/, "0x"),
+      }),
+      flopToRaw: (n) => flopToWeiBigInt(n),
+      FlopClient: {
+        createWithKeypair: async () => {
+          throw incompatibleErr;
+        },
+      },
+    };
+
+    return {
+      api,
+      sdk,
+      polkadotApi,
+      incompatibleErr,
+      providerLog,
+      getCreateOpts: () => createOptsSeen,
+      getApiDisconnected: () => apiDisconnected,
+      getProviderDisconnected: () => providerDisconnected,
+    };
+  };
+
+  // 1) Compatible 1014062 runtime succeeds via WsProvider and HttpProvider when createWithKeypair throws RUNTIME_INCOMPATIBLE.
+  const okWs = makeFallbackEnv();
+  const clientWs = await connectCompatibleFlopClient(
+    okWs.sdk,
+    "wss://testnet.flop.network",
+    { address: "5Addr" },
+    { expectedGenesisHash: GENESIS.toUpperCase().replace(/^0X/, "0x") },
+    { polkadotApi: okWs.polkadotApi },
+  );
+  assert.equal(clientWs.api, okWs.api);
+  assert.deepEqual(okWs.providerLog, [{ kind: "ws", endpoint: "wss://testnet.flop.network" }]);
+  assert.equal(okWs.getCreateOpts().noInitWarn, true);
+  assert.equal(okWs.getCreateOpts().throwOnConnect, true);
+  assert.equal(okWs.getApiDisconnected(), 0);
+  await clientWs.disconnect();
+  assert.equal(okWs.getApiDisconnected(), 1);
+
+  const okHttp = makeFallbackEnv();
+  const msgOnlySdk = {
+    FlopClient: {
+      createWithKeypair: async () => {
+        throw new Error("Unsupported runtime spec version 1014062");
+      },
+    },
+  };
+  const clientHttp = await connectCompatibleFlopClient(
+    msgOnlySdk,
+    "https://rpc.flop.example.invalid",
+    { address: "5Addr" },
+    { expectedGenesisHash: GENESIS },
+    { polkadotApi: okHttp.polkadotApi },
+  );
+  assert.equal(clientHttp.api, okHttp.api);
+  assert.deepEqual(okHttp.providerLog, [{ kind: "http", endpoint: "https://rpc.flop.example.invalid" }]);
+  await clientHttp.disconnect();
+  assert.equal(okHttp.getApiDisconnected(), 1);
+
+  // 2) End-to-end wiring through session_runner.mjs (executeRunnerInput) and pool_worker.mjs (createPoolWorker).
+  const runnerEnv = makeFallbackEnv();
+  const runnerOut = await executeRunnerInput(
+    {
+      network: "testnet",
+      miner: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+      endpoint: "https://miner.example.invalid",
+      model: "qwen/qwen3-14b",
+      escrowFlop: 5,
+      balanceFloorFlop: 1,
+      maxFeeMultiplier: 2,
+      chat: { messages: [{ role: "user", content: "ping" }] },
+    },
+    {
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      keyring: { Keyring: class {} },
+      utilCrypto: { cryptoWaitReady: async () => true },
+      polkadotApi: runnerEnv.polkadotApi,
+      sdk: {
+        ...runnerEnv.sdk,
+        runDirectSession: async () => ({
+          reply: "ok-1014062",
+          channelId: "0x01",
+          settleTx: "0x02",
+          receipts: [{ promptTokens: 3, completionTokens: 1, finishReason: "stop" }],
+        }),
+      },
+    },
+  );
+  assert.equal(runnerOut.ok, true);
+  assert.equal(runnerOut.reply, "ok-1014062");
+  assert.equal(runnerEnv.getApiDisconnected(), 1);
+
+  await withTmp(async (journalDir) => {
+    const poolEnv = makeFallbackEnv();
+    const worker = createPoolWorker({
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      polkadotApi: poolEnv.polkadotApi,
+      sdk: {
+        ...poolEnv.sdk,
+        computeChannel: { LongSession: { open: async () => ({ close: async () => {} }) } },
+      },
+    });
+    const initRes = await worker.handle({ id: 1, op: "init", config: { journalDir } });
+    assert.equal(initRes.ok, true);
+    const shutRes = await worker.handle({ id: 2, op: "shutdown" });
+    assert.equal(shutRes.ok, true);
+    assert.equal(poolEnv.getApiDisconnected(), 1);
+  });
+
+  // 3) Genesis mismatch disconnects api and throws GENESIS_MISMATCH.
+  const badGenesis = makeFallbackEnv({ genesisHex: `0x${"cd".repeat(32)}` });
+  await assert.rejects(
+    () =>
+      connectCompatibleFlopClient(
+        badGenesis.sdk,
+        "wss://testnet.flop.network",
+        { address: "5Addr" },
+        { expectedGenesisHash: GENESIS },
+        { polkadotApi: badGenesis.polkadotApi },
+      ),
+    (err) => err?.code === "GENESIS_MISMATCH",
+  );
+  assert.equal(badGenesis.getApiDisconnected(), 1);
+
+  // 4) Wire incompatibilities (transactionVersion, extrinsicVersion, specName, specVersion bounds, computeChannel arities)
+  // fail closed, disconnect api, and rethrow the original RUNTIME_INCOMPATIBLE error.
+  const badWireCases = [
+    { transactionVersion: 3 },
+    { extrinsicVersion: 5 },
+    { specName: "flop-mainnet" },
+    { specVersion: 1_014_057 },
+    { specVersion: 1_014_151 },
+    { arityOverrides: { openChannel: 12 } },
+    { arityOverrides: { openChannelWithOffer: 7 } },
+    { arityOverrides: { openChannelWithProfiledOffer: 10 } },
+    { arityOverrides: { forceOpen: 8 } },
+    { arityOverrides: { topUpEscrow: 3 } },
+    { arityOverrides: { timeout: 2 } },
+    { arityOverrides: { settle: 6 } },
+    { omitMethod: "settle" },
+  ];
+  for (const overrides of badWireCases) {
+    const bad = makeFallbackEnv(overrides);
+    await assert.rejects(
+      () =>
+        connectCompatibleFlopClient(
+          bad.sdk,
+          "wss://testnet.flop.network",
+          { address: "5Addr" },
+          { expectedGenesisHash: GENESIS },
+          { polkadotApi: bad.polkadotApi },
+        ),
+      (err) => err === bad.incompatibleErr && err.code === "RUNTIME_INCOMPATIBLE",
+    );
+    assert.equal(bad.getApiDisconnected(), 1);
+  }
+
+  // 5) Guarding FlopClient's "decorated" trap on live runtime upgrade:
+  // 1014058 -> 1014062 stays connected instead of triggering FlopClient.onRuntimeUpgrade disconnect,
+  // while 1014062 -> incompatible runtime fails closed and disconnects.
+  const liveEnv = makeFallbackEnv({ specVersion: 1_014_058 });
+  let trapFired = false;
+  const liveSdk = {
+    FlopClient: {
+      createWithKeypair: async () => {
+        const fakeClient = {
+          onRuntimeUpgrade: () => {
+            trapFired = true;
+            void liveEnv.api.disconnect();
+          },
+          get api() {
+            if (liveEnv.api.runtimeVersion.specVersion.toNumber() > 1_014_058) {
+              const e = new Error("Unsupported runtime spec version");
+              e.code = "RUNTIME_INCOMPATIBLE";
+              throw e;
+            }
+            return liveEnv.api;
+          },
+          disconnect: () => liveEnv.api.disconnect(),
+        };
+        liveEnv.api.on("decorated", fakeClient.onRuntimeUpgrade);
+        return fakeClient;
+      },
+    },
+  };
+  const guarded = await connectCompatibleFlopClient(
+    liveSdk,
+    "wss://testnet.flop.network",
+    { address: "5Addr" },
+    { expectedGenesisHash: GENESIS },
+    { polkadotApi: liveEnv.polkadotApi },
+  );
+  // Upgrade to wire-compatible 1014062 (even if @polkadot/api replaces api.tx.computeChannel methods):
+  // must NOT trigger FlopClient trap or disconnect, and wrapComputeChannelTx re-wraps replaced extrinsics.
+  wrapComputeChannelTx(guarded.api, { address: "5Addr" });
+  liveEnv.api.runtimeVersion.specVersion = { toNumber: () => 1_014_062, toString: () => "1014062" };
+  liveEnv.api.query.transactionPayment.nextFeeMultiplier = async () => 100n * 10n ** 18n;
+  let postUpgradeTip = null;
+  const freshOpen = makeMockExtrinsic(8);
+  const replacedOpen = () => {
+    const tx = freshOpen();
+    tx.signAsync = async (_acct, opts) => {
+      postUpgradeTip = opts?.tip;
+      return "0xsigned";
+    };
+    return tx;
+  };
+  replacedOpen.meta = freshOpen.meta;
+  liveEnv.api.tx.computeChannel.openChannelWithOffer = replacedOpen;
+  liveEnv.api.emit("decorated");
+  assert.equal(trapFired, false);
+  assert.equal(liveEnv.getApiDisconnected(), 0);
+  assert.equal(guarded.api, liveEnv.api);
+  const era64 = { isMortalEra: true, asMortalEra: { period: { toString: () => "64" } } };
+  await guarded.api.tx.computeChannel
+    .openChannelWithOffer("x")
+    .signAsync("5Addr", { nonce: "1", blockHash: "0xfin", era: era64 });
+  assert.equal(postUpgradeTip, 240_000_000_000_000_000n);
+
+  // Subsequent upgrade to incompatible transactionVersion = 3: disconnects and throws RUNTIME_INCOMPATIBLE.
+  liveEnv.api.runtimeVersion.transactionVersion = { toNumber: () => 3, toString: () => "3" };
+  liveEnv.api.emit("decorated");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(liveEnv.getApiDisconnected(), 1);
+  assert.throws(() => guarded.api, (err) => err?.code === "RUNTIME_INCOMPATIBLE");
+
+  // 6) Connect timeout disconnects provider cleanly, and non-RUNTIME_INCOMPATIBLE errors do not fall back.
+  const hung = makeFallbackEnv({ hangConnect: true });
+  await assert.rejects(
+    () =>
+      connectCompatibleFlopClient(
+        hung.sdk,
+        "wss://testnet.flop.network",
+        { address: "5Addr" },
+        { expectedGenesisHash: GENESIS },
+        { polkadotApi: hung.polkadotApi, connectTimeoutMs: 25 },
+      ),
+    /timed out/,
+  );
+  assert.equal(hung.getProviderDisconnected(), 1);
+
+  const nonCompatSdk = {
+    FlopClient: {
+      createWithKeypair: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    },
+  };
+  const unusedEnv = makeFallbackEnv();
+  await assert.rejects(
+    () =>
+      connectCompatibleFlopClient(
+        nonCompatSdk,
+        "wss://testnet.flop.network",
+        { address: "5Addr" },
+        { expectedGenesisHash: GENESIS },
+        { polkadotApi: unusedEnv.polkadotApi },
+      ),
+    /ECONNREFUSED/,
+  );
+  assert.equal(unusedEnv.providerLog.length, 0);
+});

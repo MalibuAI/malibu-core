@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { pathToFileURL } from "node:url";
-import { parseSignedOfferRow, wrapComputeChannelTx } from "./bounded_runtime.mjs";
+import { connectCompatibleFlopClient, parseSignedOfferRow, wrapComputeChannelTx } from "./bounded_runtime.mjs";
 import {
   checkFeeMultiplier,
   checkSpendableBalance,
@@ -628,6 +628,7 @@ export function createPoolWorker(deps = {}) {
   }
 
   async function checkBeforeSpend(escrowFlop) {
+    if (client) void client.api;
     if (!api) return;
     if (api?.query?.transactionPayment?.nextFeeMultiplier) {
       const currentMultiplierRaw = await api.query.transactionPayment.nextFeeMultiplier();
@@ -666,6 +667,7 @@ export function createPoolWorker(deps = {}) {
   }
 
   async function openPooledSession(req, signal) {
+    if (client) void client.api;
     const cc = sdkRef.computeChannel;
     const key = sessionKey(req.model, req.miner);
     const slot = slotHash(key);
@@ -843,7 +845,7 @@ export function createPoolWorker(deps = {}) {
       createOpts.expectedGenesisHash = profile.expectedGenesisHash;
     }
 
-    client = await sdk.FlopClient.createWithKeypair(rpc, pair, createOpts);
+    client = await connectCompatibleFlopClient(sdkRef, rpc, pair, createOpts, deps);
     api = client.api;
     wrapComputeChannelTx(api, pair);
 
@@ -898,6 +900,7 @@ export function createPoolWorker(deps = {}) {
     if (!initialized) {
       throw new PoolStopError("unavailable", "pool worker is not initialized", false);
     }
+    if (client) void client.api;
     const signal = controller.signal;
     throwIfAborted(signal, "prewarm canceled before execution", sessions.has(key));
     startReapExpired();
@@ -996,6 +999,7 @@ export function createPoolWorker(deps = {}) {
     if (!initialized) {
       throw new PoolStopError("unavailable", "pool worker is not initialized", false);
     }
+    if (client) void client.api;
     const signal = controller.signal;
     throwIfAborted(signal, "turn canceled before execution", sessions.has(key));
 

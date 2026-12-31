@@ -59,6 +59,283 @@ const MID_ERA_MAX_LAG = 12n;
 const FINALITY_LAG_THRESHOLD = 24n;
 const BATCH_METHODS = new Set(["forceBatch", "batch", "batchAll"]);
 const wrappedApis = new WeakSet();
+const WRAPPED_TX_CALL = Symbol("flopBridgeWrappedTxCall");
+
+const COMPAT_CONNECT_TIMEOUT_MS = 15_000;
+const COMPAT_SPEC_NAME = "flop-testnet";
+const COMPAT_TRANSACTION_VERSION = 2;
+const COMPAT_EXTRINSIC_VERSION = 4;
+const COMPAT_MIN_SPEC_VERSION = 1_014_058;
+const COMPAT_MAX_SPEC_VERSION = 1_014_150;
+const COMPAT_COMPUTE_CHANNEL_ARITY = Object.freeze({
+  openChannel: 11,
+  openChannelWithOffer: 8,
+  openChannelWithProfiledOffer: 9,
+  forceOpen: 9,
+  topUpEscrow: 2,
+  timeout: 1,
+  settle: 7,
+});
+
+function isRuntimeIncompatibleError(err) {
+  for (let cur = err, depth = 0; cur && depth < 4; cur = cur.cause, depth++) {
+    if (cur.code === "RUNTIME_INCOMPATIBLE") return true;
+    const msg = String(cur?.message || cur || "");
+    if (/Unsupported runtime spec version/i.test(msg)) return true;
+  }
+  return false;
+}
+
+function makeRuntimeIncompatibleError(specVersion) {
+  const err = new Error(
+    `Unsupported or wire-incompatible FLOP runtime spec version ${String(specVersion)}`,
+  );
+  err.code = "RUNTIME_INCOMPATIBLE";
+  return err;
+}
+
+function parseStrictIntField(val) {
+  if (typeof val === "number") {
+    return Number.isInteger(val) ? val : NaN;
+  }
+  if (typeof val === "bigint") {
+    const n = Number(val);
+    return Number.isSafeInteger(n) ? n : NaN;
+  }
+  if (typeof val?.toNumber === "function") {
+    const n = val.toNumber();
+    return typeof n === "number" && Number.isInteger(n) ? n : NaN;
+  }
+  if (val !== undefined && val !== null && typeof val !== "boolean") {
+    const str = typeof val === "string" ? val.trim() : String(val?.toString?.() ?? "").trim();
+    if (/^-?\d+$/.test(str)) {
+      const n = Number(str);
+      return Number.isSafeInteger(n) ? n : NaN;
+    }
+  }
+  return NaN;
+}
+
+function assertCompatibleFlopRuntime(api, createOpts, incompatibleErr) {
+  if (
+    createOpts?.expectedGenesisHash !== undefined &&
+    createOpts?.expectedGenesisHash !== null &&
+    createOpts?.expectedGenesisHash !== ""
+  ) {
+    const actualGenesis = typeof api?.genesisHash?.toHex === "function" ? api.genesisHash.toHex() : null;
+    if (
+      typeof actualGenesis !== "string" ||
+      typeof createOpts.expectedGenesisHash !== "string" ||
+      actualGenesis.length === 0 ||
+      actualGenesis.toLowerCase() !== createOpts.expectedGenesisHash.toLowerCase()
+    ) {
+      const genesisErr = new Error("FLOP RPC genesis hash does not match expectedGenesisHash");
+      genesisErr.code = "GENESIS_MISMATCH";
+      throw genesisErr;
+    }
+  }
+
+  const rv = api?.runtimeVersion;
+  const specName = rv?.specName?.toString?.();
+  const txVersion = parseStrictIntField(rv?.transactionVersion);
+  const extrinsicVersion = parseStrictIntField(api?.extrinsicVersion);
+  const specVersion = parseStrictIntField(rv?.specVersion);
+
+  if (
+    specName !== COMPAT_SPEC_NAME ||
+    txVersion !== COMPAT_TRANSACTION_VERSION ||
+    extrinsicVersion !== COMPAT_EXTRINSIC_VERSION ||
+    !Number.isInteger(specVersion) ||
+    specVersion < COMPAT_MIN_SPEC_VERSION ||
+    specVersion > COMPAT_MAX_SPEC_VERSION
+  ) {
+    throw incompatibleErr ?? makeRuntimeIncompatibleError(specVersion);
+  }
+
+  const pallet = api?.tx?.computeChannel;
+  if (!pallet || typeof pallet !== "object") {
+    throw incompatibleErr ?? makeRuntimeIncompatibleError(specVersion);
+  }
+  for (const [methodName, expectedArity] of Object.entries(COMPAT_COMPUTE_CHANNEL_ARITY)) {
+    const call = pallet[methodName];
+    const args = call?.meta?.args;
+    if (
+      typeof call !== "function" ||
+      typeof args !== "object" ||
+      args === null ||
+      typeof args.length !== "number" ||
+      args.length !== expectedArity
+    ) {
+      throw incompatibleErr ?? makeRuntimeIncompatibleError(specVersion);
+    }
+  }
+}
+
+function wrapGuardedFlopClient(rawApi, tearDown, createOpts, incompatibleErr = null) {
+  let runtimeError = null;
+  let disconnectPromise = null;
+  let onDecorated = null;
+  const offFn =
+    typeof rawApi?.off === "function"
+      ? rawApi.off.bind(rawApi)
+      : typeof rawApi?.removeListener === "function"
+        ? rawApi.removeListener.bind(rawApi)
+        : null;
+
+  const disconnect = async () => {
+    if (!disconnectPromise) {
+      if (onDecorated && offFn) {
+        offFn("decorated", onDecorated);
+      }
+      disconnectPromise = Promise.resolve().then(() => tearDown());
+    }
+    return disconnectPromise;
+  };
+
+  if (typeof rawApi?.on === "function") {
+    onDecorated = () => {
+      try {
+        assertCompatibleFlopRuntime(rawApi, createOpts, incompatibleErr);
+      } catch (upgradeErr) {
+        runtimeError = upgradeErr;
+        void disconnect().catch(() => {});
+      }
+    };
+    rawApi.on("decorated", onDecorated);
+  }
+
+  return {
+    get api() {
+      if (runtimeError) throw runtimeError;
+      return rawApi;
+    },
+    disconnect,
+  };
+}
+
+/**
+ * Connect a FLOP Substrate API client via sdk.FlopClient.createWithKeypair,
+ * replacing FlopClient's hardcoded specVersion disconnect trap with a real
+ * wire-compatibility check and falling back to a direct @polkadot/api
+ * connection when the chain enacts a wire-compatible specVersion bump
+ * (e.g. 1014062 while @flop-labs/sdk@0.19.1 still caps at 1014058).
+ */
+export async function connectCompatibleFlopClient(sdk, rpc, pair, createOpts, deps = {}) {
+  let sdkErr;
+  try {
+    const client = await sdk.FlopClient.createWithKeypair(rpc, pair, createOpts);
+    const rawApi = client.api;
+    if (typeof client?.onRuntimeUpgrade === "function") {
+      if (typeof rawApi?.off === "function") {
+        rawApi.off("decorated", client.onRuntimeUpgrade);
+      } else if (typeof rawApi?.removeListener === "function") {
+        rawApi.removeListener("decorated", client.onRuntimeUpgrade);
+      }
+    } else if (typeof rawApi?.removeAllListeners === "function") {
+      rawApi.removeAllListeners("decorated");
+    } else if (typeof rawApi?.off === "function") {
+      try {
+        rawApi.off("decorated");
+      } catch {
+        // Ignore emitter implementations requiring a listener reference.
+      }
+    }
+    return wrapGuardedFlopClient(
+      rawApi,
+      () => (typeof client?.disconnect === "function" ? client.disconnect() : rawApi?.disconnect?.()),
+      createOpts,
+      null,
+    );
+  } catch (err) {
+    if (!isRuntimeIncompatibleError(err)) {
+      throw err;
+    }
+    sdkErr = err;
+  }
+
+  const endpoint = String(rpc || "").trim();
+  let protocol;
+  try {
+    protocol = new URL(endpoint).protocol;
+  } catch {
+    throw new Error("invalid FLOP RPC URL");
+  }
+  const polkadotApi = await (deps.polkadotApi ?? import("@polkadot/api"));
+  let provider;
+  if (protocol === "ws:" || protocol === "wss:") {
+    provider = new polkadotApi.WsProvider(endpoint);
+  } else if (protocol === "http:" || protocol === "https:") {
+    provider = new polkadotApi.HttpProvider(endpoint);
+  } else {
+    throw new Error(`unsupported FLOP RPC protocol: ${protocol}`);
+  }
+
+  const timeoutMs = Math.max(1, Number(deps.connectTimeoutMs ?? COMPAT_CONNECT_TIMEOUT_MS));
+  let expired = false;
+  let timer;
+  let pending;
+  try {
+    pending = polkadotApi.ApiPromise.create({
+      provider,
+      noInitWarn: true,
+      throwOnConnect: true,
+    });
+  } catch (syncErr) {
+    await Promise.resolve(provider?.disconnect?.()).catch(() => {});
+    throw syncErr;
+  }
+  void Promise.resolve(pending).then(
+    (lateApi) => {
+      if (expired) {
+        void Promise.resolve(lateApi?.disconnect?.()).catch(() => {});
+      }
+    },
+    () => {},
+  );
+
+  let api;
+  try {
+    api = await Promise.race([
+      pending,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`FLOP RPC connection timed out after ${timeoutMs}ms`)),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } catch (connectErr) {
+    expired = true;
+    await Promise.resolve(provider?.disconnect?.()).catch(() => {});
+    throw connectErr;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  try {
+    assertCompatibleFlopRuntime(api, createOpts, sdkErr);
+  } catch (verifyErr) {
+    if (typeof api?.disconnect === "function") {
+      await Promise.resolve(api.disconnect()).catch(() => {});
+    } else {
+      await Promise.resolve(provider?.disconnect?.()).catch(() => {});
+    }
+    throw verifyErr;
+  }
+
+  return wrapGuardedFlopClient(
+    api,
+    async () => {
+      if (typeof api?.disconnect === "function") {
+        await api.disconnect();
+      } else if (typeof provider?.disconnect === "function") {
+        await provider.disconnect();
+      }
+    },
+    createOpts,
+    sdkErr,
+  );
+}
 
 function computePriorityTipWei(refTime, multiplierRaw, method) {
   if (multiplierRaw < TEN_X_FEE_MULTIPLIER) {
@@ -188,7 +465,7 @@ async function resolveDynamicTipWei(tx, signerAddr, method, rawMultiplier) {
  */
 export function wrapComputeChannelTx(api, signer) {
   const pallet = api?.tx?.computeChannel;
-  if (!pallet || typeof pallet !== "object" || wrappedApis.has(api)) {
+  if (!pallet || typeof pallet !== "object") {
     return;
   }
   const hasRpc =
@@ -202,7 +479,7 @@ export function wrapComputeChannelTx(api, signer) {
   let wrappedAny = false;
   for (const method of PRIORITY_TIP_METHODS) {
     const origCall = pallet[method];
-    if (typeof origCall !== "function") continue;
+    if (typeof origCall !== "function" || origCall[WRAPPED_TX_CALL]) continue;
     const desc = Object.getOwnPropertyDescriptor(pallet, method);
     if (desc && !desc.configurable) continue;
 
@@ -324,6 +601,7 @@ export function wrapComputeChannelTx(api, signer) {
     if (origCall.meta !== undefined) {
       wrappedCall.meta = origCall.meta;
     }
+    Object.defineProperty(wrappedCall, WRAPPED_TX_CALL, { value: true });
     Object.defineProperty(pallet, method, {
       value: wrappedCall,
       configurable: true,
@@ -332,8 +610,13 @@ export function wrapComputeChannelTx(api, signer) {
     });
     wrappedAny = true;
   }
-  if (wrappedAny) {
+  if (wrappedAny && !wrappedApis.has(api)) {
     wrappedApis.add(api);
+    if (typeof api?.on === "function") {
+      api.on("decorated", () => {
+        wrapComputeChannelTx(api, signer);
+      });
+    }
   }
 }
 

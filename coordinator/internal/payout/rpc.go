@@ -454,6 +454,61 @@ func (c *HTTPRPCClient) LogTransactions(ctx context.Context, address string, top
 	return hashes, nil
 }
 
+// TransferLog is one ERC-20 Transfer event found by TransferLogsTo.
+type TransferLog struct {
+	TxHash      string
+	ToLower     string
+	BlockNumber uint64
+}
+
+// TransferLogsTo returns the Transfer events of token that paid any of the
+// recipients in [fromBlock, toBlock], in one eth_getLogs call (SPEC-053).
+func (c *HTTPRPCClient) TransferLogsTo(ctx context.Context, token string, recipients []string, fromBlock, toBlock uint64) ([]TransferLog, error) {
+	if len(recipients) == 0 {
+		return nil, nil // an empty topic list would match every recipient
+	}
+	toTopics := make([]string, len(recipients))
+	for i, r := range recipients {
+		addr := strings.TrimPrefix(strings.ToLower(r), "0x")
+		if len(addr) != 40 {
+			return nil, errors.New("rpc transfer logs: invalid recipient address")
+		}
+		toTopics[i] = "0x" + strings.Repeat("0", 24) + addr
+	}
+	var logs []struct {
+		TransactionHash string   `json:"transactionHash"`
+		BlockNumber     string   `json:"blockNumber"`
+		Topics          []string `json:"topics"`
+		Removed         bool     `json:"removed"`
+	}
+	filter := map[string]interface{}{
+		"address": token, "topics": []any{TransferEventTopicHex, nil, toTopics},
+		"fromBlock": "0x" + strconv.FormatUint(fromBlock, 16), "toBlock": "0x" + strconv.FormatUint(toBlock, 16),
+	}
+	if err := c.call(ctx, "eth_getLogs", []interface{}{filter}, &logs); err != nil {
+		return nil, err
+	}
+	out := make([]TransferLog, 0, len(logs))
+	for _, l := range logs {
+		if l.Removed {
+			continue
+		}
+		if l.TransactionHash == "" || len(l.Topics) < 3 || len(l.Topics[2]) != 66 {
+			return nil, errors.New("rpc transfer logs: malformed log")
+		}
+		block, err := parseHexUint(l.BlockNumber)
+		if err != nil {
+			return nil, fmt.Errorf("rpc transfer logs: block number: %w", err)
+		}
+		out = append(out, TransferLog{
+			TxHash:      strings.ToLower(l.TransactionHash),
+			ToLower:     "0x" + strings.ToLower(l.Topics[2][26:]),
+			BlockNumber: block,
+		})
+	}
+	return out, nil
+}
+
 func (c *HTTPRPCClient) BlockNumber(ctx context.Context) (uint64, error) {
 	var hexStr string
 	if err := c.call(ctx, "eth_blockNumber", []interface{}{}, &hexStr); err != nil {

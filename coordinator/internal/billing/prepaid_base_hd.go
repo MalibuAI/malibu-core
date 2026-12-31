@@ -259,19 +259,39 @@ SELECT a.account_id, a.derivation_index, a.deposit_address, a.deposit_address_lo
 	return out, rows.Err()
 }
 
-// TouchBaseHDWatchCheck advances an account's background poll timestamp and
-// monotonically advances last_checked_block up to scannedToBlock.
-func (s *Store) TouchBaseHDWatchCheck(ctx context.Context, accountID string, scannedToBlock uint64, now time.Time) error {
-	if now.IsZero() {
-		now = time.Now().UTC()
+// BaseHDWatchCheck is one address's result of a background poll.
+type BaseHDWatchCheck struct {
+	AccountID      string
+	ScannedToBlock uint64
+}
+
+// baseHDCheckedAtLayout has a fixed width, so the stored text sorts by time.
+const baseHDCheckedAtLayout = "2006-01-02T15:04:05.000000000Z07:00"
+
+// TouchBaseHDWatchChecks records one background poll in a single transaction.
+// It advances each last_checked_block monotonically and stamps checked_at_utc
+// in the given order, so the first account is the first to be polled again.
+func (s *Store) TouchBaseHDWatchChecks(ctx context.Context, checks []BaseHDWatchCheck, now time.Time) error {
+	if len(checks) == 0 {
+		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `
+	if now.IsZero() {
+		now = time.Now()
+	}
+	now = now.UTC()
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		for i, c := range checks {
+			if _, err := conn.ExecContext(ctx, `
 UPDATE prepaid_base_hd_watch
    SET checked_at_utc = ?,
        last_checked_block = MAX(last_checked_block, ?)
  WHERE account_id = ?`,
-		now.UTC().Format(time.RFC3339Nano), int64(scannedToBlock), strings.TrimSpace(accountID))
-	return err
+				now.Add(time.Duration(i)).Format(baseHDCheckedAtLayout), int64(c.ScannedToBlock), strings.TrimSpace(c.AccountID)); err != nil {
+				return fmt.Errorf("prepaid: touch base watch: %w", err)
+			}
+		}
+		return nil
+	})
 }
 
 // IsBaseHDDepositCreditedToAccount reports whether (txHashLower, payToLower) has

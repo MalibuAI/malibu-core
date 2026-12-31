@@ -42,16 +42,34 @@ const (
 	settlePoll         = 2 * time.Second
 	chargeInterval     = 20 * time.Second
 	// pendingPerTick bounds the RPC calls of one background check.
-	pendingPerTick              = 20
-	baseHDWatchPerTick          = 15
-	baseHDWatchWindow           = 24 * time.Hour
-	baseHDWatchRefreshInterval  = 5 * time.Minute
-	baseHDVerifyPerTick         = 10
-	baseHDVerifyPerAddressTick  = 4
-	baseHDReconcileTickBudget   = 8 * time.Second
-	baseHDPerAddressTimeout     = 2 * time.Second
-	baseHDScanOverlapBlocks     = 3
-	baseHDMaxScanBlocksPerTick  = 500
+	pendingPerTick             = 20
+	baseHDWatchPerTick         = 100
+	baseHDWatchWindow          = 24 * time.Hour
+	baseHDWatchRefreshInterval = 5 * time.Minute
+	baseHDVerifyPerTick        = 10
+	baseHDVerifyPerAddressTick = 4
+	baseHDReconcileTickBudget  = 8 * time.Second
+	baseHDPerAddressTimeout    = 2 * time.Second
+	baseHDScanTimeout          = 2500 * time.Millisecond
+	baseHDScanOverlapBlocks    = 3
+	// baseHDScanBlocks is one shared log lookup: about 16 minutes of Base's
+	// 0.2-second blocks.
+	baseHDScanBlocks = 5_000
+	// baseHDScanAddresses share one lookup. An address whose lookups fail is
+	// moved into ever smaller groups until it is looked up alone, so an address
+	// flooded with transfers cannot stop deposits to the others.
+	baseHDScanAddresses = 50
+	baseHDSoloStrikes   = 5 // 50 >> 5 == 1
+	baseHDMaxStrikes    = baseHDSoloStrikes + 5
+	// Each tick spends at most this many lookups, a few at a time, and this
+	// share of its time and verifications on the newest blocks. The rest is
+	// kept for older blocks.
+	baseHDHeadScansPerTick  = 20
+	baseHDHeadScansAtOnce   = 4
+	baseHDHeadVerifyPerTick = 6
+	// baseHDCatchUpScansPerTick bounds the extra lookups that bring returning
+	// addresses up to date.
+	baseHDCatchUpScansPerTick   = 6
 	tronWatchPerTick            = 20
 	tronWatchWindow             = 2 * time.Hour
 	tronVerifyPerTick           = 10
@@ -111,7 +129,7 @@ type BaseHDDepositStore interface {
 	HasBaseDepositAddress(ctx context.Context, addrLower string) (bool, error)
 	RefreshBaseHDWatchViewedIfStale(ctx context.Context, accountID string, minAge time.Duration, now time.Time) error
 	RecentlyViewedBaseDepositAddresses(ctx context.Context, since time.Time, limit int) ([]billing.BaseDepositAddress, error)
-	TouchBaseHDWatchCheck(ctx context.Context, accountID string, scannedToBlock uint64, now time.Time) error
+	TouchBaseHDWatchChecks(ctx context.Context, checks []billing.BaseHDWatchCheck, now time.Time) error
 	IsBaseHDDepositCreditedToAccount(ctx context.Context, accountID, payToLower, txHashLower string) (bool, error)
 	CreditedBaseHDDepositTxHashes(ctx context.Context, payToLower string, txHashes []string) (map[string]bool, error)
 	RejectedBaseHDDepositTxHashes(ctx context.Context, accountID string, txHashes []string, currentMinDepositCredits int64) (map[string]bool, error)
@@ -156,17 +174,23 @@ type Config struct {
 
 type Service struct {
 	// keySpendAlertLastPrune: unix ns of the last spend-alert retention sweep.
-	keySpendAlertLastPrune     atomic.Int64
-	alertClient                *webhook.Client
-	alertClientOnce            sync.Once
-	cfg                        Config
-	verifyingContract          string
-	store                      Store
-	rpcs                       []chain
-	baseHD                     *BaseHDKey
-	baseHDMinConfirmations     int
-	baseHDMinDepositCredits    int64
-	baseHDTickBudget           time.Duration
+	keySpendAlertLastPrune  atomic.Int64
+	alertClient             *webhook.Client
+	alertClientOnce         sync.Once
+	cfg                     Config
+	verifyingContract       string
+	store                   Store
+	rpcs                    []chain
+	baseHD                  *BaseHDKey
+	baseHDMinConfirmations  int
+	baseHDMinDepositCredits int64
+	baseHDTickBudget        time.Duration
+	baseHDLookupTimeout     time.Duration
+	// Failed lookups in a row per account, for the newest and the older blocks.
+	// Only the reconcile worker's own goroutine reads or writes them: the
+	// parallel lookups never do, so they need no lock.
+	baseHDHeadStrikes          map[string]int
+	baseHDCatchUpStrikes       map[string]int
 	tronHD                     *TronHDKey
 	tronRPCs                   []tronChain
 	tronContract               string
@@ -211,7 +235,7 @@ type Service struct {
 }
 
 func New(cfg Config, store Store) *Service {
-	s := &Service{cfg: cfg, store: store, baseHDTickBudget: baseHDReconcileTickBudget, tronTickBudget: tronReconcileTickBudget, client: &http.Client{Timeout: facilitatorTimeout}, now: time.Now, wait: settleWait, poll: settlePoll}
+	s := &Service{cfg: cfg, store: store, baseHDTickBudget: baseHDReconcileTickBudget, baseHDLookupTimeout: baseHDScanTimeout, baseHDHeadStrikes: map[string]int{}, baseHDCatchUpStrikes: map[string]int{}, tronTickBudget: tronReconcileTickBudget, client: &http.Client{Timeout: facilitatorTimeout}, now: time.Now, wait: settleWait, poll: settlePoll}
 	s.cfg.PayTo = strings.ToLower(cfg.PayTo)
 	if canon, err := payout.ParseAndCanonicalizeEIP55(strings.TrimSpace(cfg.VerifyingContract)); err == nil {
 		s.verifyingContract = canon
@@ -725,7 +749,7 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 	if budget <= 0 {
 		budget = baseHDReconcileTickBudget
 	}
-	baseCtx, cancel := context.WithTimeout(ctx, budget)
+	baseCtx, cancel := context.WithTimeout(ctx, budget*3/8)
 	defer cancel()
 
 	now := s.now().UTC()
@@ -769,158 +793,366 @@ func (s *Service) reconcileBaseHDDeposits(ctx context.Context, bs BaseHDDepositS
 	}
 	confirmedTip := minHead - effConfs
 
-	verifiedThisTick := 0
-	for _, addr := range addrs {
-		if baseCtx.Err() != nil || verifiedThisTick >= baseHDVerifyPerTick {
+	run := &baseHDScanRun{s: s, bs: bs, parent: ctx, confirmedTip: confirmedTip}
+	watched := make([]*baseHDWatched, 0, len(addrs))
+	for _, a := range addrs {
+		watched = append(watched, &baseHDWatched{BaseDepositAddress: a, cursor: max(a.FromBlock, a.LastCheckedBlock)})
+	}
+	// Each part gets its own time, whatever the calls before it used. Catch-up
+	// always has room for one lookup that runs into its full timeout.
+	headCtx, headCancel := context.WithTimeout(ctx, budget*5/8)
+	run.scanNewest(headCtx, watched)
+	headCancel()
+	catchUpCtx, catchUpCancel := context.WithTimeout(ctx, budget*3/8)
+	run.catchUp(catchUpCtx, watched)
+	catchUpCancel()
+
+	// Addresses that got no turn go first next tick. Addresses with many
+	// transfers or failing lookups go last, so neither can starve the others.
+	slices.SortStableFunc(watched, func(a, b *baseHDWatched) int {
+		return cmp.Compare(a.rotation(confirmedTip), b.rotation(confirmedTip))
+	})
+	run.touch(watched)
+}
+
+// baseHDWatched is one watched deposit address during a tick. Every block up to
+// cursor has been checked for it.
+type baseHDWatched struct {
+	billing.BaseDepositAddress
+	cursor uint64
+	// held stops further catch-up this tick after a transfer or a lookup that
+	// has to be retried.
+	held bool
+	// seen reports that the newest blocks were looked up this tick, turn that a
+	// catch-up lookup started at this address, and failed that one failed.
+	seen, turn, failed bool
+	// reevaluated and verified bound this address's work per tick.
+	reevaluated bool
+	verified    int
+}
+
+func (w *baseHDWatched) behind(tip uint64) bool {
+	return w.cursor+baseHDScanOverlapBlocks < tip
+}
+
+func (w *baseHDWatched) rotation(tip uint64) int {
+	switch {
+	case w.verified > 0 || w.failed:
+		return 2
+	case !w.seen || w.held || (w.behind(tip) && !w.turn):
+		return 0
+	default:
+		return 1
+	}
+}
+
+// baseHDScanSize returns how many addresses and blocks a lookup may cover for
+// addresses with this many failed lookups in a row.
+func baseHDScanSize(strikes int) (addresses int, blocks uint64) {
+	return max(1, baseHDScanAddresses>>strikes), baseHDScanBlocks >> max(0, strikes-baseHDSoloStrikes)
+}
+
+func recordBaseHDLookup(strikes map[string]int, group []*baseHDWatched, err error) {
+	for _, w := range group {
+		if err == nil {
+			// Only a full-size range clears an address. One that needed a
+			// shorter range steps back slowly and stays on its own.
+			if n := strikes[w.AccountID]; n > baseHDSoloStrikes {
+				strikes[w.AccountID] = n - 1
+			} else {
+				delete(strikes, w.AccountID)
+			}
+			continue
+		}
+		w.failed = true
+		strikes[w.AccountID] = min(strikes[w.AccountID]+1, baseHDMaxStrikes)
+	}
+}
+
+// scanNewest looks up the newest blocks for every address, so a deposit sent
+// now is credited now even while its address still has older blocks to check.
+// Addresses whose lookups failed before come last, in smaller groups.
+func (r *baseHDScanRun) scanNewest(ctx context.Context, watched []*baseHDWatched) {
+	strikes := r.s.baseHDHeadStrikes
+	order := slices.Clone(watched)
+	slices.SortStableFunc(order, func(a, b *baseHDWatched) int {
+		return cmp.Compare(strikes[a.AccountID], strikes[b.AccountID])
+	})
+	type lookup struct {
+		group []*baseHDWatched
+		from  uint64
+		found baseHDFound
+		err   error
+	}
+	var lookups []*lookup
+	for len(order) > 0 && len(lookups) < baseHDHeadScansPerTick {
+		level := strikes[order[0].AccountID]
+		size, blocks := baseHDScanSize(level)
+		n := 1
+		for n < min(size, len(order)) && strikes[order[n].AccountID] == level {
+			n++
+		}
+		lookups = append(lookups, &lookup{group: order[:n], from: r.confirmedTip - min(r.confirmedTip, blocks-1)})
+		order = order[n:]
+	}
+	r.verifyLimit = baseHDHeadVerifyPerTick
+	for batch := range slices.Chunk(lookups, baseHDHeadScansAtOnce) {
+		if ctx.Err() != nil {
 			return
 		}
-		addrCtx, addrCancel := context.WithTimeout(baseCtx, baseHDPerAddressTimeout)
-		startFrom := max(addr.FromBlock, addr.LastCheckedBlock)
-		from := startFrom + 1
-		var (
-			effectiveTo   uint64
-			candidates    []string
-			discoveredSet map[string]bool
-		)
-		if from <= confirmedTip {
-			to := min(confirmedTip, from+baseHDMaxScanBlocksPerTick-1)
-			discovered, effTo, discErr := s.discoverBaseHDTxHashesAdaptive(addrCtx, addr.DepositAddressLow, from, to)
-			if discErr != nil {
-				addrCancel()
-				if ctx.Err() == nil {
-					s.cfg.Logger.Warn().Err(discErr).Str("account_id", addr.AccountID).Msg("base hd log discovery failed")
-				}
-				_ = bs.TouchBaseHDWatchCheck(ctx, addr.AccountID, addr.LastCheckedBlock, s.now().UTC())
+		var wg sync.WaitGroup
+		for _, l := range batch {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				l.found, l.err = r.lookup(ctx, l.group, l.from, r.confirmedTip, true)
+			}()
+		}
+		wg.Wait()
+		for _, l := range batch {
+			if errors.Is(l.err, errBaseHDLookupCut) {
 				continue
 			}
-			effectiveTo = effTo
-			candidates = discovered
-			discoveredSet = make(map[string]bool, len(discovered))
-			for _, h := range discovered {
-				discoveredSet[h] = true
+			recordBaseHDLookup(strikes, l.group, l.err)
+			if l.err != nil {
+				r.warnScan(l.err, len(l.group))
 			}
-		} else {
-			effectiveTo = startFrom
-		}
-
-		// Include prior below_min_deposit rejections eligible under a lowered min_deposit_credits.
-		if reeval, rErr := bs.ReevaluableBaseHDRejectedTxHashes(addrCtx, addr.AccountID, s.baseHDMinDepositCredits, baseHDVerifyPerAddressTick); rErr != nil {
-			if ctx.Err() == nil {
-				s.cfg.Logger.Warn().Err(rErr).Str("account_id", addr.AccountID).Msg("base hd re-evaluable rejected hash lookup failed")
-			}
-		} else if len(reeval) > 0 {
-			seen := make(map[string]struct{}, len(candidates)+len(reeval))
-			for _, h := range candidates {
-				seen[h] = struct{}{}
-			}
-			for _, h := range reeval {
-				if _, dup := seen[h]; !dup {
-					seen[h] = struct{}{}
-					candidates = append(candidates, h)
+			for _, w := range l.group {
+				w.seen = true
+				if l.err == nil {
+					r.settle(ctx, w, l.found)
 				}
 			}
 		}
-
-		safeWatermark := effectiveTo
-		hadInterrupt := false
-		if len(candidates) > 0 {
-			alreadyCredited, cErr := bs.CreditedBaseHDDepositTxHashes(addrCtx, addr.DepositAddressLow, candidates)
-			if cErr != nil {
-				addrCancel()
-				if ctx.Err() == nil {
-					s.cfg.Logger.Warn().Err(cErr).Str("account_id", addr.AccountID).Msg("base hd credited hash check failed")
-				}
-				_ = bs.TouchBaseHDWatchCheck(ctx, addr.AccountID, addr.LastCheckedBlock, s.now().UTC())
-				continue
-			}
-			alreadyRejected, rErr := bs.RejectedBaseHDDepositTxHashes(addrCtx, addr.AccountID, candidates, s.baseHDMinDepositCredits)
-			if rErr != nil {
-				addrCancel()
-				if ctx.Err() == nil {
-					s.cfg.Logger.Warn().Err(rErr).Str("account_id", addr.AccountID).Msg("base hd rejected hash check failed")
-				}
-				_ = bs.TouchBaseHDWatchCheck(ctx, addr.AccountID, addr.LastCheckedBlock, s.now().UTC())
-				continue
-			}
-			verifiedForAddr := 0
-			for _, txHash := range candidates {
-				if alreadyCredited[txHash] || alreadyRejected[txHash] {
-					continue
-				}
-				if addrCtx.Err() != nil || verifiedThisTick >= baseHDVerifyPerTick || verifiedForAddr >= baseHDVerifyPerAddressTick {
-					// Pin watermark before any unverified candidates so none can be skipped.
-					safeWatermark = startFrom
-					hadInterrupt = true
-					break
-				}
-				verifiedThisTick++
-				verifiedForAddr++
-				v := verifyBaseHDTransferTx(addrCtx, s.rpcs, txHash, addr.DepositAddressLow, s.baseHDMinConfirmations, s.baseHDMinDepositCredits)
-				if v.retryable || !v.final {
-					// Never let a historical re-evaluated dust rejection (<= startFrom, not in this
-					// tick's live log scan) freeze the forward block watermark when an RPC prunes old logs/receipts.
-					if discoveredSet[txHash] && (v.blockNumber == 0 || v.blockNumber > startFrom) {
-						hadInterrupt = true
-						if v.blockNumber > startFrom {
-							safeWatermark = min(safeWatermark, v.blockNumber-1)
-						} else {
-							safeWatermark = startFrom
-						}
-					}
-					continue
-				}
-				if v.err != nil {
-					reason := baseHDRejectReason(v.err)
-					rejectThreshold := int64(0)
-					if reason == "below_min_deposit" {
-						rejectThreshold = s.baseHDMinDepositCredits
-					}
-					if recErr := bs.RecordRejectedBaseHDDepositTx(addrCtx, addr.AccountID, txHash, reason, rejectThreshold, v.blockNumber, s.now().UTC()); recErr != nil {
-						hadInterrupt = true
-						if v.blockNumber > startFrom {
-							safeWatermark = min(safeWatermark, v.blockNumber-1)
-						} else {
-							safeWatermark = startFrom
-						}
-						if ctx.Err() == nil {
-							s.cfg.Logger.Warn().Err(recErr).Str("account_id", addr.AccountID).Str("tx", txHash).Msg("base hd rejected tx persist failed")
-						}
-					}
-					continue
-				}
-				bonus, crErr := bs.CreditBaseHDDeposit(addrCtx, addr.AccountID, v.fromLower, addr.DepositAddressLow, txHash, v.amountCredits, v.blockNumber, s.now().UTC())
-				if crErr != nil {
-					if !errors.Is(crErr, billing.ErrDepositTxAlreadyUsed) {
-						hadInterrupt = true
-						if v.blockNumber > startFrom {
-							safeWatermark = min(safeWatermark, v.blockNumber-1)
-						} else {
-							safeWatermark = startFrom
-						}
-						if ctx.Err() == nil {
-							s.cfg.Logger.Warn().Err(crErr).Str("account_id", addr.AccountID).Str("tx", txHash).Msg("base hd deposit auto-credit failed; retrying")
-						}
-					}
-					continue
-				}
-				s.cfg.Logger.Info().Str("account_id", addr.AccountID).Int64("credits", v.amountCredits).Int64("bonus", bonus).Str("tx", txHash).Msg("Base HD USDC deposit credited")
-			}
-		}
-		addrCancel()
-
-		advanceTo := addr.LastCheckedBlock
-		if safeWatermark > advanceTo {
-			if !hadInterrupt && safeWatermark == confirmedTip && confirmedTip > baseHDScanOverlapBlocks {
-				overlapTip := max(startFrom, confirmedTip-baseHDScanOverlapBlocks)
-				if overlapTip > advanceTo {
-					advanceTo = overlapTip
-				}
-			} else {
-				advanceTo = safeWatermark
-			}
-		}
-		_ = bs.TouchBaseHDWatchCheck(ctx, addr.AccountID, advanceTo, s.now().UTC())
 	}
+}
+
+// catchUp looks up older blocks for addresses that were not watched for a
+// while. Each lookup starts at one address and also covers others waiting for
+// blocks in the same range.
+func (r *baseHDScanRun) catchUp(ctx context.Context, watched []*baseHDWatched) {
+	strikes := r.s.baseHDCatchUpStrikes
+	r.verifyLimit = baseHDVerifyPerTick
+	for _, w := range watched {
+		if !w.behind(r.confirmedTip) {
+			delete(strikes, w.AccountID) // caught up: past failures no longer matter
+		}
+	}
+	for pass := range baseHDCatchUpScansPerTick {
+		anchor := r.nextBacklog(watched, pass%2 == 0)
+		if anchor == nil || ctx.Err() != nil {
+			return
+		}
+		anchor.turn = true
+		level := strikes[anchor.AccountID]
+		size, blocks := baseHDScanSize(level)
+		from := anchor.cursor + 1
+		to := min(r.confirmedTip, from+blocks-1)
+		group := []*baseHDWatched{anchor}
+		for _, w := range watched {
+			if len(group) < size && w != anchor && !w.held && w.cursor+1 >= from && w.cursor < to && strikes[w.AccountID] == level {
+				group = append(group, w)
+			}
+		}
+		found, err := r.lookup(ctx, group, from, to, false)
+		if errors.Is(err, errBaseHDLookupCut) {
+			return
+		}
+		recordBaseHDLookup(strikes, group, err)
+		if err != nil {
+			anchor.held = true
+			r.warnScan(err, len(group))
+			continue
+		}
+		for _, w := range group {
+			r.settle(ctx, w, found)
+		}
+	}
+}
+
+// nextBacklog returns an address that still has unchecked blocks. The lowest
+// cursor lets addresses that are behind join up and share lookups; otherwise
+// the address checked longest ago without a turn this tick is chosen, so one
+// address that cannot advance never blocks the rest.
+func (r *baseHDScanRun) nextBacklog(watched []*baseHDWatched, lowest bool) *baseHDWatched {
+	strikes := r.s.baseHDCatchUpStrikes
+	var low *baseHDWatched
+	for _, w := range watched {
+		if w.held || !w.behind(r.confirmedTip) {
+			continue
+		}
+		if !lowest && !w.turn {
+			return w
+		}
+		if low == nil || cmp.Or(cmp.Compare(strikes[w.AccountID], strikes[low.AccountID]), cmp.Compare(w.cursor, low.cursor)) < 0 {
+			low = w
+		}
+	}
+	return low
+}
+
+type baseHDScanRun struct {
+	s            *Service
+	bs           BaseHDDepositStore
+	parent       context.Context // the worker's; done only on shutdown
+	confirmedTip uint64
+	verified     int
+	verifyLimit  int
+}
+
+func (r *baseHDScanRun) warn(err error) *zerolog.Event {
+	if r.parent.Err() != nil {
+		return nil // zerolog ignores calls on a nil event
+	}
+	return r.s.cfg.Logger.Warn().Err(err)
+}
+
+func (r *baseHDScanRun) warnScan(err error, addresses int) {
+	r.warn(err).Int("addresses", addresses).Msg("base hd log discovery failed")
+}
+
+func (r *baseHDScanRun) touch(watched []*baseHDWatched) {
+	checks := make([]billing.BaseHDWatchCheck, 0, len(watched))
+	for _, w := range watched {
+		checks = append(checks, billing.BaseHDWatchCheck{AccountID: w.AccountID, ScannedToBlock: w.cursor})
+	}
+	if err := r.bs.TouchBaseHDWatchChecks(r.parent, checks, r.s.now().UTC()); err != nil {
+		r.warn(err).Msg("base hd watch update failed")
+	}
+}
+
+// baseHDFound is the result of one lookup: the blocks it covered and the
+// transfers per recipient.
+type baseHDFound struct {
+	from, to  uint64
+	transfers map[string][]baseHDTransfer
+}
+
+// errBaseHDLookupCut reports a lookup that the tick's time limit stopped early,
+// which says nothing about its addresses.
+var errBaseHDLookupCut = errors.New("base hd lookup stopped by the tick's time limit")
+
+// lookup finds the transfers to the group in [from, to]. When an endpoint only
+// accepts a smaller range, newest keeps the end of the range instead of its
+// start.
+func (r *baseHDScanRun) lookup(ctx context.Context, group []*baseHDWatched, from, to uint64, newest bool) (baseHDFound, error) {
+	recipients := make([]string, 0, len(group))
+	for _, w := range group {
+		recipients = append(recipients, w.DepositAddressLow)
+	}
+	started := time.Now()
+	lookupCtx, cancel := context.WithTimeout(ctx, r.s.baseHDLookupTimeout)
+	defer cancel()
+	found, from, to, err := r.s.discoverBaseHDTransfersAdaptive(lookupCtx, recipients, from, to, newest)
+	if err != nil && ctx.Err() != nil && time.Since(started) < r.s.baseHDLookupTimeout/2 {
+		return baseHDFound{}, errBaseHDLookupCut
+	}
+	return baseHDFound{from: from, to: to, transfers: found}, err
+}
+
+// settle verifies and credits one address's transfers from a lookup and moves
+// its cursor over the blocks that are fully checked.
+func (r *baseHDScanRun) settle(ctx context.Context, w *baseHDWatched, lookup baseHDFound) {
+	found, from, to := lookup.transfers[w.DepositAddressLow], lookup.from, lookup.to
+	// A range that starts after the cursor leaves a gap: its transfers are
+	// credited, but the cursor waits for the blocks in between.
+	joins := from <= w.cursor+1
+	fail := func(err error, msg string) {
+		w.held = true
+		r.warn(err).Str("account_id", w.AccountID).Msg(msg)
+	}
+	addrCtx, cancel := context.WithTimeout(ctx, baseHDPerAddressTimeout)
+	defer cancel()
+
+	// Older rejections that a lowered minimum deposit makes creditable.
+	if !w.reevaluated {
+		w.reevaluated = true
+		reeval, err := r.bs.ReevaluableBaseHDRejectedTxHashes(addrCtx, w.AccountID, r.s.baseHDMinDepositCredits, baseHDVerifyPerAddressTick)
+		if err != nil && addrCtx.Err() == nil {
+			r.warn(err).Str("account_id", w.AccountID).Msg("base hd re-evaluable rejected hash lookup failed")
+		}
+		for _, h := range reeval {
+			if !slices.ContainsFunc(found, func(t baseHDTransfer) bool { return t.txHash == h }) {
+				found = append(found, baseHDTransfer{txHash: h}) // block 0: never holds the cursor
+			}
+		}
+	}
+
+	safe := to
+	if len(found) > 0 {
+		hashes := make([]string, 0, len(found))
+		for _, t := range found {
+			hashes = append(hashes, t.txHash)
+		}
+		credited, err := r.bs.CreditedBaseHDDepositTxHashes(addrCtx, w.DepositAddressLow, hashes)
+		if err != nil {
+			fail(err, "base hd credited hash check failed")
+			return
+		}
+		rejected, err := r.bs.RejectedBaseHDDepositTxHashes(addrCtx, w.AccountID, hashes, r.s.baseHDMinDepositCredits)
+		if err != nil {
+			fail(err, "base hd rejected hash check failed")
+			return
+		}
+		for _, t := range found {
+			if credited[t.txHash] || rejected[t.txHash] {
+				continue
+			}
+			if addrCtx.Err() == nil && r.verified < r.verifyLimit && w.verified < baseHDVerifyPerAddressTick {
+				r.verified++
+				w.verified++
+				if r.settleTransfer(addrCtx, w, t.txHash) {
+					continue
+				}
+			}
+			// Not settled yet: the cursor stays before this block, so the
+			// transfer is found again.
+			if t.block > 0 && joins {
+				w.held = true
+				safe = min(safe, t.block-1)
+			}
+		}
+	}
+	if !joins {
+		return
+	}
+	// Keep a short overlap behind the tip for endpoints that index logs late.
+	if safe == r.confirmedTip {
+		safe -= min(safe, baseHDScanOverlapBlocks)
+	}
+	w.cursor = max(w.cursor, safe)
+}
+
+// settleTransfer credits or rejects one transfer. It reports false when the
+// transfer must be tried again.
+func (r *baseHDScanRun) settleTransfer(ctx context.Context, w *baseHDWatched, txHash string) bool {
+	s := r.s
+	v := verifyBaseHDTransferTx(ctx, s.rpcs, txHash, w.DepositAddressLow, s.baseHDMinConfirmations, s.baseHDMinDepositCredits)
+	if v.retryable || !v.final {
+		return false
+	}
+	if v.err != nil {
+		reason := baseHDRejectReason(v.err)
+		threshold := int64(0)
+		if reason == "below_min_deposit" {
+			threshold = s.baseHDMinDepositCredits
+		}
+		if err := r.bs.RecordRejectedBaseHDDepositTx(ctx, w.AccountID, txHash, reason, threshold, v.blockNumber, s.now().UTC()); err != nil {
+			r.warn(err).Str("account_id", w.AccountID).Str("tx", txHash).Msg("base hd rejected tx persist failed")
+			return false
+		}
+		return true
+	}
+	bonus, err := r.bs.CreditBaseHDDeposit(ctx, w.AccountID, v.fromLower, w.DepositAddressLow, txHash, v.amountCredits, v.blockNumber, s.now().UTC())
+	if errors.Is(err, billing.ErrDepositTxAlreadyUsed) {
+		return true
+	}
+	if err != nil {
+		r.warn(err).Str("account_id", w.AccountID).Str("tx", txHash).Msg("base hd deposit auto-credit failed; retrying")
+		return false
+	}
+	s.cfg.Logger.Info().Str("account_id", w.AccountID).Int64("credits", v.amountCredits).Int64("bonus", bonus).Str("tx", txHash).Msg("Base HD USDC deposit credited")
+	return true
 }
 
 func isBaseLogRangeLimitError(err error) bool {
@@ -947,51 +1179,79 @@ func isBaseLogRangeLimitError(err error) bool {
 	return false
 }
 
-// discoverBaseHDTxHashesAdaptive runs discoverBaseHDTxHashes across all RPCs
-// and halves the block range down to 1 block when an RPC returns a range-size or
-// result-limit error, returning the scanned upper block alongside sorted hashes.
-func (s *Service) discoverBaseHDTxHashesAdaptive(ctx context.Context, payToLower string, fromBlock, toBlock uint64) ([]string, uint64, error) {
-	curTo := toBlock
+// baseHDTransfer is one USDC transfer to a watched address.
+type baseHDTransfer struct {
+	txHash string
+	block  uint64
+}
+
+// discoverBaseHDTransfersAdaptive runs discoverBaseHDTransfers and halves the
+// block range while an endpoint says it is too large, keeping its end when
+// newest is set. It returns the transfers per recipient and the range covered.
+func (s *Service) discoverBaseHDTransfersAdaptive(ctx context.Context, recipients []string, from, to uint64, newest bool) (map[string][]baseHDTransfer, uint64, uint64, error) {
 	for {
-		hashes, err := s.discoverBaseHDTxHashes(ctx, payToLower, fromBlock, curTo)
+		found, err := s.discoverBaseHDTransfers(ctx, recipients, from, to)
 		if err == nil {
-			return hashes, curTo, nil
+			return found, from, to, nil
 		}
-		if curTo <= fromBlock || ctx.Err() != nil || !isBaseLogRangeLimitError(err) {
-			return nil, fromBlock, err
+		if to <= from || ctx.Err() != nil || !isBaseLogRangeLimitError(err) {
+			return nil, 0, 0, err
 		}
-		curTo = fromBlock + (curTo-fromBlock)/2
+		if half := (to - from) / 2; newest {
+			from = to - half
+		} else {
+			to = from + half
+		}
 	}
 }
 
-// discoverBaseHDTxHashes queries ALL configured Base RPCs and returns the
-// sorted, deduplicated union of Transfer candidate hashes. Failing closed when
-// any RPC errors prevents advancing the watch watermark past a blind spot.
-func (s *Service) discoverBaseHDTxHashes(ctx context.Context, payToLower string, fromBlock, toBlock uint64) ([]string, error) {
+// discoverBaseHDTransfers asks every configured Base endpoint for the transfers
+// to the recipients and returns their union, oldest first. One failing endpoint
+// fails the lookup, so no cursor moves past a blind spot.
+func (s *Service) discoverBaseHDTransfers(ctx context.Context, recipients []string, fromBlock, toBlock uint64) (map[string][]baseHDTransfer, error) {
 	if len(s.rpcs) < 2 {
 		return nil, errors.New("at least two Base RPC endpoints are required")
 	}
-	topics := []string{transferTopic, "", addressTopic(payToLower)}
-	seen := make(map[string]struct{})
-	out := make([]string, 0)
-	for _, rpc := range s.rpcs {
-		hashes, err := rpc.LogTransactions(ctx, payout.USDCContractAddressBase, topics, fromBlock, toBlock)
-		if err != nil {
-			return nil, err
-		}
-		for _, h := range hashes {
-			hl := strings.ToLower(strings.TrimSpace(h))
-			if hl == "" {
-				continue
+	type key struct{ to, txHash string }
+	blocks := make(map[key]uint64)
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	logs := make([][]payout.TransferLog, len(s.rpcs))
+	var wg sync.WaitGroup
+	for i, rpc := range s.rpcs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var err error
+			if logs[i], err = rpc.TransferLogsTo(ctx, payout.USDCContractAddressBase, recipients, fromBlock, toBlock); err != nil {
+				cancel(err) // keeps the first failure and stops the others
 			}
-			if _, dup := seen[hl]; dup {
-				continue
+		}()
+	}
+	wg.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	for _, endpointLogs := range logs {
+		for _, l := range endpointLogs {
+			if l.BlockNumber < fromBlock || l.BlockNumber > toBlock {
+				return nil, errors.New("Base RPC returned a log outside the requested blocks")
 			}
-			seen[hl] = struct{}{}
-			out = append(out, hl)
+			k := key{l.ToLower, l.TxHash}
+			if seen, ok := blocks[k]; !ok || l.BlockNumber < seen {
+				blocks[k] = l.BlockNumber
+			}
 		}
 	}
-	slices.Sort(out)
+	out := make(map[string][]baseHDTransfer)
+	for k, block := range blocks {
+		out[k.to] = append(out[k.to], baseHDTransfer{txHash: k.txHash, block: block})
+	}
+	for _, transfers := range out {
+		slices.SortFunc(transfers, func(a, b baseHDTransfer) int {
+			return cmp.Or(cmp.Compare(a.block, b.block), strings.Compare(a.txHash, b.txHash))
+		})
+	}
 	return out, nil
 }
 

@@ -31,8 +31,8 @@ func TestBaseDepositAddress_MonotonicImmutableAndPreservesWatermark(t *testing.T
 		t.Fatalf("unexpected initial assignment: %+v", a0)
 	}
 
-	if err := store.TouchBaseHDWatchCheck(ctx, "acct_base_a", 1250, now.Add(30*time.Second)); err != nil {
-		t.Fatalf("TouchBaseHDWatchCheck: %v", err)
+	if err := store.TouchBaseHDWatchChecks(ctx, []BaseHDWatchCheck{{AccountID: "acct_base_a", ScannedToBlock: 1250}}, now.Add(30*time.Second)); err != nil {
+		t.Fatalf("TouchBaseHDWatchChecks: %v", err)
 	}
 
 	// Re-viewing refreshes viewed_at_utc without resetting from_block or last_checked_block.

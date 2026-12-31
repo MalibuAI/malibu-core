@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
@@ -135,6 +136,19 @@ WHERE account_scope = ?
 
 		{name: "recovery mutable ledger row probe", class: "periodic", src: "recovery.go",
 			srcText: "`\nSELECT EXISTS(\n    SELECT 1\n      FROM ledger_request_credits\n     WHERE +quarantined = 0\n       AND settled = 0\n       AND settlement_id IS NULL\n       AND `+requestAttemptMatchPredicateSQL+`\n)`"},
+		// The recovery orphan scan reads and quarantines one batch of credit
+		// ids. It must stay on the primary key: idx_lrc_quarantine's
+		// quarantined = 0 prefix walks every never-quarantined credit.
+		{name: "recovery orphan candidates", class: "periodic", src: "code",
+			sql:  `SELECT id FROM ledger_request_credits` + orphanCandidatePredicateSQL(planPlaceholders(recoverLedgerBatchRows)),
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "recovery orphan quarantine", class: "periodic", src: "code",
+			sql: `
+UPDATE ledger_request_credits
+   SET quarantined = 1,
+       quarantine_reason = COALESCE(quarantine_reason, 'missing_request_log'),
+       updated_at_utc = ?` + orphanCandidatePredicateSQL(planPlaceholders(recoverLedgerBatchRows)),
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
 		// --- periodic: settlement run (settlement.go) ---
 		// TODO(#355 follow-up: unsettled-credit partial index): the two
 		// RunSettlement quarantine UPDATEs search idx_lrc_quarantine by
@@ -427,7 +441,7 @@ var planCoordinatorDynamicWriteAllow = map[string]string{
 	"card_payment_holds.go: `UPDATE card_hold_reasons SET paged_at_utc = ?, paged_provid #ab297a4b":            "by id list, the primary key",
 	"card_topup_limits.go: ` UPDATE card_topup_reservations SET status = ?, updated_at_ #4a5456f3":             "by checkout session or reservation id, both indexed",
 	"evidence_retention.go: `DELETE FROM `+table+` WHERE id = ?` #5dce793b":                                    "by id, the primary key, on fixed evidence tables",
-	"recovery.go: ` UPDATE ledger_request_credits SET quarantined = 1, quarant #c1e30351":                      "keyed by candidate credit ids (recoveryIDClause), the primary key",
+	"recovery.go: ` UPDATE ledger_request_credits SET quarantined = 1, quarant #c1e30351":                      "keyed by candidate credit ids (recoveryIDClause); the inventory entry \"recovery orphan quarantine\" pins the primary-key plan",
 	"relay_blind_outcome_migration.go: UPDATE sqlite_master SET sql = replace(sql, ?, ?) WHERE type #41284a7b": "one-time schema rewrite under writable_schema",
 	"routed_charge_rollup.go: `DELETE FROM `+tbl #f5b3bba8":                                                    "rollup rebuild clears its own fixed tables",
 	"seller_freeze.go: `UPDATE seller_accounts SET trust_level=CASE WHEN track='ope #9be71d43":                 "keyed by the seller account primary key",
@@ -510,4 +524,12 @@ func TestPlanPackageWritesFixture(t *testing.T) {
 	if len(got) != len(want) {
 		t.Errorf("found %d statements, want %d: %v", len(got), len(want), got)
 	}
+}
+
+// planPlaceholders returns n comma-separated placeholders, the shape of an
+// id-list clause (recoveryIDClause) at its production batch size: the
+// planner's choice between the primary key and a flag index depends on the
+// list length.
+func planPlaceholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }

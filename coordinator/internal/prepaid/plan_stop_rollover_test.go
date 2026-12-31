@@ -244,6 +244,7 @@ func TestPassInvoicePaidAfterStoppedCancelBeforeDBSync(t *testing.T) {
 	p := startPlan(t, billing.RenewalLockPlanPass)
 	*p.now = p.end.Add(time.Minute)
 	p.rollOver()
+	p.fake.invoices["in_x2"]["status"] = "open"
 	p.fake.failVoid = 1
 	if err := p.ban(billing.RenewalLockModePeriodEnd); !errors.Is(err, ErrStripeUpstream) {
 		t.Fatalf("ban: %v", err)
@@ -264,6 +265,32 @@ func TestPassInvoicePaidAfterStoppedCancelBeforeDBSync(t *testing.T) {
 	}
 	if paused, err := p.store.IsPassCheckoutPaused(ctx, "acct_x", *p.now); err != nil || paused {
 		t.Fatalf("expected 0 prior strikes: %v %v", paused, err)
+	}
+}
+
+// A released automatic Pass lock must not make a paid renewal look like a late
+// payment of an operator-stopped subscription.
+func TestReleasedAutomaticPassLockRenews(t *testing.T) {
+	ctx := context.Background()
+	p := startPlan(t, billing.RenewalLockPlanPass)
+	if _, err := p.store.LockPlanRenewal(ctx, "acct_x", billing.RenewalLockPlanPass, billing.RenewalLockSourceAutomatic, billing.RenewalLockModePeriodEnd, "sub_x", "auto", *p.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.store.UnlockPlanRenewal(ctx, "acct_x", billing.RenewalLockPlanPass, "cleared", *p.now); err != nil {
+		t.Fatal(err)
+	}
+	*p.now = p.end.Add(time.Minute)
+	p.rollOver()
+	p.fake.addInvoice("in_renew", "sub_x", "acct_x", "pi_renew", "subscription_cycle", "fp_x", 999, 1, p.end, p.next)
+	p.setCharge("in_renew")
+	if rec := postStripeEvent(t, p.Service, *p.now, "evt_renew", "invoice.paid", map[string]any{"id": "in_renew", "metadata": p.event()["metadata"]}); rec.Code != http.StatusOK {
+		t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+	}
+	if len(p.fake.refunds) != 0 {
+		t.Fatalf("expected renewal granted without refund, got refunds %v", p.fake.refunds)
+	}
+	if row, ok, err := p.store.GetPassSubscriptionByID(ctx, "sub_x"); err != nil || !ok || row.Status != "active" {
+		t.Fatalf("expected active subscription after renewal: %+v %v %v", row, ok, err)
 	}
 }
 

@@ -52,8 +52,11 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_account ON api_keys(account_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_account_key_id ON api_keys(account_id, key_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_account_kind_key_id ON api_keys(account_id, key_kind, key_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_account_external_active ON api_keys(account_id, external_id) WHERE external_id <> '' AND status <> 'revoked';
-CREATE INDEX IF NOT EXISTS idx_api_keys_account_kind_status ON api_keys(account_id, key_kind, status, created_at DESC, key_id DESC);
 CREATE INDEX IF NOT EXISTS idx_api_key_events_acct_type_created ON api_key_events(account_id, event_type, created_at);
+CREATE TRIGGER IF NOT EXISTS api_keys_key_kind_immutable
+BEFORE UPDATE OF key_kind ON api_keys
+WHEN NEW.key_kind <> OLD.key_kind
+BEGIN SELECT RAISE(ABORT, 'api_keys.key_kind is immutable'); END;
 `
 
 const resellerIdempotencyDDL = `
@@ -552,6 +555,9 @@ SELECT account_id, operation, idempotency_key, request_hash, response_status, re
 	rec.CreatedAt = decodeTime(created)
 	if expires != "" {
 		rec.ExpiresAt = decodeTime(expires)
+		if !rec.ExpiresAt.IsZero() && time.Now().UTC().After(rec.ExpiresAt) {
+			return storage.IdempotencyRecord{}, false, nil
+		}
 	}
 	return rec, true, nil
 }
@@ -559,6 +565,10 @@ SELECT account_id, operation, idempotency_key, request_hash, response_status, re
 // SaveResellerIdempotency stores an idempotent reseller operation response with
 // TTL and opportunistically prunes up to 100 expired rows per write.
 func (s *Store) SaveResellerIdempotency(ctx context.Context, rec storage.IdempotencyRecord) error {
+	if strings.Contains(rec.ResponseBodyJSON, `"api_key":`) || strings.Contains(rec.ResponseBodyJSON, `"api_key" :`) ||
+		strings.Contains(rec.ResponseBodyJSON, "mp_subkey1") || strings.Contains(rec.ResponseBodyJSON, "mp_prov1") {
+		return errors.New("storage: idempotency response must not contain unredacted api_key")
+	}
 	now := rec.CreatedAt
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -580,7 +590,7 @@ ON CONFLICT(account_id, operation, idempotency_key) DO UPDATE SET
 	response_body_json = excluded.response_body_json,
 	created_at = excluded.created_at,
 	expires_at = excluded.expires_at
- WHERE reseller_idempotency_keys.expires_at <> '' AND reseller_idempotency_keys.expires_at < ?`,
+ WHERE reseller_idempotency_keys.expires_at > '' AND reseller_idempotency_keys.expires_at < ?`,
 		rec.AccountID, rec.Operation, rec.IdempotencyKey, rec.RequestHash,
 		rec.ResponseStatus, rec.ResponseBodyJSON, nowStr, expiresStr, nowStr)
 	if err != nil {

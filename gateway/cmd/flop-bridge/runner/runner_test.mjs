@@ -101,7 +101,7 @@ test("executeRunnerInput fails closed without opening when the open fee cannot b
       chat: { messages: [{ role: "user", content: "hello" }] },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       sdk: {
@@ -142,7 +142,7 @@ test("executeRunnerInput refuses to open when balance cannot cover escrow, floor
       chat: { messages: [{ role: "user", content: "hello" }] },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       sdk: {
@@ -272,7 +272,7 @@ test("executeRunnerInput enforces balance floor and executes mock direct session
       },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       sdk: {
@@ -325,7 +325,7 @@ test("executeRunnerInput enforces balance floor and executes mock direct session
       },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       sdk: {
@@ -371,7 +371,7 @@ test("executeRunnerInput enforces balance floor and executes mock direct session
       chat: { messages: [{ role: "user", content: "hello" }] },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       sdk: {
@@ -734,7 +734,7 @@ test("executeRunnerInput halts failover and keeps channel metadata on post-turn 
       chat: { model: "qwen/qwen3-14b", messages: [{ role: "user", content: "hi" }] },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       runtimeFactory: async () =>
@@ -3387,6 +3387,7 @@ test("connectCompatibleFlopClient accepts wire-compatible 1014062 fallback, fail
     arityOverrides = {},
     omitMethod = null,
     hangConnect = false,
+    customPendingFactory = null,
     nextFeeMultiplier = 10n ** 18n,
   } = {}) => {
     const listeners = new Map();
@@ -3496,6 +3497,9 @@ test("connectCompatibleFlopClient accepts wire-compatible 1014062 fallback, fail
       ApiPromise: {
         create: (opts) => {
           createOptsSeen = opts;
+          if (typeof customPendingFactory === "function") {
+            return customPendingFactory(api, opts);
+          }
           if (hangConnect) {
             return new Promise(() => {});
           }
@@ -3562,7 +3566,14 @@ test("connectCompatibleFlopClient accepts wire-compatible 1014062 fallback, fail
   assert.ok(okWs.getCreateOpts().rpc?.hasStation?.checkHTLCStatus);
   assert.deepEqual(okWs.getCreateOpts().types, customTypes);
   assert.deepEqual(okWs.getCreateOpts().signedExtensions, customSignedExt);
+  // KeyringPair fallback ALSO installs a PolkadotJS Signer adapter on api.setSigner.
+  assert.equal(typeof okWs.getAttachedExternalSigner()?.signPayload, "function");
+  assert.equal(typeof okWs.getAttachedExternalSigner()?.signRaw, "function");
+  const rawSig = await okWs.getAttachedExternalSigner().signRaw({ data: "0xdeadbeef" });
+  assert.equal(rawSig.id, 1);
+  assert.match(rawSig.signature, /^0x[0-9a-f]{128}$/);
   wrapComputeChannelTx(clientWs.api, clientWs.signer);
+  assert.equal(okWs.listeners.get("decorated").size, 2);
   await clientWs.api.tx.computeChannel.openChannelWithOffer("offer").signAndSend(clientWs.signer);
   assert.equal(okWs.submittedExtrinsics.length, 1);
   assert.equal(okWs.submittedExtrinsics[0].account, keypair);
@@ -3570,8 +3581,11 @@ test("connectCompatibleFlopClient accepts wire-compatible 1014062 fallback, fail
   assert.equal(okWs.getApiDisconnected(), 0);
   await clientWs.disconnect();
   assert.equal(okWs.getApiDisconnected(), 1);
+  // Both connectCompatibleFlopClient's guard and wrapComputeChannelTx's re-wrap listener detach on disconnect.
+  assert.equal(okWs.listeners.get("decorated").size, 0);
 
-  // External wallet signer ({ address, signer }) registers via api.setSigner(pair.signer) on fallback.
+  // External wallet signer ({ address, signer }) registers via api.setSigner(pair.signer) on fallback,
+  // while missing/uninitialized external signer, locked KeyringPair, or missing sign() fails closed (SIGNER_UNAVAILABLE).
   const extEnv = makeFallbackEnv();
   const extWalletSigner = { signPayload: async () => ({ id: 1, signature: "0x00" }) };
   const extClient = await connectCompatibleFlopClient(
@@ -3584,6 +3598,29 @@ test("connectCompatibleFlopClient accepts wire-compatible 1014062 fallback, fail
   assert.equal(extEnv.getAttachedExternalSigner(), extWalletSigner);
   assert.equal(extClient.address, "5Ext");
   await extClient.disconnect();
+
+  for (const badSigner of [
+    null,
+    { address: "" },
+    { address: "5NoSign" },
+    { address: "5Locked", isLocked: true, sign: () => new Uint8Array(64) },
+    { address: "5LazyExt", signer: undefined },
+    { address: "5BadExt", signer: {} },
+  ]) {
+    const badSignerEnv = makeFallbackEnv();
+    await assert.rejects(
+      () =>
+        connectCompatibleFlopClient(
+          badSignerEnv.sdk,
+          "wss://testnet.flop.network",
+          badSigner,
+          { expectedGenesisHash: GENESIS },
+          { polkadotApi: badSignerEnv.polkadotApi },
+        ),
+      (err) => err?.code === "SIGNER_UNAVAILABLE",
+    );
+    assert.equal(badSignerEnv.getApiDisconnected(), 1);
+  }
 
   // HttpProvider resolves directly from @polkadot/api OR falls back to @polkadot/rpc-provider if omitted,
   // and runner/package-lock.json pins both @polkadot/api and @polkadot/rpc-provider.
@@ -3603,7 +3640,7 @@ test("connectCompatibleFlopClient accepts wire-compatible 1014062 fallback, fail
   const clientHttp = await connectCompatibleFlopClient(
     msgOnlySdk,
     "https://rpc.flop.example.invalid",
-    { address: "5Addr" },
+    keypair,
     { expectedGenesisHash: GENESIS },
     {
       polkadotApi: { ApiPromise: okHttp.polkadotApi.ApiPromise, WsProvider: okHttp.polkadotApi.WsProvider },
@@ -3638,7 +3675,7 @@ test("connectCompatibleFlopClient accepts wire-compatible 1014062 fallback, fail
       chat: { messages: [{ role: "user", content: "ping" }] },
     },
     {
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       keyring: { Keyring: class {} },
       utilCrypto: { cryptoWaitReady: async () => true },
       polkadotApi: runnerEnv.polkadotApi,
@@ -3660,7 +3697,7 @@ test("connectCompatibleFlopClient accepts wire-compatible 1014062 fallback, fail
   await withTmp(async (journalDir) => {
     const poolEnv = makeFallbackEnv();
     const worker = createPoolWorker({
-      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY" },
+      signer: { address: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", sign: () => new Uint8Array(64) },
       polkadotApi: poolEnv.polkadotApi,
       sdk: {
         ...poolEnv.sdk,
@@ -3836,7 +3873,7 @@ test("connectCompatibleFlopClient accepts wire-compatible 1014062 fallback, fail
   const opaqueGuarded = await connectCompatibleFlopClient(
     { FlopClient: OpaqueFlopClient },
     "wss://testnet.flop.network",
-    { address: "5Addr" },
+    keypair,
     { expectedGenesisHash: GENESIS },
     { polkadotApi: privateTrapFallbackEnv.polkadotApi },
   );
@@ -3848,20 +3885,53 @@ test("connectCompatibleFlopClient accepts wire-compatible 1014062 fallback, fail
   assert.equal(privateTrapFallbackEnv.getApiDisconnected(), 0);
   await opaqueGuarded.disconnect();
 
-  // 6) Connect timeout disconnects provider cleanly, and non-RUNTIME_INCOMPATIBLE errors do not fall back.
-  const hung = makeFallbackEnv({ hangConnect: true });
+  // 6) Connect timeout disconnects provider cleanly (including late resolve OR late reject after timeout),
+  // and non-RUNTIME_INCOMPATIBLE errors do not fall back.
+  let resolveLateApi;
+  const lateResolveEnv = makeFallbackEnv({
+    customPendingFactory: () =>
+      new Promise((resolve) => {
+        resolveLateApi = resolve;
+      }),
+  });
   await assert.rejects(
     () =>
       connectCompatibleFlopClient(
-        hung.sdk,
+        lateResolveEnv.sdk,
         "wss://testnet.flop.network",
-        { address: "5Addr" },
+        keypair,
         { expectedGenesisHash: GENESIS },
-        { polkadotApi: hung.polkadotApi, connectTimeoutMs: 25 },
+        { polkadotApi: lateResolveEnv.polkadotApi, connectTimeoutMs: 25 },
       ),
     /timed out/,
   );
-  assert.equal(hung.getProviderDisconnected(), 1);
+  assert.equal(lateResolveEnv.getProviderDisconnected(), 1);
+  resolveLateApi(lateResolveEnv.api);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(lateResolveEnv.getApiDisconnected(), 1);
+
+  let rejectLateApi;
+  const lateRejectEnv = makeFallbackEnv({
+    customPendingFactory: () =>
+      new Promise((_, reject) => {
+        rejectLateApi = reject;
+      }),
+  });
+  await assert.rejects(
+    () =>
+      connectCompatibleFlopClient(
+        lateRejectEnv.sdk,
+        "wss://testnet.flop.network",
+        keypair,
+        { expectedGenesisHash: GENESIS },
+        { polkadotApi: lateRejectEnv.polkadotApi, connectTimeoutMs: 25 },
+      ),
+    /timed out/,
+  );
+  assert.equal(lateRejectEnv.getProviderDisconnected(), 1);
+  rejectLateApi(new Error("late socket failure"));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(lateRejectEnv.getProviderDisconnected(), 2);
 
   const nonCompatSdk = {
     FlopClient: {

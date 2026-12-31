@@ -58,13 +58,19 @@ const SHORT_ERA_MAX_LAG = 6n;
 const MID_ERA_MAX_LAG = 12n;
 const FINALITY_LAG_THRESHOLD = 24n;
 const BATCH_METHODS = new Set(["forceBatch", "batch", "batchAll"]);
-const wrappedApis = new WeakSet();
+const wrappedApiDecoratedHandlers = new WeakMap();
 const WRAPPED_TX_CALL = Symbol("flopBridgeWrappedTxCall");
 
 const COMPAT_CONNECT_TIMEOUT_MS = 15_000;
+const COMPAT_DISCONNECT_TIMEOUT_MS = 2_000;
 const COMPAT_SPEC_NAME = "flop-testnet";
 const COMPAT_TRANSACTION_VERSION = 2;
 const COMPAT_EXTRINSIC_VERSION = 4;
+// Maintenance note: @flop-labs/sdk@0.19.1 qualifies flop-testnet up to specVersion 1014058,
+// whereas flop-testnet enacted 1014062 in the same 1.14.x runtime train (transactionVersion 2,
+// extrinsicVersion 4, identical pallet_compute_channel call signatures). COMPAT_MAX_SPEC_VERSION
+// caps automatic wire-compatible admission to the 1014058..1014150 1.14.x patch window and fails
+// closed outside it; re-verify arities and bump @flop-labs/sdk when the 1.15.x train lands.
 const COMPAT_MIN_SPEC_VERSION = 1_014_058;
 const COMPAT_MAX_SPEC_VERSION = 1_014_150;
 const COMPAT_COMPUTE_CHANNEL_ARITY = Object.freeze({
@@ -197,6 +203,91 @@ async function resolveRpcProviderCtor(polkadotApi, kind, deps) {
   throw new Error(`missing ${prop} in @polkadot/api and @polkadot/rpc-provider`);
 }
 
+function makeSignerUnavailableError(message) {
+  const err = new Error(message);
+  err.code = "SIGNER_UNAVAILABLE";
+  return err;
+}
+
+function attachFallbackSigner(api, pair) {
+  if (!pair || typeof pair !== "object" || typeof pair.address !== "string" || pair.address.trim() === "") {
+    throw makeSignerUnavailableError("FLOP fallback client requires a signer with a non-empty SS58 address");
+  }
+  if ("signer" in pair) {
+    const extSigner = pair.signer;
+    if (
+      !extSigner ||
+      typeof extSigner !== "object" ||
+      (typeof extSigner.signPayload !== "function" && typeof extSigner.signRaw !== "function")
+    ) {
+      throw makeSignerUnavailableError(
+        "FLOP external wallet signer must provide an initialized signer with signPayload or signRaw",
+      );
+    }
+    if (typeof api?.setSigner !== "function") {
+      throw makeSignerUnavailableError("FLOP fallback API does not support api.setSigner for external signer");
+    }
+    api.setSigner(extSigner);
+    return;
+  }
+  if (typeof pair.sign !== "function") {
+    throw makeSignerUnavailableError("FLOP fallback keypair must implement sign()");
+  }
+  if (pair.isLocked === true) {
+    throw makeSignerUnavailableError("FLOP fallback keypair is locked");
+  }
+  if (typeof api?.setSigner === "function") {
+    let payloadId = 0;
+    api.setSigner({
+      signPayload: async (payload) => {
+        if (typeof api?.registry?.createType !== "function") {
+          throw makeSignerUnavailableError("FLOP fallback API registry cannot construct ExtrinsicPayload");
+        }
+        const extrinsicPayload = api.registry.createType("ExtrinsicPayload", payload, {
+          version: payload.version,
+        });
+        const { signature } = extrinsicPayload.sign(pair);
+        payloadId += 1;
+        return { id: payloadId, signature };
+      },
+      signRaw: async (raw) => {
+        const dataHex = String(raw?.data ?? "");
+        const bytes = dataHex.startsWith("0x") ? hexToU8a(dataHex) : new TextEncoder().encode(dataHex);
+        const sig = pair.sign(bytes, { withType: true });
+        payloadId += 1;
+        return { id: payloadId, signature: typeof sig === "string" ? sig : u8aToHex(sig) };
+      },
+    });
+  }
+}
+
+async function boundedDisconnect(target, timeoutMs = COMPAT_DISCONNECT_TIMEOUT_MS) {
+  if (typeof target?.disconnect !== "function") return;
+  let timer;
+  try {
+    await Promise.race([
+      Promise.resolve(target.disconnect()),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, Math.max(1, timeoutMs));
+      }),
+    ]);
+  } catch {
+    // Ignore teardown errors during fail-closed disconnect.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function detachRewrapListener(rawApi, offFn) {
+  const rewrapHandler = wrappedApiDecoratedHandlers.get(rawApi);
+  if (rewrapHandler) {
+    wrappedApiDecoratedHandlers.delete(rawApi);
+    if (offFn) {
+      offFn("decorated", rewrapHandler);
+    }
+  }
+}
+
 function wrapGuardedFlopClient(rawApi, tearDown, createOpts, incompatibleErr = null, pair = undefined) {
   let runtimeError = null;
   let disconnectPromise = null;
@@ -213,6 +304,7 @@ function wrapGuardedFlopClient(rawApi, tearDown, createOpts, incompatibleErr = n
       if (onDecorated && offFn) {
         offFn("decorated", onDecorated);
       }
+      detachRewrapListener(rawApi, offFn);
       disconnectPromise = Promise.resolve().then(() => tearDown());
     }
     return disconnectPromise;
@@ -324,46 +416,57 @@ export async function connectCompatibleFlopClient(sdk, rpc, pair, createOpts, de
   }
 
   const timeoutMs = Math.max(1, Number(deps.connectTimeoutMs ?? COMPAT_CONNECT_TIMEOUT_MS));
+  const teardownBudgetMs = Math.min(timeoutMs, COMPAT_DISCONNECT_TIMEOUT_MS);
   let expired = false;
   let timer;
   let pending;
   try {
-    pending = polkadotApi.ApiPromise.create({
-      provider,
-      noInitWarn: true,
-      throwOnConnect: true,
-      rpc: createOpts?.rpc ? { ...FLOP_CUSTOM_RPC, ...createOpts.rpc } : FLOP_CUSTOM_RPC,
-      ...(createOpts?.types ? { types: createOpts.types } : {}),
-      ...(createOpts?.typesBundle ? { typesBundle: createOpts.typesBundle } : {}),
-      ...(createOpts?.signedExtensions ? { signedExtensions: createOpts.signedExtensions } : {}),
-    });
+    pending = Promise.resolve(
+      polkadotApi.ApiPromise.create({
+        provider,
+        noInitWarn: true,
+        throwOnConnect: true,
+        rpc: createOpts?.rpc ? { ...FLOP_CUSTOM_RPC, ...createOpts.rpc } : FLOP_CUSTOM_RPC,
+        ...(createOpts?.types ? { types: createOpts.types } : {}),
+        ...(createOpts?.typesBundle ? { typesBundle: createOpts.typesBundle } : {}),
+        ...(createOpts?.signedExtensions ? { signedExtensions: createOpts.signedExtensions } : {}),
+      }),
+    );
   } catch (syncErr) {
-    await Promise.resolve(provider?.disconnect?.()).catch(() => {});
+    await boundedDisconnect(provider, teardownBudgetMs);
     throw syncErr;
   }
-  void Promise.resolve(pending).then(
-    (lateApi) => {
+  const guardedPending = pending.then(
+    async (resolvedApi) => {
       if (expired) {
-        void Promise.resolve(lateApi?.disconnect?.()).catch(() => {});
+        await boundedDisconnect(resolvedApi, teardownBudgetMs);
+        await boundedDisconnect(provider, teardownBudgetMs);
       }
+      return resolvedApi;
     },
-    () => {},
+    async (lateErr) => {
+      if (expired) {
+        await boundedDisconnect(provider, teardownBudgetMs);
+        return undefined;
+      }
+      throw lateErr;
+    },
   );
 
   let api;
   try {
     api = await Promise.race([
-      pending,
+      guardedPending,
       new Promise((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`FLOP RPC connection timed out after ${timeoutMs}ms`)),
-          timeoutMs,
-        );
+        timer = setTimeout(() => {
+          expired = true;
+          reject(new Error(`FLOP RPC connection timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
       }),
     ]);
   } catch (connectErr) {
     expired = true;
-    await Promise.resolve(provider?.disconnect?.()).catch(() => {});
+    await boundedDisconnect(provider, teardownBudgetMs);
     throw connectErr;
   } finally {
     clearTimeout(timer);
@@ -371,14 +474,12 @@ export async function connectCompatibleFlopClient(sdk, rpc, pair, createOpts, de
 
   try {
     assertCompatibleFlopRuntime(api, createOpts, sdkErr);
-    if (pair && typeof pair === "object" && "signer" in pair && pair.signer && typeof api?.setSigner === "function") {
-      api.setSigner(pair.signer);
-    }
+    attachFallbackSigner(api, pair);
   } catch (verifyErr) {
     if (typeof api?.disconnect === "function") {
-      await Promise.resolve(api.disconnect()).catch(() => {});
+      await boundedDisconnect(api, teardownBudgetMs);
     } else {
-      await Promise.resolve(provider?.disconnect?.()).catch(() => {});
+      await boundedDisconnect(provider, teardownBudgetMs);
     }
     throw verifyErr;
   }
@@ -675,12 +776,15 @@ export function wrapComputeChannelTx(api, signer) {
     });
     wrappedAny = true;
   }
-  if (wrappedAny && !wrappedApis.has(api)) {
-    wrappedApis.add(api);
+  if (wrappedAny && !wrappedApiDecoratedHandlers.has(api)) {
     if (typeof api?.on === "function") {
-      api.on("decorated", () => {
+      const rewrapHandler = () => {
         wrapComputeChannelTx(api, signer);
-      });
+      };
+      wrappedApiDecoratedHandlers.set(api, rewrapHandler);
+      api.on("decorated", rewrapHandler);
+    } else {
+      wrappedApiDecoratedHandlers.set(api, null);
     }
   }
 }

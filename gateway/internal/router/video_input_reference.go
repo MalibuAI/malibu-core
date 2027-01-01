@@ -327,7 +327,7 @@ func (s *Server) anyVideoInputReferenceEnabled() bool {
 
 func (s *Server) anyVideoInputReferenceEnabledForAccount(accountID string) bool {
 	for _, m := range s.videoModels() {
-		if m.AllowsAccount(accountID) && s.videoInputReferenceEnabled(m) && !s.videoStartFrameBlocked(m) {
+		if m.AllowsAccount(accountID) && s.videoInputReferenceEnabled(m) {
 			return true
 		}
 	}

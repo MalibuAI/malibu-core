@@ -137,16 +137,20 @@ func resolveMeasuredVideoRelayBinding(cfg config.RouterBackendConfig, liveBaseMo
 
 	videoOrigins := make(map[string]struct{})
 	videoKeysByOrigin := make(map[string]map[string]struct{})
-	addVideoLeg := func(rawURL, key string) {
-		if strings.TrimSpace(rawURL) == "" {
+	addVideoLeg := func(rawURL, key string) error {
+		trimmedRaw := strings.TrimSpace(rawURL)
+		if trimmedRaw == "" {
 			rawURL, key = cfg.BaseURL, cfg.APIKey
+			trimmedRaw = strings.TrimSpace(rawURL)
+		} else if _, oerr := urlOriginString(trimmedRaw); oerr != nil {
+			return fmt.Errorf("dynamic video_relay_routes cannot resolve relay origin: static video model has invalid base_url: %w", oerr)
 		}
 		if !isStrictRelayPathURL(rawURL) {
-			return
+			return nil
 		}
 		o, oerr := urlOriginString(rawURL)
 		if oerr != nil {
-			return
+			return nil
 		}
 		videoOrigins[o] = struct{}{}
 		if trimmedKey := strings.TrimSpace(key); trimmedKey != "" {
@@ -155,9 +159,12 @@ func resolveMeasuredVideoRelayBinding(cfg config.RouterBackendConfig, liveBaseMo
 			}
 			videoKeysByOrigin[o][trimmedKey] = struct{}{}
 		}
+		return nil
 	}
 	for _, vm := range cfg.VideoModels {
-		addVideoLeg(vm.BaseURL, vm.APIKey)
+		if aerr := addVideoLeg(vm.BaseURL, vm.APIKey); aerr != nil {
+			return "", "", aerr
+		}
 	}
 
 	var fallbackOrigin, fallbackKey string
@@ -558,8 +565,16 @@ func (m *routerBackendManager) recordRetainedVideoMetadataLocked(merged []config
 		if strings.TrimSpace(base) == "" {
 			base, key = m.cfg.BaseURL, m.cfg.APIKey
 		}
+		// Keys come strictly from boot-time measured config/env (never signed
+		// policy bytes) and ValidateRouterBackendVideoModels enforces a single
+		// api_key per normalized base (SPEC-006-R033 item 10). Keep an existing
+		// retained key for a base untouched so in-flight jobs never rebind.
 		if normBase := config.NormalizeVideoBaseURL(base); normBase != "" && strings.TrimSpace(key) != "" {
-			nextKeys[normBase] = retainedVideoKeyEntry{apiKey: key}
+			if prevEntry, exists := nextKeys[normBase]; exists && prevEntry.apiKey != "" {
+				nextKeys[normBase] = retainedVideoKeyEntry{apiKey: prevEntry.apiKey}
+			} else {
+				nextKeys[normBase] = retainedVideoKeyEntry{apiKey: key}
+			}
 		}
 		if vm.ID != "" {
 			nextTTLs[vm.ID] = retainedVideoTTLEntry{ttl: vm.ContentTTLSeconds}

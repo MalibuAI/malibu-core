@@ -1526,6 +1526,7 @@ func TestJournalMirrorCapIgnoresSegmentsToDelete(t *testing.T) {
 	p.effect(journal.EffectSettle)
 	converge(t, f) // the mirror has the seals before the primary prunes
 	p.prune()
+	p.effect(journal.EffectSettle) // copied while the stale segments are still there
 	served := p.served()
 	var listed int
 	for _, b := range served {
@@ -2483,5 +2484,92 @@ func TestJournalMirrorFreshSegmentChecksIdentity(t *testing.T) {
 	}
 	if n := len(mirrorSegments(t, mirror)); n != before {
 		t.Fatalf("stale primary's new segment written: %d -> %d (%+v)", before, n, f.Status())
+	}
+}
+
+// On the deletion path too, a "closed" value other than planned_promote
+// waives nothing: segments with unsealed effects the primary lost are
+// archived.
+func TestJournalMirrorUnknownClosedValueOnDeletionPath(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	for i := 0; i < 4; i++ {
+		p.effect(journal.EffectSettle)
+	}
+	f := p.follower(mirror)
+	converge(t, f)
+	_ = f.Close()
+	want := unsealedKeys(t, mirror)
+	src, _, _ := replica.ReadJournalMirrorSource(mirror)
+	src.Closed = "later_reason"
+	src.ClosedSegments = sortedKeys(mirrorSegments(t, mirror))
+	b, _ := json.Marshal(src)
+	if err := os.WriteFile(filepath.Join(mirror, replica.JournalMirrorSourceFile), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Same generation; the primary's journal is emptied and goes on.
+	if err := p.journal().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(p.dir); err != nil {
+		t.Fatal(err)
+	}
+	p.open()
+	f = p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	for round := 0; round < 2; round++ {
+		p.effect(journal.EffectRoutedDispatch)
+		for i := 0; i < 3; i++ {
+			_, _ = f.Pass(context.Background())
+		}
+	}
+	archives, _ := filepath.Glob(mirror + ".*")
+	if len(archives) != 1 {
+		t.Fatalf("archives %v, want one", archives)
+	}
+	got := map[string]bool{}
+	for _, k := range unsealedKeys(t, archives[0]) {
+		got[k] = true
+	}
+	for _, k := range want {
+		if !got[k] {
+			t.Fatalf("unsealed %s lost", k)
+		}
+	}
+}
+
+// A promote's final pull on a mirror whose archive is blocked writes
+// nothing and archives nothing: the frozen mirror stays whole.
+func TestJournalMirrorFinalPullOnBlockedMirror(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	p.effect(journal.EffectSettle)
+	f := p.follower(mirror)
+	converge(t, f)
+	_ = f.Close()
+	src, _, _ := replica.ReadJournalMirrorSource(mirror)
+	src.DeleteBlocked = true
+	b, _ := json.Marshal(src)
+	if err := os.WriteFile(filepath.Join(mirror, replica.JournalMirrorSourceFile), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := mirrorSegments(t, mirror)
+	p.effect(journal.EffectSettle)
+	f = p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	if _, err := f.FinalPull(context.Background()); err == nil {
+		t.Fatal("final pull on a blocked mirror succeeded")
+	}
+	if a, _ := filepath.Glob(mirror + ".*"); len(a) != 0 {
+		t.Fatalf("final pull archived: %v", a)
+	}
+	after := mirrorSegments(t, mirror)
+	if len(after) != len(before) {
+		t.Fatalf("segments %d -> %d", len(before), len(after))
+	}
+	for name, b := range before {
+		if !bytes.Equal(after[name], b) {
+			t.Fatalf("final pull wrote into %s", name)
+		}
 	}
 }

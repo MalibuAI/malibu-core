@@ -1181,7 +1181,7 @@ func (f *JournalFollower) rotateLocked(reason string) error {
 		}
 		f.opened = false
 		// Nothing describes the archived directory any more.
-		f.local, f.foreign, f.deleteBlocked = map[string]int64{}, false, false
+		f.local, f.foreign, f.deleteBlocked, f.heldAt = map[string]int64{}, false, false, nil
 		f.haveSrc, f.src = false, JournalMirrorSource{}
 		f.pullError("write")
 		return fmt.Errorf("%w: %w", errJournalWrite, err)

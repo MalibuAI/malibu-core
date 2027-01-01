@@ -411,6 +411,10 @@ type evidenceRetentionRuntime struct {
 	rollup *LedgerRollupOptions
 	// mirrorWatermark gates the rollup on the stats billing mirror.
 	mirrorWatermark LedgerRollupMirrorWatermark
+	// finality holds the SPEC-022 R-15.12 finality retention settings; the
+	// nightly job runs it after the rollup. finalityLogf logs its runs.
+	finality     *FinalityRetentionOptions
+	finalityLogf func(FinalityRetentionReport, error)
 }
 
 // SetLedgerRollupOptions installs the effective ledger rollup settings. The
@@ -2953,7 +2957,7 @@ func waitWhileRetentionBusy(ctx context.Context, interval time.Duration, run fun
 
 // StartEvidenceRetention runs retention daily at 03:00 UTC, away from the
 // 00:00 nightly reconcile and the Monday 00:00 weekly settlement, and then
-// the ledger rollup. It reads the installed options on each tick and skips
+// the ledger rollup and the finality retention (SPEC-022 R-15.12). It reads the installed options on each tick and skips
 // whichever is disabled.
 func (s *Store) StartEvidenceRetention(ctx context.Context, logf func(EvidenceRetentionReport, error), rollupLogf ...func(LedgerRollupReport, error)) {
 	go func() {
@@ -3003,6 +3007,24 @@ func (s *Store) StartEvidenceRetention(ctx context.Context, logf func(EvidenceRe
 					}
 				}
 			}
+			s.runNightlyFinalityRetention(ctx, s.finalityRetentionLogger())
 		}
 	}()
+}
+
+// SetFinalityRetentionLogger installs the nightly finality retention log
+// callback (nil: the plain log line).
+func (s *Store) SetFinalityRetentionLogger(f func(FinalityRetentionReport, error)) {
+	if s == nil {
+		return
+	}
+	s.evidenceRetention.mu.Lock()
+	defer s.evidenceRetention.mu.Unlock()
+	s.evidenceRetention.finalityLogf = f
+}
+
+func (s *Store) finalityRetentionLogger() func(FinalityRetentionReport, error) {
+	s.evidenceRetention.mu.Lock()
+	defer s.evidenceRetention.mu.Unlock()
+	return s.evidenceRetention.finalityLogf
 }

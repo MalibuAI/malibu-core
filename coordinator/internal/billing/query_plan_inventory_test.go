@@ -433,6 +433,18 @@ DELETE FROM settlement_route_snapshot_journal
 		{name: "ledger rollup abandoned card-funded request", class: "periodic", src: "ledger_rollup_abandoned.go",
 			srcText: "`SELECT COUNT(*) FROM card_funded_request_credits WHERE request_credit_id IN (`+ph+`)`",
 			sql:     `SELECT COUNT(*) FROM card_funded_request_credits WHERE request_credit_id IN (?, ?)`, want: []string{"INTEGER PRIMARY KEY"}},
+		// SPEC-022 R-15.12 finality retention: the rowid walk reads outside
+		// any write lock; each delete is a primary-key lookup.
+		{name: "finality retention walk", class: "periodic", sql: finalityRetentionWalkSQL,
+			want: []string{"f USING INTEGER PRIMARY KEY (rowid>?)", "a USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "finality retention delete", class: "periodic", sql: finalityRetentionDeleteSQL,
+			want: []string{"sqlite_autoindex_settlement_evidence_archived_finality_1 (account_scope_hash=? AND request_id=?)", "SEARCH a USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "finality retention mark", class: "periodic", sql: finalityRetentionMarkSQL},
+		{name: "finality retention max rowid", class: "periodic", src: "finality_retention.go",
+			sql: `SELECT MAX(rowid) FROM settlement_evidence_archived_finality`},
+		{name: "finality retention pending archive", class: "periodic", src: "finality_retention.go",
+			sql:  `SELECT id, file_name, status, sha256, size_bytes, row_count, row_counts_json, cutoff_utc, walk_from_rowid, created_at_utc FROM settlement_finality_archives WHERE status IN ('exported', 'verified') ORDER BY id LIMIT 1`,
+			want: []string{"idx_sfa_status"}},
 		{name: "routed charge rollup walk", class: "periodic", src: "routed_charge_rollup.go",
 			sql:  `SELECT charge_id, substr(charged_at, 1, 13), substr(charged_at, 1, 10), account_id, COALESCE(NULLIF(normalized_model, ''), model), funding, unlimited_applied, prompt_tokens, cached_prompt_tokens, completion_tokens, gross_credits FROM routed_billing_charges WHERE charge_id > ? AND charge_id <= ? ORDER BY charge_id LIMIT ?`,
 			want: []string{"INTEGER PRIMARY KEY"}},

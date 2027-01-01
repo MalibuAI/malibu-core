@@ -135,7 +135,13 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // tools and specs assume a ready payout's credits are hot until it is paid.
 // Recorded in the transaction that rolls up the first such request; the
 // later P1.5 stages record the same contract on their first delete.
-const billingCompatContract = billingCompatContractP15Retention
+// 23 = SPEC-022 R-15.12 finality retention: frozen settlement finality rows
+// are exported to a verified archive and deleted once older than
+// billing.finality_retention.retention_days. A contract-22 binary's specs and
+// tools treat those rows as permanent and would recreate the unconditional
+// no-delete trigger only on a fresh table. Recorded in the transaction that
+// deletes the first row.
+const billingCompatContract = billingCompatContractFinalityRetention
 
 // billingCompatContractP15Retention is contract 22 (Epic #355 P1.5
 // retention stages; SPEC-022 R-15.11a first).

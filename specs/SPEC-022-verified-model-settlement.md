@@ -1,11 +1,27 @@
 # SPEC-022 - Verified model settlement
 
-Version: v0.4.27
+Version: v0.4.28
 Status: Draft, lock-ready after round-4 closure
 Date drafted: 2026-06-30
 Depends on: SPEC-001, SPEC-002, SPEC-005, SPEC-006, SPEC-008, SPEC-010, SPEC-011, SPEC-015, SPEC-016, SPEC-042, SPEC-046, SPEC-047
 
 ## Change log
+
+### v0.4.28 (2027-01-01)
+
+R-15.6 (amended) and R-15.12 (new): finality retention, off by default
+(`billing.finality_retention.enabled`). A frozen finality row in
+`settlement_evidence_archived_finality` is no longer permanent. Once it is
+older than `retention_days` (default 90, never below the larger of 35 days,
+`storage.request_log_retention_days` plus 8 days, and the gateway hold
+horizon), it is exported to a verified archive
+(`settlement-finality-archive-v1`) and then deleted. A per-evidence-archive
+marker and a global `finality_pruned_before_utc` horizon record what left.
+The no-delete trigger now refuses every delete except that of a marked row
+older than the horizon. Past the window, a finality lookup for such a request
+answers not found, as a bound lookup already did once its `request_log` rows
+were pruned. The first deletion records billing compat contract 23.
+Tombstones are unchanged: they still leave only with their credit (R-15.11).
 
 ### v0.4.27 (2027-01-01)
 
@@ -2650,7 +2666,12 @@ Readers MUST degrade gracefully on archived requests:
   keyed by account scope hash and request id) only if every hot row still
   equals its archived copy. A finality lookup for an archived request returns
   that stored finality, so a buyer reservation still held at the gateway
-  settles exactly as it would have before deletion. A receipt lookup for a
+  settles exactly as it would have before deletion. (v0.4.28) The stored row
+  is kept for the finality retention window of R-15.12 and may then be
+  exported and deleted. Past the window, the lookup for that request answers
+  not found. A bound lookup (one that names the reservation's internal request
+  and time) already answers not found once the request's `request_log` rows
+  are pruned, and the window always ends well after that. A receipt lookup for a
   fully archived request returns not found; the archive is the authority for
   its receipt.
 
@@ -2910,6 +2931,74 @@ or the retention watermark.
 R-15.2 and R-15.4 apply to the outbox and journal rows that still exist: a
 row already pruned under items 1 or 2 is neither a reason to keep a request
 hot nor a mismatch at deletion.
+
+R-15.12. (v0.4.28) Finality retention. Nothing else removes the frozen
+finality rows of R-15.6, so they grow with every archived request. When
+`billing.finality_retention.enabled` is true (default false,
+SIGHUP-reloadable), a nightly stage runs after the ledger rollup, under the
+same single-flight lock and write pacing (R-15.5), and moves old rows out:
+
+1. Window. A row may leave once it was archived more than `retention_days`
+   ago (default 90). The window MUST be at least the largest of 35 days,
+   `storage.request_log_retention_days` plus 8 days (a week plus a day of
+   lookup skew), and `gateway_hold_horizon_hours` (default 48) in whole days.
+   The gateway hold horizon MUST be at least the gateway's
+   `quotas.reservation_max_age_hours` plus
+   `quotas.stale_settlement_hold_grace_hours`. Configuration below the floor
+   is refused at load, and the code refuses to run below it
+   (`refused_below_floor`).
+2. Export. The stage walks the table in rowid order from a persisted cursor
+   and writes each row that is older than the window, and whose evidence
+   archive is `deleted`, to a verified archive
+   (`settlement-finality-archive-v1`, one group per row, in the retention
+   archive directory; the free-space floor applies). The walk stops at the
+   first younger row, at a row whose evidence archive is still pending, and
+   before the table's highest rowid. It passes, and keeps for good, a row
+   whose evidence archive failed or is missing, or whose time is unreadable.
+   The archive record and the cursor commit together. After a schema change
+   (such as a VACUUM, which may renumber rowids), the cursor starts again
+   from 0.
+3. Verify. The file is re-read against its manifest (checksum, size, counts,
+   every line). When `billing.retention.offhost_verify_command` is set, it
+   MUST pass first. A failed file deletes nothing, and its rows are exported
+   again.
+4. Mark. One transaction records a per-evidence-archive marker
+   (`settlement_finality_archive_marks`, append-only, with the file's
+   SHA-256) for each evidence archive in the file. It also raises the global
+   `finality_pruned_before_utc` horizon (which only moves forward) to the
+   file's cutoff.
+5. Prune. The stage streams the verified file and deletes each row by its
+   primary key in short transactions. A row is deleted only when every column
+   still equals its archived copy, it is older than the lower of the file's
+   cutoff and the current window, its evidence archive is still `deleted`,
+   and it is not the table's highest rowid.
+
+The no-delete trigger on `settlement_evidence_archived_finality` refuses any
+delete of a row whose evidence archive has no marker or that was archived at
+or after the horizon. Only step 5 deletes, and only rows of a verified file.
+So no row leaves the table unless it is in a verified archive. The
+archive is the authority for a pruned row's finality.
+`coordinator-cli settlement-finality-archive verify` checks a file alone.
+
+A deleted row changes no money answer. No payable, settlement, payout,
+earnings or reconcile reader reads this table. A frozen row answers only a
+gateway hold still waiting for the request's finality. Such a hold is gone
+long before the window ends. If one were not, the lookup answers not found.
+The gateway then sends the hold to operator review and, after its stale
+grace, ends it without a debit. The failure mode is an undercharged buyer,
+never a double payment. The rejection-only sibling check of R-8.6 reads the
+table only together with `request_log`, so its answer does not change.
+Evidence retention never writes a pruned request's row again (the row is
+written only with the deletion of hot evidence). Tombstones are not touched
+(R-15.11).
+
+The first deleting transaction records billing compat contract 23, so a
+release from before this one refuses the database from then on. Until then
+the switch can be turned on and off and the release rolled back. Turning it
+off stops a run at its next transaction. A stopped or refused run resumes the
+same archive. The run report counts archives written and pruned, rows exported,
+kept, pruned, and kept by the delete re-check. It also gives the cursor, the
+floor, and the horizon.
 
 ### R-16. Compute-integrity earnings hold (SPEC-022-R016)
 

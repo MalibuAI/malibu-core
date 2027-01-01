@@ -285,8 +285,9 @@ mirror keep working on archived requests:
   only.
 - A settlement-finality lookup for an archived request returns the finality
   stored when it was deleted (`settlement_evidence_archived_finality`), so a
-  reservation the gateway still holds can settle. A receipt lookup returns
-  not found.
+  reservation the gateway still holds can settle. With finality retention on
+  (§8b), that row leaves after its window and the lookup then answers not
+  found. A receipt lookup returns not found.
 
 ## 4. Reclaiming space: auto_vacuum
 
@@ -404,9 +405,12 @@ restore into a scratch copy of the database, never into the live one.
   nightly reconcile, so it refuses the database from that commit on. Until
   the first such deletion (the first nightly run after the deploy), the
   previous release can still open the database.
-- Tombstones (`settlement_evidence_archived_credits`) are permanent: a trigger
-  refuses updates and deletes. A tombstoned credit's money columns are
-  immutable (`trg_lrc_archived_money_immutable`), settled or not.
+- Tombstones (`settlement_evidence_archived_credits`) are permanent while
+  their credit exists: a trigger refuses updates, and deletes except in the
+  ledger rollup that deletes the credit (§8). A tombstoned credit's money
+  columns are immutable (`trg_lrc_archived_money_immutable`), settled or not.
+- Frozen finality rows are immutable. A trigger refuses every delete except
+  that of a row the finality retention (§8b) exported, verified and marked.
 
 ## 7. Hot footprint (SPEC-022 R-15.10)
 
@@ -472,7 +476,8 @@ These run without an operator step once the release is deployed.
   verified `ledger-rollup-*.jsonl.gz` archive in the retention archive
   directory. They are then replaced in short transactions by per-payout,
   per-hour, per-model rows in `ledger_settled_rollups`. Payout rows,
-  settlement windows, quarantine resolutions, and frozen finality stay hot.
+  settlement windows, quarantine resolutions, and frozen finality stay hot
+  (frozen finality may later leave through §8b).
   A request skipped for a reason that can clear (evidence not archived yet,
   `request_log` rows still present, rows changed after export) is kept in
   `ledger_rollup_holds` and re-checked by every run, so the cursor never
@@ -565,6 +570,66 @@ SELECT COUNT(*), COALESCE(SUM(p.provider_credits), 0)
   FROM ledger_rollup_abandoned_payouts a
   JOIN ledger_payout_ready p ON p.id = a.payout_id
  WHERE p.status = 'ready';
+```
+
+## 8b. Finality retention (SPEC-022 R-15.12, off by default)
+
+Every archived request keeps one frozen finality row per account scope in
+`settlement_evidence_archived_finality`, and nothing else removes them. A
+row only answers a gateway hold that still waits for the request's
+finality. A bound lookup already stops reaching it once the request's
+`request_log` rows are pruned. This stage moves old rows to a verified
+archive and deletes them. It never touches tombstones.
+
+- **Window.** `billing.finality_retention.retention_days` (default 90). The
+  floor is the largest of 35 days, `storage.request_log_retention_days` + 8,
+  and `gateway_hold_horizon_hours` in days. Config below the floor is
+  refused at load, and the run refuses it too (`refused_below_floor`).
+- **Gateway horizon.** Keep `gateway_hold_horizon_hours` (default 48) at
+  least the gateway's `quotas.reservation_max_age_hours` +
+  `quotas.stale_settlement_hold_grace_hours`. Check the live gateway config
+  before enabling; the coordinator cannot read it.
+- **Steps.** Each nightly run, after the ledger rollup, does these steps in
+  order. Each step resumes after a restart or a stop.
+  1. Export the rows past the window whose evidence archive is `deleted` to
+     `settlement-finality-*.jsonl.gz` in the retention archive directory.
+  2. Re-read the file and run the off-host verify command, if set.
+  3. Mark the file: write a marker row per evidence archive and raise
+     `finality_pruned_before_utc`.
+  4. Delete the rows by primary key in paced transactions.
+- **Walk.** The walk stops at the first younger row, at a row whose
+  evidence archive is still pending, and before the table's highest rowid.
+  It keeps for good a row whose evidence archive failed (`kept_rows`).
+- **Failures.** A file that fails verification deletes nothing. It is
+  marked `failed`, and its rows are exported again by the next run.
+- **Compat.** The first deletion records billing contract 23. From then on a
+  release from before this one refuses to start: roll forward only.
+- **Startup.** The release creates three small tables and recreates
+  `trg_seaf_no_delete` once, with a WHEN clause, on its first start. It
+  builds no index and moves no rows.
+- **Enable.** Set `billing.finality_retention.enabled: true` and send
+  SIGHUP. `max_rows_per_archive` (default 100000) bounds one file and
+  `run_budget_minutes` (default 60) one run. The retention archive
+  directory, free-space floor, off-host verify command, batch size and pause
+  apply. Turning it off with SIGHUP stops it at the next transaction.
+- **Report.** The `nightly finality retention finished` line gives `status`
+  (`off`, `nothing_due`, `pruned`, `run_budget_spent`, `disabled`,
+  `refused_below_floor`, `refused_archive_disk_low`,
+  `refused_archive_invalid`, `refused_offhost_unverified`). It also gives
+  `floor_days`, `archives`, `pruned_archives`, `exported_rows`, `kept_rows`,
+  `pruned_rows`, `skipped_rows`, `export_cursor`, `caught_up`, and
+  `finality_pruned_before_utc`.
+- **Verify a file.** `coordinator-cli settlement-finality-archive verify
+  --archive <file>`.
+
+Read-only checks:
+
+```sql
+SELECT status, COUNT(*), SUM(row_count), SUM(pruned_rows)
+  FROM settlement_finality_archives GROUP BY status;
+SELECT export_cursor_rowid, finality_pruned_before_utc
+  FROM settlement_finality_retention_state;
+SELECT contract FROM billing_compat_floor;
 ```
 
 ## Done criteria

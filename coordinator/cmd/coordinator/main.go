@@ -575,6 +575,7 @@ func runCoordinator() (exitCode int) {
 	billingStore.SetLongContextPrefillTiers(cfg.Billing.LongContextPrefillTiers)
 	billingStore.SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
 	billingStore.SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays, cfg.Payout.Security.HotWalletAddress))
+	billingStore.SetFinalityRetentionOptions(billing.FinalityRetentionOptionsFromConfig(cfg.Billing.FinalityRetention, cfg.Billing.Retention, cfg.Storage.RequestLogRetentionDays))
 	billingStore.SetRequestLogRetention(time.Duration(cfg.Storage.RequestLogRetentionDays) * 24 * time.Hour)
 	billingStore.SetOutputBytesPerTokenCeiling(cfg.Tier2.OutputBytesPerTokenCeiling)
 	if err := billingStore.SetCeilingRestatementEnabled(context.Background(), cfg.Billing.CeilingRestatementEnabled, "startup"); err != nil {
@@ -1958,6 +1959,34 @@ func runCoordinator() (exitCode int) {
 		logger.Error().Err(err).Msg("settlement maturity periods not applied")
 	}
 	billingStore.StartWeeklySettlement(shutdownCtx, cfg.Settlement)
+	billingStore.SetFinalityRetentionLogger(func(report billing.FinalityRetentionReport, err error) {
+		event := logger.Info()
+		if err != nil {
+			event = logger.Error().Err(err)
+		}
+		event.Str("event", "finality_retention").
+			Str("status", report.Status).
+			Str("cutoff_utc", report.CutoffUTC).
+			Int("floor_days", report.FloorDays).
+			Int("archives", report.Archives).
+			Int("pruned_archives", report.PrunedArchives).
+			Int64("exported_rows", report.ExportedRows).
+			Int64("kept_rows", report.KeptRows).
+			Int64("pruned_rows", report.PrunedRows).
+			Int64("skipped_rows", report.SkippedRows).
+			Int64("export_cursor", report.ExportCursor).
+			Bool("caught_up", report.CaughtUp).
+			Bool("cursor_reset", report.CursorsReset).
+			Str("finality_pruned_before_utc", report.HorizonUTC).
+			Int("batches", report.Batches).
+			Int64("longest_write_hold_ms", report.LongestWriteHoldMS).
+			Int("contended_batches", report.ContendedBatches).
+			Int64("wal_wait_ms", report.WALWaitMS).
+			Int64("duration_ms", report.DurationMS).
+			Str("archive_sha256", report.ArchiveSHA256).
+			Str("reason", report.Error).
+			Msg("nightly finality retention finished")
+	})
 	billingStore.StartEvidenceRetention(shutdownCtx, func(report billing.EvidenceRetentionReport, err error) {
 		event := logger.Info()
 		if err != nil {
@@ -5534,6 +5563,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		}
 		// The payout hot wallet is kept from startup (SetLedgerRollupOptions).
 		billingStores[0].SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays, cfg.Payout.Security.HotWalletAddress))
+		billingStores[0].SetFinalityRetentionOptions(billing.FinalityRetentionOptionsFromConfig(cfg.Billing.FinalityRetention, cfg.Billing.Retention, cfg.Storage.RequestLogRetentionDays))
 		if err := billingStores[0].SetCeilingRestatementEnabled(context.Background(), cfg.Billing.CeilingRestatementEnabled, "sighup"); err != nil {
 			logger.Error().Err(err).Msg("billing ceiling-restatement flag reload rejected")
 		}

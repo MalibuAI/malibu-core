@@ -559,7 +559,7 @@ func TestAutoStandbyEndsWhenPromoted(t *testing.T) {
 	src.SetFenced(true)
 	srv, err := startPeerServerWithStatus(primary, map[string]*replica.Source{"gateway": src}, func() replica.PeerStatus {
 		return replica.PeerStatus{Role: replica.PeerRolePrimary, Fenced: true, Generations: map[string]string{"gateway": src.Identity().String()}}
-	}, nil, nil)
+	}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

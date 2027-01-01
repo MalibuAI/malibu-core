@@ -302,6 +302,10 @@ type DatabasesManifest struct {
 	Serving        bool              `json:"serving,omitempty"`
 	Forwards       bool              `json:"forwards,omitempty"`
 	Answers        string            `json:"answers,omitempty"`
+	// JournalEnabled: this primary serves its settlement journal under
+	// JournalSegmentsPath. A capability flag only (omitted when off): it is
+	// not part of ProtocolVersion or of any parity check.
+	JournalEnabled bool `json:"journal_enabled,omitempty"`
 }
 
 // ForwardPrefix is where a primary takes buyers' requests from the peer that
@@ -328,6 +332,10 @@ type HandlerOptions struct {
 	// Answers, when non-nil, serves AnswersPath: the store calls of answers
 	// that the former primary still runs.
 	Answers http.Handler
+	// Journal, when non-nil, serves the settlement journal's durable bytes
+	// under JournalSegmentsPath (see journal.go in this package). When nil
+	// the routes do not exist.
+	Journal JournalSource
 }
 
 // AnswersPath is where a primary takes store calls of its peer's answers.
@@ -349,8 +357,7 @@ func FetchDatabasesManifest(ctx context.Context, client *http.Client, baseURL st
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return m, fmt.Errorf("replica: fetch databases manifest: source answered %d: %s", resp.StatusCode, bytes.TrimSpace(msg))
 	}
-	dec := json.NewDecoder(io.LimitReader(resp.Body, 64<<10))
-	if err := dec.Decode(&m); err != nil {
+	if err := decodeDatabasesManifest(resp.Body, &m); err != nil {
 		return m, fmt.Errorf("replica: decode databases manifest: %w", err)
 	}
 	if m.Version != ProtocolVersion {
@@ -360,6 +367,13 @@ func FetchDatabasesManifest(ctx context.Context, client *http.Client, baseURL st
 	sort.Strings(m.Configured)
 	sort.Strings(m.Retired)
 	return m, nil
+}
+
+// decodeDatabasesManifest is FetchDatabasesManifest's decoder. It does not
+// refuse unknown fields: a newer primary adds optional ones (journal_enabled)
+// that an older standby must ignore.
+func decodeDatabasesManifest(body io.Reader, m any) error {
+	return json.NewDecoder(io.LimitReader(body, 64<<10)).Decode(m)
 }
 
 // Handler serves POST /peer/v1/sync/{name} (and GET /peer/v1/databases and,
@@ -426,6 +440,7 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 				m.Generations = st.Generations
 			}
 		}
+		m.JournalEnabled = opt.Journal != nil
 		_ = json.NewEncoder(w).Encode(m)
 	})
 	mux.HandleFunc("GET /peer/v1/certs", func(w http.ResponseWriter, r *http.Request) {
@@ -514,6 +529,9 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 			}
 			opt.Answers.ServeHTTP(w, r)
 		})
+	}
+	if opt.Journal != nil {
+		registerJournalRoutes(mux, opt.Journal)
 	}
 	if opt.Forward == nil {
 		return mux

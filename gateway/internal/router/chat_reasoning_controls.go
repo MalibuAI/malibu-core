@@ -13,9 +13,10 @@ import (
 const chatReasoningHighBudgetThreshold int64 = 16384
 
 type chatReasoningControl struct {
-	effort  string
-	source  string
-	present bool
+	effort    string
+	source    string
+	present   bool
+	defaulted bool
 }
 
 func bodyHasTopLevelChatReasoningControlKeys(body []byte) bool {
@@ -131,6 +132,10 @@ func parseStrictObjectFields(raw json.RawMessage, fieldName string, allowed ...s
 // reasoning_effort, thinking, and reasoning controls on routed
 // /v1/chat/completions requests. It enforces billing-safe clamping to "none" and
 // rejects malformed inputs or conflicting controls with 400 errors.
+// Unspecified enable toggles (thinking: true, thinking.type="adaptive", bare
+// thinking.type="enabled", reasoning: true, and bare reasoning.enabled=true)
+// synthesize "medium" with defaulted=true so they yield to an explicit
+// non-"none" effort while still conflicting with "none".
 //
 // Surface-level differences from /v1/messages (anthropicThinkingToReasoningEffort)
 // and /v1/responses (responsesValidateReasoningEffort) are intentional: chat
@@ -148,13 +153,25 @@ func extractChatReasoningEffortControls(rawMap map[string]json.RawMessage) (chat
 			resolved = next
 			return nil
 		}
-		if resolved.effort != next.effort {
-			return &routedClientRequestError{
-				code:    "invalid_request",
-				message: fmt.Sprintf("%s %q conflicts with %s %q", resolved.source, resolved.effort, next.source, next.effort),
+		if resolved.effort == next.effort {
+			if resolved.defaulted && !next.defaulted {
+				resolved = next
+			} else {
+				resolved.defaulted = resolved.defaulted && next.defaulted
 			}
+			return nil
 		}
-		return nil
+		if resolved.defaulted && !next.defaulted && next.effort != "none" {
+			resolved = next
+			return nil
+		}
+		if !resolved.defaulted && next.defaulted && resolved.effort != "none" {
+			return nil
+		}
+		return &routedClientRequestError{
+			code:    "invalid_request",
+			message: fmt.Sprintf("%s %q conflicts with %s %q", resolved.source, resolved.effort, next.source, next.effort),
+		}
 	}
 
 	if rawEff, ok := rawMap["reasoning_effort"]; ok && !isRawJSONEmptyOrNull(rawEff) {
@@ -221,10 +238,12 @@ func parseChatThinkingControl(raw json.RawMessage) (chatReasoningControl, error)
 			}
 		}
 		effort := "none"
+		defaulted := false
 		if enabled {
 			effort = "medium"
+			defaulted = true
 		}
-		return chatReasoningControl{effort: effort, source: "thinking", present: true}, nil
+		return chatReasoningControl{effort: effort, source: "thinking", present: true, defaulted: defaulted}, nil
 	case '{':
 		obj, err := parseStrictObjectFields(trimmed, "thinking", "type", "budget_tokens", "display")
 		if err != nil {
@@ -287,7 +306,7 @@ func parseChatThinkingControl(raw json.RawMessage) (chatReasoningControl, error)
 			if hasBudget && budgetTokens >= chatReasoningHighBudgetThreshold {
 				return chatReasoningControl{effort: "high", source: "thinking", present: true}, nil
 			}
-			return chatReasoningControl{effort: "medium", source: "thinking", present: true}, nil
+			return chatReasoningControl{effort: "medium", source: "thinking", present: true, defaulted: !hasBudget}, nil
 		case "adaptive":
 			if hasBudget {
 				return chatReasoningControl{}, &routedClientRequestError{
@@ -295,7 +314,7 @@ func parseChatThinkingControl(raw json.RawMessage) (chatReasoningControl, error)
 					message: "thinking.budget_tokens is not supported when thinking is adaptive",
 				}
 			}
-			return chatReasoningControl{effort: "medium", source: "thinking", present: true}, nil
+			return chatReasoningControl{effort: "medium", source: "thinking", present: true, defaulted: true}, nil
 		default:
 			return chatReasoningControl{}, &routedClientRequestError{
 				code:    "invalid_request",
@@ -325,10 +344,12 @@ func parseChatReasoningControl(raw json.RawMessage) (chatReasoningControl, error
 			}
 		}
 		effort := "none"
+		defaulted := false
 		if enabled {
 			effort = "medium"
+			defaulted = true
 		}
-		return chatReasoningControl{effort: effort, source: "reasoning", present: true}, nil
+		return chatReasoningControl{effort: effort, source: "reasoning", present: true, defaulted: defaulted}, nil
 	case '{':
 		obj, err := parseStrictObjectFields(trimmed, "reasoning", "enabled", "effort", "max_tokens", "exclude", "summary")
 		if err != nil {
@@ -428,7 +449,7 @@ func parseChatReasoningControl(raw json.RawMessage) (chatReasoningControl, error
 			if hasMaxTokens && maxTokens >= chatReasoningHighBudgetThreshold {
 				return chatReasoningControl{effort: "high", source: "reasoning", present: true}, nil
 			}
-			return chatReasoningControl{effort: "medium", source: "reasoning", present: true}, nil
+			return chatReasoningControl{effort: "medium", source: "reasoning", present: true, defaulted: !hasMaxTokens}, nil
 		}
 		return chatReasoningControl{}, nil
 	default:

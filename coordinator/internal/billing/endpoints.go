@@ -1551,12 +1551,14 @@ SELECT provider_id,
 		// moved to the settled-evidence archive. Retention moves a verdict
 		// between the two sources in one transaction, so they are read in one
 		// statement (one snapshot) and a concurrent run never counts twice.
+		// Quarantined verdicts leave only through the terminal-hold and
+		// never-payable archives (R-15.2 v0.4.29, R-15.13) and still count.
 		hotSQL += `
 UNION ALL
 SELECT provider_id,
        CASE WHEN settlement_outcome='verified' AND receipt_result='valid' THEN verdict_count ELSE 0 END,
        CASE WHEN settlement_outcome='zero_settled' AND receipt_result='valid' THEN verdict_count ELSE 0 END,
-       0,
+       CASE WHEN settlement_outcome='quarantined' THEN verdict_count ELSE 0 END,
        0
   FROM settlement_evidence_archived_verdict_counts
  WHERE provider_id IN (` + placeholders + `)`

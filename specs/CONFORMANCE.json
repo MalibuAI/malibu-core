@@ -8515,7 +8515,10 @@
       "spec_id": "SPEC-022",
       "state": "pending",
       "implementation": [
-        "coordinator/internal/billing/evidence_retention.go:func evaluateRetentionEligibility",
+        "coordinator/internal/billing/evidence_retention.go:func evaluateRetentionEligibilityAt",
+        "coordinator/internal/billing/terminal_hold_archive.go:func evaluateUnpayable",
+        "coordinator/internal/billing/terminal_hold_archive.go:func (s *Store) runUnpayableArchiveStage",
+        "coordinator/internal/billing/terminal_hold_archive.go:func (s *Store) deleteUnpayableBatch",
         "coordinator/internal/billing/evidence_retention.go:func (s *Store) RunEvidenceRetention",
         "coordinator/internal/billing/evidence_retention.go:func (s *Store) deleteArchivedBatch",
         "coordinator/internal/billing/evidence_retention.go:func incrementalVacuum",

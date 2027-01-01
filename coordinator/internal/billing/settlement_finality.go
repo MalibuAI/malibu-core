@@ -978,7 +978,8 @@ SELECT lrc.attempt_n, lrc.provider_id, lrc.ts_utc,
 
 // dropArchivedEvidenceCredits removes credits whose evidence SPEC-022 R-15
 // retention archived: their evidence is in the archive, not missing, so
-// they never synthesize a settlement_evidence_missing refund.
+// they never synthesize a settlement_evidence_missing refund. A credit the
+// never-payable stage archived (R-15.13) is dropped the same way.
 func (s *Store) dropArchivedEvidenceCredits(ctx context.Context, accountScope, requestID string, rows []requestSettlementVerdictRow) ([]requestSettlementVerdictRow, error) {
 	if len(rows) == 0 {
 		return rows, nil
@@ -990,7 +991,13 @@ SELECT lrc.attempt_n, lrc.provider_id
   FROM settlement_evidence_archived_credits archived
   JOIN ledger_request_credits lrc ON lrc.id = archived.request_credit_id
  WHERE archived.request_id = ?
-   AND lrc.settlement_account_scope_hash = ?`, requestID, SettlementAccountScopeHash(accountScope))
+   AND lrc.settlement_account_scope_hash = ?
+UNION ALL
+SELECT lrc.attempt_n, lrc.provider_id
+  FROM settlement_evidence_archived_unpayable_credits marked
+  JOIN ledger_request_credits lrc ON lrc.id = marked.request_credit_id
+ WHERE marked.request_id = ?
+   AND lrc.settlement_account_scope_hash = ?`, requestID, SettlementAccountScopeHash(accountScope), requestID, SettlementAccountScopeHash(accountScope))
 	if err != nil {
 		return nil, err
 	}

@@ -2570,6 +2570,10 @@ type BillingRetentionConfig struct {
 	OffhostVerifyCommand []string `yaml:"offhost_verify_command"`
 	// OffhostVerifyTimeoutSeconds bounds one verification command.
 	OffhostVerifyTimeoutSeconds int `yaml:"offhost_verify_timeout_seconds"`
+	// TerminalHolds archives requests held for a reason that no longer
+	// clears once they are old enough (SPEC-022 R-15.2 amended, R-15.13).
+	// Off by default.
+	TerminalHolds TerminalHoldArchiveConfig `yaml:"terminal_holds"`
 }
 
 type EndpointsConfig struct {
@@ -2842,6 +2846,7 @@ func Default() Config {
 				ArchiveMinFreeBytes:         20 << 30,
 				ArchiveMinFreePercent:       10,
 				OffhostVerifyTimeoutSeconds: 300,
+				TerminalHolds:               DefaultTerminalHoldArchiveConfig(),
 			},
 			LedgerRollup: LedgerRollupConfig{
 				Enabled:             true,
@@ -4398,6 +4403,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateFinalityRetention(); err != nil {
+		return err
+	}
+	if err := c.validateTerminalHoldArchive(); err != nil {
 		return err
 	}
 	if err := c.validateSlowStepWarn(); err != nil {

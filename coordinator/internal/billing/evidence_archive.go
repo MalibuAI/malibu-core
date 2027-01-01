@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
@@ -64,7 +65,13 @@ func (w *evidenceArchiveWriter) setSpaceGuard(step int64, guard func() error) {
 }
 
 func newEvidenceArchiveWriter(dir string, now time.Time, cutoff string) (*evidenceArchiveWriter, error) {
-	w, err := verifiedarchive.NewWriter(dir, evidenceArchiveNamePrefix, evidenceArchiveFormat, now, cutoff)
+	return newEvidenceArchiveWriterWithPrefix(dir, evidenceArchiveNamePrefix, now, cutoff)
+}
+
+// newEvidenceArchiveWriterWithPrefix writes the same format under another
+// file name prefix (the never-payable archive, SPEC-022 R-15.13).
+func newEvidenceArchiveWriterWithPrefix(dir, prefix string, now time.Time, cutoff string) (*evidenceArchiveWriter, error) {
+	w, err := verifiedarchive.NewWriter(dir, prefix, evidenceArchiveFormat, now, cutoff)
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +235,13 @@ func RederiveArchivedCredit(archivePath string, requestCreditID int64) (Archived
 	}
 	if found == nil {
 		return ArchivedCreditRederivation{}, fmt.Errorf("request credit %d is not in archive %s", requestCreditID, filepath.Base(archivePath))
+	}
+	// SPEC-022 R-15.13: a never-payable archive holds credits that were never
+	// payable, and a payable archive never holds a quarantined credit
+	// (R-15.2); neither is rederived as a payable settled credit.
+	quarantined, _ := foundCredit.int64("quarantined")
+	if strings.HasPrefix(filepath.Base(archivePath), unpayableArchiveNamePrefix+"-") || quarantined != 0 {
+		return ArchivedCreditRederivation{}, fmt.Errorf("request credit %d is in never-payable evidence (%s): it was never payable and is not rederived as a settled credit", requestCreditID, filepath.Base(archivePath))
 	}
 	return rederiveArchivedCreditRow(*found, foundCredit)
 }

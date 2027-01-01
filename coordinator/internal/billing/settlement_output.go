@@ -323,7 +323,8 @@ WHERE request_id = ? AND attempt_n = ? AND provider_id = ?
   AND quarantined = 0
   AND (quarantine_reason IS NULL OR quarantine_reason = '')
   -- SPEC-022 R-15.6: a credit whose evidence retention archived is final.
-  AND NOT EXISTS (SELECT 1 FROM settlement_evidence_archived_credits a WHERE a.request_credit_id = ledger_request_credits.id)`,
+  AND NOT EXISTS (SELECT 1 FROM settlement_evidence_archived_credits a WHERE a.request_credit_id = ledger_request_credits.id)
+  AND NOT EXISTS (SELECT 1 FROM settlement_evidence_archived_unpayable_credits u WHERE u.request_credit_id = ledger_request_credits.id)`,
 		requestID, attemptN, providerID)
 	if err != nil {
 		return false, err
@@ -394,6 +395,9 @@ UPDATE ledger_request_credits
    AND NOT EXISTS (
        SELECT 1 FROM settlement_evidence_archived_credits a
         WHERE a.request_credit_id = ledger_request_credits.id)
+   AND NOT EXISTS (
+       SELECT 1 FROM settlement_evidence_archived_unpayable_credits u
+        WHERE u.request_credit_id = ledger_request_credits.id)
    AND NOT EXISTS (
        SELECT 1 FROM settlement_receipt_verdicts srv
          JOIN settlement_route_snapshots srs

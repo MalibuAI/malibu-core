@@ -449,14 +449,14 @@ func TestNonRenewalMatchLimits(t *testing.T) {
 	// Sign-in hashes recorded before closure survive while the lock stays active.
 	f = newLockMatchFixture(t, true)
 	f.lock("a", "pass")
-	f.must(f.s.NoteSubscriptionSignIns(f.ctx, "a", "h_keep", f.now))
+	f.signIn("a", "d")
 	if _, err := f.s.CloseAccount(f.ctx, "a", f.now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.s.EraseClosedAccount(f.ctx, "a", f.now); err != nil {
 		t.Fatal(err)
 	}
-	f.must(f.s.NoteSubscriptionSignIns(f.ctx, "back_si", "h_keep", f.now))
+	f.signIn("back_si", "d")
 	f.buy("back_si", "pass", ErrPlanNotRenewed)
 
 	// An operator lock recorded with a ban never stores plan_lock_signals.

@@ -991,13 +991,7 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 			lastVerified[f.Name] = time.Now()
 			status.recordDBPass(f.Name, st.Verified, dur, false, "")
 			if st.Verified {
-				status.recordDBVerifiedPassStart(f.Name, passStart)
-				if f.Name == mainDatabase && ctrl.journal != nil {
-					// Read after a standby restart by a promote (journal_adopt.go).
-					if err := persistJournalWatermark(f.Path, passStart, ctrl.journal.f.Status().SourceDatabase); err != nil {
-						slog.Warn("replication standby: journal watermark not recorded", "error", err)
-					}
-				}
+				ctrl.noteVerifiedPass(f.Name, f.Path, passStart)
 			}
 			slog.Info("replication pass", "db", f.Name, "pages", st.PageCount, "pages_written", st.PagesWritten,
 				"delta", st.Delta, "truncated", st.Truncated, "verified", st.Verified, "duration_ms", st.Duration.Milliseconds(),

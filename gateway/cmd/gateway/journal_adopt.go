@@ -71,8 +71,12 @@ func (m journalAdoptMarker) sealedSince() time.Time {
 	if m.DBWatermark == nil || m.DBWatermark.IsZero() {
 		return time.Time{}
 	}
+	wm := *m.DBWatermark
+	if !m.PromotedAt.IsZero() && wm.After(m.PromotedAt) {
+		wm = m.PromotedAt // a clock step must not narrow the re-check
+	}
 	margin := max(time.Duration(m.RevalidateMarginSeconds)*time.Second, journalAdoptMinMargin)
-	return m.DBWatermark.Add(-margin)
+	return wm.Add(-margin)
 }
 
 func journalRevalidateMargin(interval time.Duration) time.Duration {
@@ -198,6 +202,18 @@ func (c *standbyController) noteJournalArchives() {
 	c.adoptArchives = &n
 }
 
+// noteVerifiedPass records the start of a verified database pass; the main
+// database's is also kept beside the mirror for a promote after a restart.
+func (c *standbyController) noteVerifiedPass(name, path string, start time.Time) {
+	c.status.recordDBVerifiedPassStart(name, start)
+	if name != mainDatabase || c.journal == nil {
+		return
+	}
+	if err := persistJournalWatermark(path, start, c.journal.f.Status().SourceDatabase); err != nil {
+		slog.Warn("replication standby: journal watermark not recorded", "error", err)
+	}
+}
+
 // journalDBWatermark is the start of the last verified main-database pass:
 // this process's, else the persisted one of the same source.
 func (c *standbyController) journalDBWatermark(source string) *time.Time {
@@ -270,7 +286,8 @@ type journalAdopter struct {
 	limit       int
 	open        func(dir string) (*journal.Journal, error)
 	peerAnswers func(ctx context.Context) (bool, error)
-	rec         journalAdoptRecoverer // set once the router exists
+	mainID      func() (string, error) // this primary's main database id
+	rec         journalAdoptRecoverer  // set once the router exists
 	now         func() time.Time
 
 	mu     sync.Mutex // one pass or request at a time; guards below
@@ -296,8 +313,21 @@ func newJournalAdopter(cfg config.Config, o replicationOptions, mainDBPath strin
 			if err != nil {
 				return false, err
 			}
+			// As promote does: a single failed probe proves nothing.
 			v, err := p.look(ctx, replica.Identity{}, false)
+			for i := 1; i < peerCheckAttempts && err == nil && !v.Reachable; i++ {
+				time.Sleep(peerCheckPause)
+				v, err = p.look(ctx, replica.Identity{}, false)
+			}
 			return v.Reachable, err
+		},
+		mainID: func() (string, error) {
+			id, ok, err := replica.ReadSourceIdentity(mainDBPath)
+			if err != nil || !ok {
+				return "", fmt.Errorf("main database identity unreadable: %v", err)
+			}
+			mid, _, err := replica.ParseGeneration(id.String())
+			return mid, err
 		},
 		now:  time.Now,
 		kick: make(chan struct{}, 1),
@@ -394,24 +424,34 @@ func (a *journalAdopter) pass(ctx context.Context) (router.SettlementJournalReco
 	}
 	if a.j == nil {
 		if err := a.openLocked(); err != nil {
-			return router.SettlementJournalRecoverySummary{}, err
+			return router.SettlementJournalRecoverySummary{}, a.failed(err)
 		}
 	}
 	since := a.marker.sealedSince()
 	sum, err := a.rec.RecoverAdoptedSettlementJournal(ctx, a.j, a.limit, since)
 	if err != nil {
-		return sum, err
+		return sum, a.failed(err)
 	}
 	scan, err := a.j.ScanWith(journal.ScanOptions{Revalidate: true, SealedSince: since, RevalidateLimit: 1})
 	if err != nil {
-		return sum, err
+		return sum, a.failed(err)
 	}
+	st.LastError = ""
 	st.Unsealed, st.RevalidateRemaining, st.Quarantined = int64(len(scan.Unsealed)), int64(scan.RevalidateTotal), int64(scan.Quarantined)
 	a.set(st)
 	if st.Unsealed == 0 && st.RevalidateRemaining == 0 && st.Quarantined == 0 {
-		return sum, a.finishLocked()
+		return sum, a.failed(a.finishLocked())
 	}
 	return sum, nil
+}
+
+// failed shows a pending adoption's last error in the status.
+func (a *journalAdopter) failed(err error) error {
+	if st := a.status(); err != nil && st.State == router.JournalAdoptionPending {
+		st.LastError = err.Error()
+		a.set(st)
+	}
+	return err
 }
 
 // finishLocked closes the mirror journal, renames the mirror to
@@ -430,6 +470,8 @@ func (a *journalAdopter) finishLocked() error {
 	for i := 1; ; i++ {
 		if _, err := os.Lstat(dst); errors.Is(err, os.ErrNotExist) {
 			break
+		} else if err != nil {
+			return err
 		}
 		dst = fmt.Sprintf("%s%s%d-%d", a.dir, journalAdoptedInfix, a.now().Unix(), i)
 	}
@@ -546,6 +588,13 @@ func (a *journalAdopter) trigger(ctx context.Context, force bool) (router.Journa
 		m, blocked = journalAdoptMarker{}, false // no watermark: every sealed settle effect is re-checked
 	case blocked && m.SourceDatabase != src.DatabaseID:
 		return refuse("journal_mirror_source_mismatch", "The blocked marker names another database than the mirror")
+	case blocked && (m.Reason == adoptBlockedSourceMismatch || m.Reason == adoptBlockedArchived || m.Reason == adoptBlockedSourceUnknown):
+		// Not a question of the peer being gone: the live mirror is not (all
+		// of) this database's journal. An operator settles it by hand.
+		return refuse("journal_mirror_not_adoptable", "The mirror was blocked as "+m.Reason+"; it is not adopted through this route")
+	}
+	if id, err := a.mainID(); err != nil || id != src.DatabaseID {
+		return refuse("journal_mirror_source_mismatch", "The mirror follows another database than this primary's")
 	}
 	if !blocked {
 		m = journalAdoptMarker{}

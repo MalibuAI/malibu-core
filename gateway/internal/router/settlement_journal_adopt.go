@@ -32,14 +32,16 @@ const (
 	adoptedMediaAdmitGrace = time.Duration(config.MaxImageModelTimeoutSeconds)*time.Second + imageWriteTimeout + time.Minute
 )
 
-// adoptedDispatchGrace is how long an adopted routed_dispatch record waits:
-// routedGrace for a prepaid hold, adoptedUnlimitedDispatchGrace for any
-// other funding (Unlimited, Pass, or unknown).
-func adoptedDispatchGrace(rec journal.Record, routedGrace time.Duration) time.Duration {
-	if rec.RoutedFunding == "prepaid" {
-		return routedGrace
-	}
-	return max(routedGrace, adoptedUnlimitedDispatchGrace)
+// adoptedDispatchGrace is how long an adopted hold without its close waits:
+// past the longest routed request bound (stream ceiling, non-stream
+// timeout, router timeout; validated under the coordinator's 3 h routed
+// reaper) plus a close margin, and never less than the Unlimited budget.
+// The journaled funding cannot tell them apart: Unlimited and Pass holds
+// are journaled as "prepaid" too.
+func (s *Server) adoptedDispatchGrace(routedGrace time.Duration) time.Duration {
+	t := s.cfg.Timeouts
+	longest := time.Duration(max(t.StreamCeilingMaxSeconds, t.NonStreamRequestSeconds, t.CoordinatorRequestSeconds, s.cfg.RouterBackend.TimeoutSeconds)) * time.Second
+	return max(routedGrace, adoptedUnlimitedDispatchGrace, longest+2*time.Minute)
 }
 
 // revalidatingJournal is a journal that can list sealed settle effects.
@@ -87,6 +89,8 @@ type JournalAdoptionStatus struct {
 	RevalidateRemaining int64  `json:"revalidate_remaining"`
 	Quarantined         int64  `json:"quarantined"`
 	SourceDatabase      string `json:"source_database"`
+	// LastError is the last failed pass of a pending adoption.
+	LastError string `json:"last_error,omitempty"`
 }
 
 // Pending is what a pending adoption adds to journal_pending: its unsealed
@@ -115,8 +119,13 @@ type JournalAdoptionError struct {
 
 func (e *JournalAdoptionError) Error() string { return e.Code + ": " + e.Message }
 
-// AdoptJournalConfirmPhrase must be sent with an adopt-journal request.
-const AdoptJournalConfirmPhrase = "adopt-unreachable-primary-journal"
+// AdoptJournalConfirmPhrase must be sent with an adopt-journal request;
+// with force, AdoptJournalForceConfirmPhrase: the operator states that the
+// former primary is stopped, since its peer channel is not asked.
+const (
+	AdoptJournalConfirmPhrase      = "adopt-unreachable-primary-journal"
+	AdoptJournalForceConfirmPhrase = "former-primary-stopped-adopt-journal"
+)
 
 // handleAdminReplicationAdoptJournal starts adopting the replicated journal
 // of a former primary that the promotion could not prove gone. Only an
@@ -148,8 +157,12 @@ func (s *Server) handleAdminReplicationAdoptJournal(w http.ResponseWriter, r *ht
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid adopt-journal request body")
 		return
 	}
-	if req.Confirm != AdoptJournalConfirmPhrase {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_adopt_confirmation", "confirm must equal \""+AdoptJournalConfirmPhrase+"\"")
+	phrase := AdoptJournalConfirmPhrase
+	if req.Force {
+		phrase = AdoptJournalForceConfirmPhrase
+	}
+	if req.Confirm != phrase {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_adopt_confirmation", "confirm must equal \""+phrase+"\"")
 		return
 	}
 	if s.ReplicationFenced() || s.ReplicationDemotingOrDemoted() {

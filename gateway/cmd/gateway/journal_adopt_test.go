@@ -124,10 +124,15 @@ func TestJournalAdoptAfterPeerGonePromote(t *testing.T) {
 	if err != nil || src.DatabaseID == "" {
 		t.Fatalf("mirror source %+v %v", src, err)
 	}
+	// The standby loop's hook after a verified main-database pass; then a
+	// standby restart forgets it in memory.
+	wm := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+	h.ctrl.noteVerifiedPass(mainDatabase, h.db, wm)
+	h.ctrl.status = newStandbyStatus([]string{mainDatabase}, false, "test")
 	h.p.srv.Close() // the primary is gone
 	h.promoteWith(t, `{"dry_run":false,"sync_final":false}`)
 	m, ok, err := readJournalAdoptMarker(h.mirror, replica.JournalAdoptPendingFile)
-	if err != nil || !ok || m.Reason != "" || m.SourceDatabase != src.DatabaseID || m.PromotedAt.IsZero() || m.RevalidateMarginSeconds != 300 {
+	if err != nil || !ok || m.Reason != "" || m.SourceDatabase != src.DatabaseID || m.PromotedAt.IsZero() || m.RevalidateMarginSeconds != 300 || m.DBWatermark == nil || !m.DBWatermark.Equal(wm) {
 		t.Fatalf("adopt.pending %+v ok=%v err=%v", m, ok, err)
 	}
 	if _, blocked := markerFiles(h.mirror); blocked {
@@ -142,9 +147,20 @@ func TestJournalAdoptAfterPeerGonePromote(t *testing.T) {
 	if st := a.status(); st.State != router.JournalAdoptionPending || st.Pending() == 0 || st.SourceDatabase != src.DatabaseID {
 		t.Fatalf("status after load %+v, want pending", st)
 	}
+	// The mirror lock is taken: the pass fails, the status says so and the
+	// adoption stays pending.
+	held, err := instance.TryLock(h.mirror)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.startup(context.Background())
+	if st := a.status(); st.State != router.JournalAdoptionPending || st.LastError == "" || st.Pending() == 0 || usageRows(t, h.db) != 0 {
+		t.Fatalf("status with the mirror locked %+v, want pending with last_error", st)
+	}
+	_ = held.Unlock()
 	a.limit = 2
 	a.startup(context.Background())
-	if st := a.status(); st.State != router.JournalAdoptionPending || st.Unsealed != effects-2 {
+	if st := a.status(); st.State != router.JournalAdoptionPending || st.Unsealed != effects-2 || st.LastError != "" {
 		t.Fatalf("status after a limited pass %+v, want %d unsealed", st, effects-2)
 	}
 	if n := usageRows(t, h.db); n != 2 {
@@ -222,8 +238,35 @@ func TestJournalAdoptBlockedWhilePeerAnswers(t *testing.T) {
 	_ = lock.Unlock()
 
 	a.peerAnswers = func(context.Context) (bool, error) { return true, nil }
+	unchanged := func(code string) {
+		t.Helper()
+		if p, b := markerFiles(h.mirror); p || !b || a.status().State != router.JournalAdoptionBlocked || usageRows(t, h.db) != 0 {
+			t.Fatalf("after the %s refusal: pending=%v blocked=%v status %+v", code, p, b, a.status())
+		}
+	}
 	if _, err := a.trigger(context.Background(), false); !isAdoptRefusal(err, "replication_peer_answers") {
 		t.Fatalf("trigger with the peer answering: %v", err)
+	}
+	unchanged("replication_peer_answers")
+	// A mirror of another database is never adopted, forced or not.
+	realID := a.mainID
+	a.mainID = func() (string, error) { return "ffffffffffff", nil }
+	if _, err := a.trigger(context.Background(), true); !isAdoptRefusal(err, "journal_mirror_source_mismatch") {
+		t.Fatalf("trigger for another database: %v", err)
+	}
+	unchanged("journal_mirror_source_mismatch")
+	a.mainID = realID
+	for _, reason := range []string{adoptBlockedSourceMismatch, adoptBlockedArchived, adoptBlockedSourceUnknown} {
+		if err := writeJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile, journalAdoptMarker{Reason: reason, SourceDatabase: m.SourceDatabase}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.trigger(context.Background(), true); !isAdoptRefusal(err, "journal_mirror_not_adoptable") {
+			t.Fatalf("trigger on a mirror blocked as %s: %v", reason, err)
+		}
+		unchanged(reason)
+	}
+	if err := writeJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile, m); err != nil {
+		t.Fatal(err)
 	}
 	if st, err := a.trigger(context.Background(), true); err != nil || st.State != router.JournalAdoptionPending {
 		t.Fatalf("forced trigger %+v %v", st, err)
@@ -260,6 +303,9 @@ func TestJournalAdoptNeverAfterPlannedPromote(t *testing.T) {
 	}
 	if _, err := a.trigger(context.Background(), true); !isAdoptRefusal(err, "journal_mirror_planned_promote") {
 		t.Fatalf("trigger on a planned-promote mirror: %v", err)
+	}
+	if p, b := markerFiles(h.mirror); p || b {
+		t.Fatalf("refused trigger left a marker: pending=%v blocked=%v", p, b)
 	}
 	if n := usageRows(t, h.db); n != 0 || *calls != 0 {
 		t.Fatalf("usage rows %d, coordinator calls %d after a planned switch", n, *calls)
@@ -359,6 +405,10 @@ func TestJournalAdoptMarkerGuards(t *testing.T) {
 		}
 		if w := c.journalDBWatermark("0123456789ab"); w != nil {
 			t.Fatalf("watermark of another source used: %s", w)
+		}
+		late := wm.Add(time.Hour)
+		if got := (journalAdoptMarker{DBWatermark: &late, PromotedAt: wm}).sealedSince(); !got.Equal(wm.Add(-5 * time.Minute)) {
+			t.Fatalf("sealedSince with a watermark after the promotion %s, want the promote time less 5 min", got)
 		}
 		if got := (journalAdoptMarker{}).sealedSince(); !got.IsZero() {
 			t.Fatalf("sealedSince without a watermark %s, want zero (all seals)", got)

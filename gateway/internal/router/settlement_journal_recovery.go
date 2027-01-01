@@ -229,7 +229,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 			if !startup {
 				dispatchGrace := routedGrace
 				if adopt != nil {
-					dispatchGrace = adoptedDispatchGrace(rec, routedGrace)
+					dispatchGrace = s.adoptedDispatchGrace(routedGrace)
 				}
 				if s.isRoutedHoldInFlight(rec.RoutedHoldID) || (!fenced && dispatchGrace > 0 && now.Sub(rec.WrittenAt()) < dispatchGrace) {
 					summary.Skipped++
@@ -277,8 +277,9 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		result, err := s.redriveSettlementEffect(ctx, j, rec)
 		s.tallyRecovery(j, &summary, rec, result, err)
 	}
-	for _, rec := range scan.Revalidate {
-		if summary.Scanned >= limit || ctx.Err() != nil {
+	// Their own budget: effects the pass retries must not starve them.
+	for i, rec := range scan.Revalidate {
+		if i >= limit || ctx.Err() != nil {
 			break
 		}
 		// Sealed on the gateway that wrote it, maybe after this database
@@ -292,7 +293,21 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	if fenced {
 		offlineGrace = 0
 	}
-	s.redriveRoutedOfflineAdmits(ctx, j, scan.Unsealed, offlinePaired, inFlight, startup, peer, now, offlineGrace, &summary)
+	offline := scan.Unsealed
+	if adopt != nil {
+		// An offline admit without its close may still be running on the
+		// former primary: it waits like a dispatch-only hold.
+		offline = make([]journal.Record, 0, len(scan.Unsealed))
+		for _, rec := range scan.Unsealed {
+			if p := offlinePaired[rec.RoutedHoldID]; rec.Effect == journal.EffectRoutedOfflineAdmit &&
+				(len(p) == 0 || p[0].Effect != journal.EffectRoutedClose) && now.Sub(rec.WrittenAt()) < s.adoptedDispatchGrace(routedGrace) {
+				summary.Skipped++
+				continue
+			}
+			offline = append(offline, rec)
+		}
+	}
+	s.redriveRoutedOfflineAdmits(ctx, j, offline, offlinePaired, inFlight, startup, peer, now, offlineGrace, &summary)
 	if peer {
 		// Wallet-session recovery is process-wide (database rows, not journal
 		// records) and already runs on this process's own pass. An adopted

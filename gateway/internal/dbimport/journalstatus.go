@@ -81,7 +81,7 @@ func (s JournalMirrorStatus) AdoptionPending() bool {
 	case "pending":
 		return true
 	case "blocked":
-		return !s.Clean()
+		return true // its sealed effects may still need a re-check
 	}
 	return false
 }

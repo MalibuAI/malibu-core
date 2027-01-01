@@ -142,7 +142,10 @@ func TestJournalAdoptionPendingBlocksFenceAndDemote(t *testing.T) {
 	if code, out := call(http.MethodPost, "/admin/replication/adopt-journal", `{"confirm":"wrong"}`); code != http.StatusBadRequest || adopted.Load() != 0 {
 		t.Fatalf("adopt-journal bad confirm %d %v", code, out)
 	}
-	if code, out := call(http.MethodPost, "/admin/replication/adopt-journal", `{"confirm":"`+AdoptJournalConfirmPhrase+`","force":true}`); code != http.StatusOK || adopted.Load() != 1 {
+	if code, out := call(http.MethodPost, "/admin/replication/adopt-journal", `{"confirm":"`+AdoptJournalConfirmPhrase+`","force":true}`); code != http.StatusBadRequest || adopted.Load() != 0 {
+		t.Fatalf("forced adopt-journal without the stopped-primary phrase %d %v", code, out)
+	}
+	if code, out := call(http.MethodPost, "/admin/replication/adopt-journal", `{"confirm":"`+AdoptJournalForceConfirmPhrase+`","force":true}`); code != http.StatusOK || adopted.Load() != 1 {
 		t.Fatalf("adopt-journal %d %v", code, out)
 	}
 }
@@ -200,7 +203,11 @@ func TestAdoptedJournalCrashFailoverEndToEnd(t *testing.T) {
 	write(journal.Record{AccountID: "acct-m", RequestID: "image", Effect: journal.EffectMediaAdmit, MediaKind: "image", MediaModel: "m", MediaUnits: 1})
 	at(12*time.Minute - 5*time.Second)
 	write(journal.Record{AccountID: "acct-r", RequestID: "dispatch", Effect: journal.EffectRoutedDispatch, RoutedHoldID: "rh_dispatch", RoutedFunding: "prepaid", RoutedBoundCredits: 50})
-	write(journal.Record{AccountID: "acct-r", RequestID: "unlimited", Effect: journal.EffectRoutedDispatch, RoutedHoldID: "rh_unlimited", RoutedFunding: "unlimited"})
+	// Unlimited holds are journaled with funding "prepaid" as well.
+	write(journal.Record{AccountID: "acct-r", RequestID: "unlimited", Effect: journal.EffectRoutedDispatch, RoutedHoldID: "rh_unlimited", RoutedFunding: "prepaid"})
+	// An offline admit whose request may still be streaming there.
+	write(journal.Record{AccountID: "acct-r", RequestID: "offline-live", Effect: journal.EffectRoutedOfflineAdmit, RoutedHoldID: "rh_offline_live", RoutedLateAdmitBody: json.RawMessage(`{"hold_id":"rh_offline_live","request_id":"offline-live"}`)})
+	write(journal.Record{AccountID: "acct-r", RequestID: "offline-live", Effect: journal.EffectRoutedDispatch, RoutedHoldID: "rh_offline_live", RoutedFunding: "prepaid"})
 	write(journal.Record{AccountID: "acct-r", RequestID: "r:hold:rh_ambig", Effect: journal.EffectRoutedClose, RoutedHoldID: "rh_ambig", RoutedSettleReason: journal.RoutedSettleReasonAdmitRetryAmbiguous})
 	if err := pj.Close(); err != nil {
 		t.Fatal(err)
@@ -244,15 +251,24 @@ func TestAdoptedJournalCrashFailoverEndToEnd(t *testing.T) {
 	}
 	at(11*time.Minute + adoptedMediaAdmitGrace + time.Second)
 	pass()
-	// An unlimited request may run longer than a prepaid one.
-	if coord.seen(routedBillingClosePath + " rh_unlimited") {
-		t.Fatal("unlimited dispatch-only hold closed inside its grace")
+	// A held request may run up to the longest routed bound (the stream
+	// ceiling) on the former primary: nothing held is closed before it.
+	dispatchGrace := srv.adoptedDispatchGrace(routedGrace)
+	if dispatchGrace < time.Duration(cfg.Timeouts.StreamCeilingMaxSeconds)*time.Second {
+		t.Fatalf("dispatch grace %s below the stream ceiling", dispatchGrace)
 	}
-	at(12*time.Minute + adoptedUnlimitedDispatchGrace)
+	at(12*time.Minute + dispatchGrace - 10*time.Second)
 	pass()
-	if adoptedUnlimitedDispatchGrace >= 25*time.Minute {
-		t.Fatalf("unlimited grace %s must stay below the coordinator's 25 min reaper", adoptedUnlimitedDispatchGrace)
+	for _, hold := range []string{"rh_dispatch", "rh_unlimited"} {
+		if coord.seen(routedBillingClosePath + " " + hold) {
+			t.Fatalf("%s closed inside the longest request bound", hold)
+		}
 	}
+	if coord.seen(routedLateAdmitPath + " rh_offline_live") {
+		t.Fatal("offline admit without its close replayed inside its grace")
+	}
+	at(12*time.Minute + dispatchGrace)
+	pass()
 
 	// (1) one usage row per settle, with the journaled tokens.
 	for _, acct := range []string{"acct-s-unsealed", "acct-s-late", "acct-wallet"} {
@@ -270,7 +286,7 @@ func TestAdoptedJournalCrashFailoverEndToEnd(t *testing.T) {
 		t.Fatalf("s-late usage window %q err %v, want the journaled window", window, err)
 	}
 	// (2) one close per hold: measured, and zero credit for the ambiguous cancel.
-	for _, hold := range []string{"rh_measured", "rh_offline", "rh_dispatch", "rh_ambig", "rh_unlimited"} {
+	for _, hold := range []string{"rh_measured", "rh_offline", "rh_dispatch", "rh_ambig", "rh_unlimited", "rh_offline_live"} {
 		if _, n := coord.find(routedBillingClosePath + " " + hold); n != 1 {
 			t.Fatalf("%s closed %d times, want once; calls %v", hold, n, coord.calls)
 		}
@@ -312,7 +328,7 @@ func TestAdoptedJournalCrashFailoverEndToEnd(t *testing.T) {
 	}
 	mirror = open()
 	t.Cleanup(func() { _ = mirror.Close() })
-	at(12*time.Minute + 2*adoptedUnlimitedDispatchGrace)
+	at(12*time.Minute + 2*dispatchGrace)
 	pass()
 	if got := len(coord.calls); got != calls {
 		t.Fatalf("coordinator calls %d after a restart, want %d: %v", got, calls, coord.calls[calls:])
@@ -321,5 +337,40 @@ func TestAdoptedJournalCrashFailoverEndToEnd(t *testing.T) {
 		if rows, _ := usageTokenTotals(t, dbPath, acct); rows != 1 {
 			t.Fatalf("%s usage rows %d after a restart, want 1", acct, rows)
 		}
+	}
+}
+
+// Effects a pass keeps retrying do not starve the re-check of sealed ones.
+func TestAdoptedJournalRevalidateHasItsOwnBudget(t *testing.T) {
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(down.Close)
+	srv, store, dbPath, _, _ := newJournalHarness(t, func(cfg *config.Config) {
+		testRouterBackendConfig(down.URL, "http://127.0.0.1:1")(cfg)
+	})
+	seedJournalReservation(t, store, "acct-late", "late", 20)
+	mirror, err := journal.Open(journal.Options{Dir: t.TempDir(), Fsync: true, Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := journalSettleEffect("acct-late", "late")
+	if err := mirror.WriteEffect(late); err != nil {
+		t.Fatal(err)
+	}
+	if err := mirror.WriteSeal(late.Key(), journal.SealSettled); err != nil {
+		t.Fatal(err)
+	}
+	for _, hold := range []string{"rh_1", "rh_2", "rh_3"} {
+		if err := mirror.WriteEffect(journal.Record{AccountID: "acct-r", RequestID: hold, Effect: journal.EffectRoutedClose, RoutedHoldID: hold, PromptTokens: 1, RoutedSettleReason: "success"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { _ = mirror.Close() })
+	if _, err := srv.RecoverAdoptedSettlementJournal(context.Background(), mirror, 2, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if rows, _ := usageTokenTotals(t, dbPath, "acct-late"); rows != 1 {
+		t.Fatalf("late-sealed settle usage rows %d, want 1 although the routed closes used the whole batch", rows)
 	}
 }

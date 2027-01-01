@@ -1457,11 +1457,17 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 		if tronCtx.Err() != nil || verifiedThisTick >= tronVerifyPerTick {
 			return
 		}
-		candidates := s.discoverRecentTronTxIDs(tronCtx, addr.TronAddress)
-		settled := map[string]bool{}
+		existingPending, hasExistingPending := s.pendingTronDeposit(addr.AccountID)
+		candidates, candidatesOK := s.discoverRecentTronTxIDs(tronCtx, addr.TronAddress)
 		if tronCtx.Err() != nil {
 			return
 		}
+		seen := make(map[string]bool, len(candidates))
+		for _, txid := range candidates {
+			seen[txid] = true
+		}
+		settled := map[string]bool{}
+		var firstPending *tronPendingDeposit
 		if len(candidates) > 0 {
 			alreadyCredited, cErr := ts.CreditedTronDepositTxIDs(tronCtx, candidates)
 			if cErr != nil {
@@ -1500,18 +1506,21 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 						if recErr := ts.RecordRejectedTronDepositTx(tronCtx, addr.AccountID, txid, reason, rejectThreshold, s.now().UTC()); recErr != nil && ctx.Err() == nil {
 							s.cfg.Logger.Warn().Err(recErr).Str("account_id", addr.AccountID).Str("txid", txid).Msg("tron rejected txid persist failed")
 						}
+						settled[txid] = true
 					}
 					continue
 				}
 				if !v.final {
-					if v.amountCredits >= s.tronMinDepositCredits {
-						s.tronPending.Store(addr.AccountID, tronPendingDeposit{txID: txid, credits: v.amountCredits, confirmations: v.confirmations, seenAt: s.now()})
+					if v.amountCredits >= s.tronMinDepositCredits && firstPending == nil {
+						firstPending = &tronPendingDeposit{txID: txid, credits: v.amountCredits, confirmations: v.confirmations, seenAt: s.now()}
 					}
 					continue
 				}
 				bonus, crErr := ts.CreditTronDeposit(tronCtx, addr.AccountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, v.blockTimestampMs, s.now().UTC())
 				if crErr != nil {
-					if !errors.Is(crErr, billing.ErrDepositTxAlreadyUsed) && ctx.Err() == nil {
+					if errors.Is(crErr, billing.ErrDepositTxAlreadyUsed) {
+						settled[txid] = true
+					} else if ctx.Err() == nil {
 						s.cfg.Logger.Warn().Err(crErr).Str("account_id", addr.AccountID).Str("txid", txid).Msg("tron deposit auto-credit failed; retrying")
 					}
 					continue
@@ -1520,12 +1529,24 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 				s.cfg.Logger.Info().Str("account_id", addr.AccountID).Int64("credits", v.amountCredits).Int64("bonus", bonus).Str("txid", txid).Msg("Tron TRC-20 USDT deposit credited")
 			}
 		}
-		if p, ok := s.pendingTronDeposit(addr.AccountID); ok {
-			if !settled[p.txID] {
+		existingUnresolved := hasExistingPending && candidatesOK && seen[existingPending.txID] && !settled[existingPending.txID]
+		if firstPending != nil {
+			if !existingUnresolved || firstPending.txID == existingPending.txID {
+				s.tronPending.Store(addr.AccountID, *firstPending)
+			}
+			// Not marked as checked, so it is due again next tick.
+			continue
+		}
+		if hasExistingPending {
+			if settled[existingPending.txID] || (candidatesOK && !seen[existingPending.txID]) {
+				s.clearPendingTronDeposit(addr.AccountID, existingPending.txID)
+			} else {
 				// Not marked as checked, so it is due again next tick.
 				continue
 			}
-			s.tronPending.Delete(addr.AccountID)
+		}
+		if tronCtx.Err() != nil {
+			return
 		}
 		_ = ts.TouchTronDepositWatchCheck(ctx, addr.AccountID, s.now().UTC())
 	}
@@ -1552,14 +1573,24 @@ func (s *Service) pendingTronDeposit(accountID string) (tronPendingDeposit, bool
 	return p, true
 }
 
-func (s *Service) discoverRecentTronTxIDs(ctx context.Context, tronAddress string) []string {
+func (s *Service) clearPendingTronDeposit(accountID, txID string) {
+	v, ok := s.tronPending.Load(accountID)
+	if !ok {
+		return
+	}
+	if p, ok := v.(tronPendingDeposit); ok && p.txID == txID {
+		s.tronPending.CompareAndDelete(accountID, p)
+	}
+}
+
+func (s *Service) discoverRecentTronTxIDs(ctx context.Context, tronAddress string) ([]string, bool) {
 	for _, rpc := range s.tronRPCs {
 		txids, err := rpc.ListRecentTRC20To(ctx, tronAddress, s.tronContract, 20)
 		if err == nil {
-			return txids
+			return txids, true
 		}
 	}
-	return nil
+	return nil, false
 }
 
 func (s *Service) createTronDepositIntent(w http.ResponseWriter, r *http.Request, accountID string) {
@@ -1610,6 +1641,7 @@ func (s *Service) submitTronDepositTx(w http.ResponseWriter, r *http.Request, ac
 		return
 	}
 	if alreadyOwn, aErr := ts.IsTronDepositCreditedToAccount(r.Context(), accountID, txid); aErr == nil && alreadyOwn {
+		s.clearPendingTronDeposit(accountID, txid)
 		writeError(w, http.StatusConflict, "invalid_request_error", "tx_already_credited", "This deposit transaction has already been credited")
 		return
 	}
@@ -1619,6 +1651,7 @@ func (s *Service) submitTronDepositTx(w http.ResponseWriter, r *http.Request, ac
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "prepaid_unavailable", "Tron RPC unavailable; retry shortly")
 			return
 		}
+		s.clearPendingTronDeposit(accountID, txid)
 		if errors.Is(v.err, errTronBelowMinDeposit) {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "below_min_deposit", fmt.Sprintf("USDT deposit (%s) is below the minimum deposit of %s USDT", formatUSDC(v.amountCredits), formatUSDC(s.tronMinDepositCredits)))
 			return
@@ -1639,6 +1672,7 @@ func (s *Service) submitTronDepositTx(w http.ResponseWriter, r *http.Request, ac
 	}
 	bonus, err := ts.CreditTronDeposit(r.Context(), accountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, v.blockTimestampMs, s.now().UTC())
 	if errors.Is(err, billing.ErrDepositTxAlreadyUsed) {
+		s.clearPendingTronDeposit(accountID, txid)
 		writeError(w, http.StatusConflict, "invalid_request_error", "tx_already_credited", "This deposit transaction has already been credited")
 		return
 	}
@@ -1647,9 +1681,7 @@ func (s *Service) submitTronDepositTx(w http.ResponseWriter, r *http.Request, ac
 		writeError(w, http.StatusServiceUnavailable, "server_error", "deposit_credit_failed", "Could not credit deposit")
 		return
 	}
-	if p, ok := s.pendingTronDeposit(accountID); ok && p.txID == txid {
-		s.tronPending.Delete(accountID)
-	}
+	s.clearPendingTronDeposit(accountID, txid)
 	b, _ := s.store.PrepaidBalanceFor(r.Context(), accountID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":              "credited",

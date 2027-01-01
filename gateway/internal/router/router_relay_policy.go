@@ -141,7 +141,6 @@ func resolveMeasuredVideoRelayBinding(cfg config.RouterBackendConfig, liveBaseMo
 		trimmedRaw := strings.TrimSpace(rawURL)
 		if trimmedRaw == "" {
 			rawURL, key = cfg.BaseURL, cfg.APIKey
-			trimmedRaw = strings.TrimSpace(rawURL)
 		} else if _, oerr := urlOriginString(trimmedRaw); oerr != nil {
 			return fmt.Errorf("dynamic video_relay_routes cannot resolve relay origin: static video model has invalid base_url: %w", oerr)
 		}
@@ -542,48 +541,135 @@ func (m *routerBackendManager) recordRetainedVideoMetadataLocked(merged []config
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	nextKeys := make(map[string]retainedVideoKeyEntry, len(merged))
+	activeKeys := make(map[string]string, len(merged))
+	activeTTLs := make(map[string]int, len(merged))
+	for _, vm := range merged {
+		base, key := vm.BaseURL, vm.APIKey
+		if strings.TrimSpace(base) == "" {
+			base, key = m.cfg.BaseURL, m.cfg.APIKey
+		}
+		if normBase := config.NormalizeVideoBaseURL(base); normBase != "" && strings.TrimSpace(key) != "" {
+			activeKeys[normBase] = key
+		}
+		if vm.ID != "" {
+			activeTTLs[vm.ID] = vm.ContentTTLSeconds
+		}
+	}
+
+	nextKeys := make(map[string]retainedVideoKeyEntry, len(activeKeys))
 	if prev := m.retainedVideoKeys.Load(); prev != nil {
 		for k, e := range *prev {
+			if _, stillActive := activeKeys[k]; stillActive {
+				// Active entry: preserve its boot-time measured key without
+				// rebinding in-flight jobs; marked active (zero expiresAt) below.
+				nextKeys[k] = retainedVideoKeyEntry{apiKey: e.apiKey}
+				continue
+			}
+			// Only stamp grace on transition from active (zero) -> retired;
+			// already-retired entries strictly preserve their original expiry.
 			if e.expiresAt.IsZero() {
 				e.expiresAt = now.Add(retainedVideoKeyGrace)
 			}
 			nextKeys[k] = e
 		}
 	}
-	nextTTLs := make(map[string]retainedVideoTTLEntry, len(merged))
+	// Keys come strictly from boot-time measured config/env (never signed
+	// policy bytes) and ValidateRouterBackendVideoModels enforces a single
+	// api_key per normalized base (SPEC-006-R033 item 10).
+	for k, key := range activeKeys {
+		if prevEntry, exists := nextKeys[k]; exists && prevEntry.apiKey != "" {
+			nextKeys[k] = retainedVideoKeyEntry{apiKey: prevEntry.apiKey}
+		} else {
+			nextKeys[k] = retainedVideoKeyEntry{apiKey: key}
+		}
+	}
+
+	nextTTLs := make(map[string]retainedVideoTTLEntry, len(activeTTLs))
 	if prev := m.retainedVideoTTL.Load(); prev != nil {
 		for k, e := range *prev {
+			if _, stillActive := activeTTLs[k]; stillActive {
+				continue
+			}
+			// Only stamp grace on transition from active (zero) -> retired;
+			// already-retired entries strictly preserve their original expiry.
 			if e.expiresAt.IsZero() {
 				e.expiresAt = now.Add(retainedVideoTTLGrace)
 			}
 			nextTTLs[k] = e
 		}
 	}
-	for _, vm := range merged {
-		base, key := vm.BaseURL, vm.APIKey
-		if strings.TrimSpace(base) == "" {
-			base, key = m.cfg.BaseURL, m.cfg.APIKey
-		}
-		// Keys come strictly from boot-time measured config/env (never signed
-		// policy bytes) and ValidateRouterBackendVideoModels enforces a single
-		// api_key per normalized base (SPEC-006-R033 item 10). Keep an existing
-		// retained key for a base untouched so in-flight jobs never rebind.
-		if normBase := config.NormalizeVideoBaseURL(base); normBase != "" && strings.TrimSpace(key) != "" {
-			if prevEntry, exists := nextKeys[normBase]; exists && prevEntry.apiKey != "" {
-				nextKeys[normBase] = retainedVideoKeyEntry{apiKey: prevEntry.apiKey}
-			} else {
-				nextKeys[normBase] = retainedVideoKeyEntry{apiKey: key}
-			}
-		}
-		if vm.ID != "" {
-			nextTTLs[vm.ID] = retainedVideoTTLEntry{ttl: vm.ContentTTLSeconds}
-		}
+	for k, ttl := range activeTTLs {
+		nextTTLs[k] = retainedVideoTTLEntry{ttl: ttl}
 	}
+
 	pruneAndCapRetainedKeys(nextKeys, now)
 	pruneAndCapRetainedTTLs(nextTTLs, now)
 	m.retainedVideoKeys.Store(&nextKeys)
 	m.retainedVideoTTL.Store(&nextTTLs)
+}
+
+// filterDiscoveredModelsExcludingVideo drops discovered text models whose ID or
+// alias matches an active dynamic video model so upstream /v1/models discovery
+// cannot shadow or split-brain a dynamic video route.
+func filterDiscoveredModelsExcludingVideo(
+	discovered []config.RouterBackendModelConfig,
+	videoModels []config.RouterBackendVideoModelConfig,
+	normFn func(string) string,
+) []config.RouterBackendModelConfig {
+	if len(discovered) == 0 || len(videoModels) == 0 {
+		return discovered
+	}
+	if normFn == nil {
+		normFn = config.NormalizeModelKey
+	}
+	videoExact := make(map[string]struct{}, len(videoModels)*2)
+	videoNorm := make(map[string]struct{}, len(videoModels)*2)
+	for _, vm := range videoModels {
+		for _, tok := range append([]string{vm.ID}, vm.Aliases...) {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed == "" {
+				continue
+			}
+			videoExact[strings.ToLower(trimmed)] = struct{}{}
+			if norm := normFn(trimmed); norm != "" {
+				videoNorm[norm] = struct{}{}
+			}
+		}
+	}
+	var out []config.RouterBackendModelConfig
+	for i, dm := range discovered {
+		collides := false
+		for _, tok := range append([]string{dm.ID}, dm.Aliases...) {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed == "" {
+				continue
+			}
+			if _, hit := videoExact[strings.ToLower(trimmed)]; hit {
+				collides = true
+				break
+			}
+			if norm := normFn(trimmed); norm != "" {
+				if _, hit := videoNorm[norm]; hit {
+					collides = true
+					break
+				}
+			}
+		}
+		if collides {
+			if out == nil {
+				out = make([]config.RouterBackendModelConfig, 0, len(discovered)-1)
+				out = append(out, discovered[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, dm)
+		}
+	}
+	if out == nil {
+		return discovered
+	}
+	return out
 }
 
 func (m *routerBackendManager) logBlockedDynamicVideoStartFrames(hydrated []config.RouterBackendVideoModelConfig) {
@@ -672,6 +758,7 @@ func filterNonShadowedDynamicVideoRoutes(
 			}
 		}
 		shadowed := false
+		matchedToken := ""
 		for _, candidate := range append([]string{d.ID}, d.Aliases...) {
 			trimmed := strings.TrimSpace(candidate)
 			if trimmed == "" {
@@ -679,16 +766,19 @@ func filterNonShadowedDynamicVideoRoutes(
 			}
 			if _, hit := staticVideoExact[strings.ToLower(trimmed)]; hit {
 				shadowed = true
+				matchedToken = trimmed
 				break
 			}
 			if norm := normalizeDynamicRelayModel(trimmed, pol); norm != "" {
 				if _, hit := staticVideoNorm[norm]; hit {
 					shadowed = true
+					matchedToken = trimmed
 					break
 				}
 			}
 		}
 		if shadowed {
+			slog.Warn("dynamic video_relay_routes entry shadowed by static video_models", "id", d.ID, "matched", matchedToken)
 			continue
 		}
 		out = append(out, d)
@@ -901,7 +991,8 @@ func (m *routerBackendManager) applyDynamicRoutesWithCommit(
 	}
 	normFn := func(id string) string { return normalizeDynamicRelayModel(id, pol) }
 	effBase := effectiveBaseModels(m.baseModels, m.dynamicRelayModels)
-	merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(m.cfg, effBase, m.discoveredModels, m.discoveredPresence, normFn)
+	effDisc := filterDiscoveredModelsExcludingVideo(m.discoveredModels, m.dynamicVideoModels, normFn)
+	merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(m.cfg, effBase, effDisc, m.discoveredPresence, normFn)
 	m.logHiddenDiscoveryDuplicates(hidden)
 	next := buildRouterBackendStateWithNormalize(
 		merged,

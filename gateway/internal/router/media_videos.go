@@ -193,6 +193,7 @@ func (s *Server) videoModelBase(m config.RouterBackendVideoModelConfig) string {
 // it was created at, so renaming or removing its model does not strand it;
 // only removing every model at that base does.
 func (s *Server) videoUpstreamKey(base string) (string, bool) {
+	base = config.NormalizeVideoBaseURL(base)
 	if base == "" {
 		return "", false
 	}

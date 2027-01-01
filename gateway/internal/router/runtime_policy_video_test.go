@@ -411,12 +411,32 @@ func TestRuntimePolicyDynamicVideoRelayRoutesLifecycle(t *testing.T) {
 	if strings.Contains(recCard2.Body.String(), `"kling-4.5-preview"`) {
 		t.Fatalf("GET /v1/media-rate-card still listed removed model: %s", recCard2.Body.String())
 	}
-	// Retained metadata still serves key/TTL lookups for previously created jobs even after removal.
-	if key, ok := srv.videoUpstreamKey(relayVideoBase); !ok || key != "relay-video-env-secret-0123456789" {
-		t.Fatalf("retained videoUpstreamKey missing after route removal: ok=%v", ok)
+	// Retained metadata still serves key/TTL lookups for previously created jobs even after removal,
+	// including non-normalized base URL spellings (uppercase scheme/trailing slash).
+	if key, ok := srv.videoUpstreamKey(strings.Replace(relayVideoBase, "http://", "HTTP://", 1) + "/"); !ok || key != "relay-video-env-secret-0123456789" {
+		t.Fatalf("retained videoUpstreamKey missing for non-normalized base after route removal: ok=%v", ok)
 	}
 	if ttl := srv.routerBackend.retainedVideoTTL.Load(); ttl == nil || (*ttl)["kling-4.5-preview"].ttl != 86400 {
 		t.Fatalf("retained content_ttl_s missing after route removal: %+v", ttl)
+	}
+	// Already-retired entries preserve their original expiresAt across unrelated reloads.
+	origTTL := (*srv.routerBackend.retainedVideoTTL.Load())["kling-4.5-preview"].expiresAt
+	srv.routerBackend.recordRetainedVideoMetadataLocked(cfg.RouterBackend.VideoModels, now.Add(10*time.Minute))
+	afterTTL := (*srv.routerBackend.retainedVideoTTL.Load())["kling-4.5-preview"].expiresAt
+	if origTTL.IsZero() || !afterTTL.Equal(origTTL) {
+		t.Fatalf("retired entry expiry mutated across unrelated reload: orig=%v after=%v", origTTL, afterTTL)
+	}
+	// Discovered text models colliding with active dynamic video models are filtered out.
+	filteredDisc := filterDiscoveredModelsExcludingVideo(
+		[]config.RouterBackendModelConfig{
+			{ID: "kling-4.5-preview", UpstreamID: "disc-dup"},
+			{ID: "vendor/text-ok", UpstreamID: "text-ok"},
+		},
+		[]config.RouterBackendVideoModelConfig{{ID: "kling-4.5-preview"}},
+		nil,
+	)
+	if len(filteredDisc) != 1 || filteredDisc[0].ID != "vendor/text-ok" {
+		t.Fatalf("filterDiscoveredModelsExcludingVideo = %+v, want only vendor/text-ok", filteredDisc)
 	}
 	// Repeated add/remove cycles stay bounded and prune expired entries.
 	mgrRet := newRouterBackendManager(cfg.RouterBackend, "", time.Second)

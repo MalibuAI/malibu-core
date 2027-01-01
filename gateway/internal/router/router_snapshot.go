@@ -594,7 +594,8 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 	}
 	if dryRun {
 		effBase := effectiveBaseModels(snap.Models, hydratedDyn)
-		merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(m.cfg, effBase, m.discoveredModels, m.discoveredPresence, normFn)
+		effDisc := filterDiscoveredModelsExcludingVideo(m.discoveredModels, hydratedVid, normFn)
+		merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(m.cfg, effBase, effDisc, m.discoveredPresence, normFn)
 		if len(hidden) > 0 {
 			slog.Info("router snapshot dry-run: would hide relay models that duplicate a configured model", "count", len(hidden), "ids", hidden)
 		}
@@ -630,7 +631,8 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 	m.recordRetainedVideoMetadataLocked(mergedVideos, now)
 	m.mergedVideoModels.Store(&mergedVideos)
 	effBase := effectiveBaseModels(m.baseModels, m.dynamicRelayModels)
-	merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(m.cfg, effBase, m.discoveredModels, m.discoveredPresence, normFn)
+	effDisc := filterDiscoveredModelsExcludingVideo(m.discoveredModels, m.dynamicVideoModels, normFn)
+	merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(m.cfg, effBase, effDisc, m.discoveredPresence, normFn)
 	m.logHiddenDiscoveryDuplicates(hidden)
 	next := buildRouterBackendStateWithNormalize(
 		merged,

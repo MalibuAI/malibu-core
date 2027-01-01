@@ -511,7 +511,8 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 		}
 	}
 	effBase := effectiveBaseModels(mgr.baseModels, mgr.dynamicRelayModels)
-	merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(mgr.cfg, effBase, discovered, mgr.discoveredPresence, normFn)
+	effDisc := filterDiscoveredModelsExcludingVideo(discovered, mgr.dynamicVideoModels, normFn)
+	merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(mgr.cfg, effBase, effDisc, mgr.discoveredPresence, normFn)
 	mgr.logHiddenDiscoveryDuplicates(hidden)
 	next := buildRouterBackendStateWithNormalize(
 		merged,

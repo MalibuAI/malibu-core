@@ -436,8 +436,12 @@ func reclaimOneBuyerGiftTx(ctx context.Context, conn *sql.Conn, accountID string
 		return err
 	}
 	if take > 0 {
-		if _, err := conn.ExecContext(ctx, `UPDATE promo_credit_balances SET granted_credits = granted_credits - ? WHERE account_id = ?`, take, accountID); err != nil {
+		res, err := conn.ExecContext(ctx, `UPDATE promo_credit_balances SET granted_credits = granted_credits - ? WHERE account_id = ? AND granted_credits - spent_credits >= ?`, take, accountID, take)
+		if err != nil {
 			return fmt.Errorf("buyer gift: reclaim duplicate promo: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return fmt.Errorf("buyer gift: reclaim duplicate promo rows=%d: %w", n, errors.Join(err, ErrPrepaidInvalid))
 		}
 	}
 	return blockBuyerGiftTx(ctx, conn, accountID, take)

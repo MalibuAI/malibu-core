@@ -338,6 +338,12 @@ DELETE FROM settlement_route_snapshot_journal
  WHERE id = ? AND route_snapshot_digest = ? AND mirrored_at_utc IS NOT NULL`, want: []string{"INTEGER PRIMARY KEY"}},
 		// --- periodic: non-renewal email poll (renewal_locks.go) ---
 		{name: "plan non-renewal notices", src: "code", class: "periodic", sql: planNonRenewalNoticesSQL, want: []string{"l USING INDEX idx_plan_renewal_locks_active"}},
+		{name: "insert matched plan locks", src: "code", class: "periodic", sql: insertMatchLocksSQL, allowScan: []string{"n"},
+			want: []string{"b USING COVERING INDEX idx_subscription_bans_active", "k USING COVERING INDEX idx_plan_renewal_locks_operator (account_id=?)", "m USING INDEX sqlite_autoindex_subscription_ban_matches_1 (ban_id=?)"}},
+		{name: "release matched plan locks", src: "code", class: "admin", sql: releaseMatchLocksSQL,
+			want: []string{"idx_plan_renewal_locks_active"}},
+		{name: "record failed plan payment", src: "code", class: "periodic", sql: recordFailedPlanPaymentSQL,
+			want: []string{"o USING INDEX idx_plan_renewal_locks_active", "idx_plan_renewal_locks_operator (account_id=? AND plan=? AND mode=?"}},
 		// --- periodic: repeated plan stops (renewal_locks.go); s (active bans and locks) and stops (the list built from them) are derived tables ---
 		{name: "unfinished plan stops", src: "code", class: "periodic", sql: unfinishedPlanStopsSQL, allowScan: []string{"s", "stops"},
 			want: []string{"l USING INDEX idx_plan_renewal_locks_active", "idx_unlimited_subscriptions_account (account_id=?)", "idx_pass_subscriptions_account (account_id=?", "idx_plan_renewal_locks_operator (account_id=? AND plan=? AND mode=?)"}},

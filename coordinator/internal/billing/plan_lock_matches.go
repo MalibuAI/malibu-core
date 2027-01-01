@@ -60,11 +60,15 @@ func (s *Store) ensurePlanLockCause(ctx context.Context) error {
 }
 
 // Candidates for a lock: account_id, plan, ban_id, lock_id.
+// subscription_bans comes first via idx_subscription_bans_active so the
+// append-only subscription_ban_matches table is never scanned without stats.
 const banLockCandidatesSQL = `
 SELECT m.account_id, k.plan, m.ban_id, 0 AS lock_id
-  FROM subscription_bans b
-  JOIN plan_renewal_locks k ON k.account_id = b.account_id AND k.released_at_utc = '' AND k.source = 'operator' AND k.matched_ban_id = 0 AND k.matched_lock_id = 0
-  JOIN subscription_ban_matches m ON m.ban_id = b.id AND m.released_at_utc = ''
+  FROM subscription_bans b INDEXED BY idx_subscription_bans_active
+  CROSS JOIN plan_renewal_locks k INDEXED BY idx_plan_renewal_locks_operator
+    ON k.account_id = b.account_id AND k.released_at_utc = '' AND k.source = 'operator' AND k.matched_ban_id = 0 AND k.matched_lock_id = 0
+  CROSS JOIN subscription_ban_matches m
+    ON m.ban_id = b.id AND m.released_at_utc = ''
  WHERE b.released_at_utc = ''`
 
 // newMatchLocksSQL are the candidates that their cause has not locked before. A
@@ -82,9 +86,11 @@ SELECT account_id, plan, 'operator', 'period_end', COALESCE(sub, ''),
    AND (sub IS NOT NULL OR (plan = 'unlimited' AND EXISTS (SELECT 1 FROM plan_fee_charges
         WHERE plan_fee_charges.account_id = n.account_id AND tier = 'unlimited' AND period_end_ms > ?2 AND ` + unrevokedFeeSQL + `)))`
 
+const insertMatchLocksSQL = `
+INSERT INTO plan_renewal_locks (account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, matched_ban_id, matched_lock_id)` + newMatchLocksSQL
+
 func insertMatchLocksTx(ctx context.Context, conn *sql.Conn, now time.Time) error {
-	return txExec(ctx, conn, "lock matched plans", `
-INSERT INTO plan_renewal_locks (account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, matched_ban_id, matched_lock_id)`+newMatchLocksSQL,
+	return txExec(ctx, conn, "lock matched plans", insertMatchLocksSQL,
 		now.UTC().Format(time.RFC3339Nano), now.UTC().UnixMilli())
 }
 
@@ -98,11 +104,13 @@ func refreshPlanLockMatchesTx(ctx context.Context, conn *sql.Conn, now time.Time
 }
 
 // releaseMatchLocksTx releases the locks whose match or ban is released.
-func releaseMatchLocksTx(ctx context.Context, conn *sql.Conn, at, note string) error {
-	return txExec(ctx, conn, "release matched plan locks", `
+const releaseMatchLocksSQL = `
 UPDATE plan_renewal_locks INDEXED BY idx_plan_renewal_locks_active SET released_at_utc = ?, release_note = ?
  WHERE released_at_utc = '' AND matched_ban_id > 0 AND NOT EXISTS (SELECT 1 FROM subscription_ban_matches m JOIN subscription_bans b ON b.id = m.ban_id
-     WHERE m.ban_id = plan_renewal_locks.matched_ban_id AND m.account_id = plan_renewal_locks.account_id AND m.released_at_utc = '' AND b.released_at_utc = '')`, at, note)
+     WHERE m.ban_id = plan_renewal_locks.matched_ban_id AND m.account_id = plan_renewal_locks.account_id AND m.released_at_utc = '' AND b.released_at_utc = '')`
+
+func releaseMatchLocksTx(ctx context.Context, conn *sql.Conn, at, note string) error {
+	return txExec(ctx, conn, "release matched plan locks", releaseMatchLocksSQL, at, note)
 }
 
 // matchedRunningPlansQ returns the plans that run on a matched account, for the
@@ -116,5 +124,9 @@ SELECT 'unlimited' WHERE EXISTS (SELECT 1 FROM unlimited_subscriptions WHERE acc
 	if err != nil {
 		return nil, fmt.Errorf("plan lock match: running plans: %w", err)
 	}
-	return scanStrings(rows)
+	out, err := scanStrings(rows)
+	if err == nil && out == nil {
+		out = []string{}
+	}
+	return out, err
 }

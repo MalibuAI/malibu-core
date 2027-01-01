@@ -347,6 +347,9 @@ INSERT OR IGNORE INTO subscription_ban_signals (ban_id, kind, value, created_at_
 				return err
 			}
 		}
+		if ownBan != 0 {
+			return nil
+		}
 		return insertMatchLocksTx(ctx, conn, now)
 	})
 }

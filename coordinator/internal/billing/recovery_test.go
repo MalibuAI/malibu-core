@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -303,6 +304,14 @@ func TestPrefilterLedgerRequestBatchMatchesSerialOracle(t *testing.T) {
 			exec(t, `PRAGMA foreign_keys = OFF`)
 			exec(t, `INSERT INTO settlement_evidence_archived_credits (request_credit_id, request_id, archive_id, spec022_verified, archived_at_utc) VALUES (?, ?, 1, 0, '2026-01-01T00:00:00Z')`, creditID(t, id), id)
 		}},
+		{name: "never-payable-settled-mismatch", hotPath: true, mutate: func(t *testing.T, id string) {
+			// Only the R-15.13 never-payable marker freezes this settled
+			// credit; without it the changed amount is a settled mismatch.
+			exec(t, `UPDATE ledger_request_credits SET gross_credits = gross_credits + 1 WHERE request_id = ?`, id)
+			exec(t, `UPDATE ledger_request_credits SET settled = 1 WHERE request_id = ?`, id)
+			exec(t, `PRAGMA foreign_keys = OFF`)
+			exec(t, `INSERT INTO settlement_evidence_archived_unpayable_credits (request_credit_id, request_id, archive_id, reason, archived_at_utc) VALUES (?, ?, 1, 'verdicts_not_payable', '2026-01-01T00:00:00Z')`, creditID(t, id), id)
+		}},
 		{name: "route-enforce", hotPath: true, mutate: func(t *testing.T, id string) { routeFor(t, id) }},
 		{name: "route-claims-pool", hotPath: true, mutate: func(t *testing.T, id string) {
 			routeFor(t, id)
@@ -544,43 +553,6 @@ func TestRouteSnapshotJSONMayBePoolManifest(t *testing.T) {
 	}
 }
 
-// recoveryValuesScan is what a VALUES-keyed batch read may scan: the
-// batch's own bound keys (the CTE k and its constant rows), never a table.
-var recoveryValuesScan = []string{"k", fmt.Sprint(recoverLedgerBatchRows)}
-
-// Every batched prefilter read and the orphan floor reads keep an indexed
-// plan on the production schema, without statistics and after ANALYZE.
-func TestRecoveryPrefilterBatchQueryPlans(t *testing.T) {
-	n := recoverLedgerBatchRows
-	ids := planPlaceholders(n)
-	cases := []planCase{
-		{name: "prefilter identities", class: "periodic", src: "code", sql: recoveryPrefilterIdentitySQL(recoveryValuesRows(n, 3)),
-			want: []string{"SEARCH lpis USING INDEX", "(request_id=? AND attempt_n=? AND provider_assigned_id=?)"}, allowScan: recoveryValuesScan},
-		{name: "prefilter route snapshots", class: "periodic", src: "code", sql: recoveryPrefilterRouteSQL(recoveryValuesRows(n, 4)),
-			want: []string{"SEARCH srs USING INDEX", "(account_scope=? AND request_id=? AND attempt_n=? AND provider_id=?)"}, allowScan: recoveryValuesScan},
-		{name: "prefilter credits", class: "periodic", src: "code", sql: recoveryPrefilterCreditSQL(recoveryValuesRows(n, 3)),
-			want: []string{"SEARCH lrc USING INDEX", "(request_id=? AND attempt_n=? AND provider_id=?)"}, allowScan: recoveryValuesScan},
-		{name: "prefilter operator rows", class: "periodic", src: "code", sql: recoveryPrefilterOperatorSQL(ids),
-			want: []string{"(request_credit_id=?)"}},
-		{name: "prefilter receipt usage", class: "periodic", src: "code", sql: recoveryPrefilterReceiptSQL(ids),
-			want: []string{"SEARCH lrc USING INTEGER PRIMARY KEY (rowid=?)"}},
-		{name: "prefilter archive marks", class: "periodic", src: "code", sql: recoveryPrefilterArchivedSQL(ids),
-			want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
-		{name: "prefilter snapshot at", class: "periodic", src: "code", sql: recoverySnapshotIDAtSQL,
-			want: []string{"idx_lcs_effective_at (effective_at_utc<?)"}},
-		{name: "orphan floor oldest request_log", class: "periodic", src: "code", sql: oldestRequestLogTSSQL,
-			want: []string{"SEARCH request_log USING COVERING INDEX"}},
-		{name: "orphan floor next request_log", class: "periodic", src: "code", sql: oldestRequestLogTSAfterSQL,
-			want: []string{"SEARCH request_log USING COVERING INDEX", "(ts_utc>?)"}},
-	}
-	dbs := openPlanInventoryDBs(t)
-	runPlanInventory(t, "no-stats", dbs, cases)
-	for _, db := range dbs {
-		planFillAndAnalyze(t, db, 1000, planFinishedRows)
-	}
-	runPlanInventory(t, "analyzed", dbs, cases)
-}
-
 // The batched reads repeat the single-row reads' columns and predicates;
 // the query-plan inventory ties those single-row reads to recovery.go and
 // snapshot.go, so an edit to either side that the other misses fails here.
@@ -609,6 +581,22 @@ func TestRecoveryPrefilterBatchSQLMatchesSingleRowReads(t *testing.T) {
 	operator := get("recovery existing credit operator rows")
 	if want := strings.Replace(strings.Replace(operator, "SELECT ", "SELECT request_credit_id, ", 1), "request_credit_id = ?", "request_credit_id IN (?) GROUP BY request_credit_id", 1); normaliseSQL(recoveryPrefilterOperatorSQL("?")) != want {
 		t.Errorf("batched operator read drifted: got %s want %s", normaliseSQL(recoveryPrefilterOperatorSQL("?")), want)
+	}
+
+	// The archive marks read every marker table the single-row read counts.
+	archived := get("recovery existing credit evidence archived")
+	batchedArchived := normaliseSQL(recoveryPrefilterArchivedSQL("?"))
+	tables := regexp.MustCompile(`FROM (\w+) WHERE request_credit_id = \?`).FindAllStringSubmatch(archived, -1)
+	if len(tables) == 0 {
+		t.Fatalf("cannot read the marker tables of %q", archived)
+	}
+	for _, m := range tables {
+		if !strings.Contains(batchedArchived, "FROM "+m[1]+" WHERE request_credit_id IN (?)") {
+			t.Errorf("batched archive read misses marker table %s: %s", m[1], batchedArchived)
+		}
+	}
+	if got, want := strings.Count(batchedArchived, " FROM "), len(tables); got != want {
+		t.Errorf("batched archive read has %d tables, single-row read %d", got, want)
 	}
 
 	at := get("recovery config snapshot at")

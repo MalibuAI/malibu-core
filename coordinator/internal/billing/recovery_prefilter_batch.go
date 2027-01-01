@@ -184,8 +184,13 @@ SELECT lrc.id, sao.usage_canonical_json
    AND lrc.settlement_policy_version IS NOT NULL`
 }
 
+// recoveryPrefilterArchivedSQL batches creditEvidenceArchivedTx: a credit is
+// archived if either marker table (the archive, or the R-15.13 never-payable
+// marker) holds it. The statement binds the clause's values twice.
 func recoveryPrefilterArchivedSQL(clause string) string {
-	return `SELECT request_credit_id FROM settlement_evidence_archived_credits WHERE request_credit_id IN (` + clause + `)`
+	return `SELECT request_credit_id FROM settlement_evidence_archived_credits WHERE request_credit_id IN (` + clause + `)
+UNION ALL
+SELECT request_credit_id FROM settlement_evidence_archived_unpayable_credits WHERE request_credit_id IN (` + clause + `)`
 }
 
 // recoverySnapshotIDAtSQL is snapshotAtQueryer's selection without the rate
@@ -397,7 +402,7 @@ func (l *recoveryPrefilterLookups) loadEvidence(ctx context.Context, q settlemen
 	}); err != nil {
 		return err
 	}
-	return scanRecoveryRows(ctx, q, recoveryPrefilterArchivedSQL(clause), args, func(res *sql.Rows) error {
+	return scanRecoveryRows(ctx, q, recoveryPrefilterArchivedSQL(clause), append(append([]any{}, args...), args...), func(res *sql.Rows) error {
 		var id int64
 		if err := res.Scan(&id); err != nil {
 			return err

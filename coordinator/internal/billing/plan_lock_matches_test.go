@@ -445,6 +445,26 @@ func TestNonRenewalMatchLimits(t *testing.T) {
 	}
 	f.must(f.s.NoteSubscriptionCard(f.ctx, "back", "fp_2", f.now))
 	f.buy("back", "pass", ErrPlanNotRenewed)
+
+	// Sign-in hashes recorded before closure survive while the lock stays active.
+	f = newLockMatchFixture(t, true)
+	f.lock("a", "pass")
+	f.must(f.s.NoteSubscriptionSignIns(f.ctx, "a", "h_keep", f.now))
+	if _, err := f.s.CloseAccount(f.ctx, "a", f.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.EraseClosedAccount(f.ctx, "a", f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.must(f.s.NoteSubscriptionSignIns(f.ctx, "back_si", "h_keep", f.now))
+	f.buy("back_si", "pass", ErrPlanNotRenewed)
+
+	// An operator lock recorded with a ban never stores plan_lock_signals.
+	f = newLockMatchFixture(t, true)
+	f.ban("a", PlanLock{"pass", "period_end", ""})
+	if n := f.signals(); n != 0 {
+		t.Fatalf("%d plan lock signals for a ban lock", n)
+	}
 }
 
 // A non-renewal that becomes a ban covers every plan of the matched account, and
@@ -513,6 +533,9 @@ func TestPlanLockCauseSchema(t *testing.T) {
 	if _, err := f.s.db.Exec(`UPDATE plan_renewal_locks SET matched_lock_id = 7, released_at_utc = 'x' WHERE matched_lock_id > 0`); err == nil {
 		t.Fatal("the cause of a lock can change")
 	}
+	if _, err := f.s.db.Exec(`UPDATE plan_renewal_locks SET matched_ban_id = 7, released_at_utc = 'x' WHERE matched_lock_id > 0`); err == nil {
+		t.Fatal("the ban cause of a lock can change")
+	}
 	f.must(f.s.ensureRenewalLockTables(f.ctx))
 	f.must(f.s.ensurePlanLockMatchTables(f.ctx))
 	if st, err := f.s.RenewalLockStatusFor(f.ctx, "m", f.now); err != nil || len(st.Locks) != 2 {
@@ -520,5 +543,67 @@ func TestPlanLockCauseSchema(t *testing.T) {
 	}
 	if changed, err := f.s.LockPlanRenewal(f.ctx, "m", "pass", "operator", "period_end", "", "again", f.now); err != nil || changed {
 		t.Fatalf("a repeated lock %v %v", changed, err)
+	}
+}
+
+// Duplicate non-renewal emails are suppressed when a matched lock with no
+// stored subscription ID and a subscription-bearing lock resolve to the same
+// subscription, without letting an older automatic lock hide a newer one.
+func TestMatchedPlanNoticesDedupResolvedSub(t *testing.T) {
+	f := newLockMatchFixture(t, true)
+	f.lock("a", "pass") // creates matched lock on "m" with stripe_subscription_id = ''
+	f.matching(false)
+	f.pass("m", "pass")
+	mustExecTest(t, f.s, `UPDATE pass_subscriptions SET cancel_at_period_end = 1 WHERE account_id = 'm'`)
+	// Automatic lock on the same sub_p_m after the matched lock.
+	if _, err := f.s.LockPlanRenewal(f.ctx, "m", "pass", "automatic", "period_end", "sub_p_m", "deep", f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.matching(true)
+	list, err := f.s.ListPlanNonRenewalNotices(f.ctx, 0, 100, f.now.Add(time.Hour))
+	f.must(err)
+	count := 0
+	for _, n := range list {
+		if n.AccountID == "m" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("got %d notices for m, want 1: %+v", count, list)
+	}
+}
+
+// A Pass stopped under a matched lock with an empty or stale stored
+// subscription ID stays recognized as Malibu-stopped after release or toggle off.
+func TestMatchedPlanStopRecordedPersists(t *testing.T) {
+	f := newLockMatchFixture(t, true)
+	f.lock("a", "pass") // matched lock on "m" has stripe_subscription_id = ''
+	f.matching(false)
+	f.pass("m", "pass")
+	f.matching(true)
+	f.must(f.s.RecordStoppedPlanSubscription(f.ctx, "m", "pass", "sub_p_m", f.now))
+	f.releaseMatch("m")
+	if err := subscriptionStoppedQ(f.ctx, f.s.db, "m", "pass", "sub_p_m"); !errors.Is(err, ErrPlanNotRenewed) {
+		t.Fatalf("after release: %v", err)
+	}
+	f.matching(false)
+	if err := subscriptionStoppedQ(f.ctx, f.s.db, "m", "pass", "sub_p_m"); !errors.Is(err, ErrPlanNotRenewed) {
+		t.Fatalf("after matching off: %v", err)
+	}
+}
+
+// PlanStoppedDirect ignores locks matched from another account.
+func TestPlanStoppedDirectIgnoresMatchedLock(t *testing.T) {
+	f := newLockMatchFixture(t, true)
+	f.lock("a", "pass")
+	if stopped, err := f.s.PlanStopped(f.ctx, "m", "pass", ""); err != nil || !stopped {
+		t.Fatalf("PlanStopped: %v %v", stopped, err)
+	}
+	if stopped, err := f.s.PlanStoppedDirect(f.ctx, "m", "pass", ""); err != nil || stopped {
+		t.Fatalf("PlanStoppedDirect: %v %v", stopped, err)
+	}
+	f.lock("m", "pass")
+	if stopped, err := f.s.PlanStoppedDirect(f.ctx, "m", "pass", ""); err != nil || !stopped {
+		t.Fatalf("PlanStoppedDirect after own lock: %v %v", stopped, err)
 	}
 }

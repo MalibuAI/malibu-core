@@ -49,6 +49,7 @@ type renewalLockStore interface {
 	UnlimitedRevocationEnabled() bool
 	UnfinishedPlanStopsAfter(ctx context.Context, after billing.UnfinishedPlanStop, limit int, now time.Time) ([]billing.UnfinishedPlanStop, error)
 	PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error)
+	PlanStoppedDirect(ctx context.Context, accountID, plan, subID string) (bool, error)
 	RefreshSubscriptionBans(ctx context.Context, now time.Time) error
 	BannedCardsToList(ctx context.Context, listID string, refusedBefore time.Time, limit int) ([]string, error)
 	ClaimBannedCardToList(ctx context.Context, listID, fingerprint string) (bool, error)
@@ -61,6 +62,7 @@ type renewalLockStore interface {
 	NoteSubscriptionSignIns(ctx context.Context, accountID, rawHashes string, now time.Time) error
 	NoteSubscriptionCard(ctx context.Context, accountID, fingerprint string, now time.Time) error
 	RecordFailedPlanPayment(ctx context.Context, subID string, periodStartMs int64, now time.Time) error
+	RecordStoppedPlanSubscription(ctx context.Context, accountID, plan, subID string, now time.Time) error
 	RevokeUnlimited(ctx context.Context, in billing.RevokeUnlimitedInput, now time.Time) (billing.RevokeUnlimitedResult, error)
 	GetUnlimitedCardSubscription(ctx context.Context, accountID string) (billing.UnlimitedCardSubscription, bool, error)
 	GetLivePassSubscription(ctx context.Context, accountID string) (billing.PassSubscriptionRow, bool, error)
@@ -92,8 +94,10 @@ func (s *Service) LockPlanRenewal(ctx context.Context, accountID, plan, note str
 		return false, err
 	}
 	if !running {
-		// Repeating the call after the plan ended is still a no-op.
-		stopped, err := ls.PlanStopped(ctx, accountID, plan, "")
+		// Repeating the call after the plan ended is still a no-op. Only a
+		// direct lock or own ban counts; a lock matched from another account
+		// must not hide ErrRenewalLockNoPlan.
+		stopped, err := ls.PlanStoppedDirect(ctx, accountID, plan, "")
 		if err == nil && !stopped {
 			err = ErrRenewalLockNoPlan
 		}
@@ -352,6 +356,9 @@ func (s *Service) stopPass(ctx context.Context, accountID, subID string, atOnce 
 			return err
 		}
 	}
+	if err := s.recordStoppedPlanSubscription(ctx, accountID, billing.RenewalLockPlanPass, st.ID); err != nil {
+		return err
+	}
 	if st, err = s.endUnlimitedSubscriptionNow(ctx, st); err != nil {
 		return err
 	}
@@ -402,6 +409,17 @@ func (s *Service) recordFailedPlanPayment(ctx context.Context, st stripeSubscrip
 		return nil
 	}
 	return ls.RecordFailedPlanPayment(ctx, st.ID, stripeSecToMs(st.CurrentPeriodStart), s.now().UTC())
+}
+
+// recordStoppedPlanSubscription keeps, before an operator or matched lock ends
+// subID, that Malibu stopped it, so late payments are refunded without a strike
+// even after a matched lock is released or matching is turned off.
+func (s *Service) recordStoppedPlanSubscription(ctx context.Context, accountID, plan, subID string) error {
+	ls, ok := s.store.(renewalLockStore)
+	if !ok || accountID == "" || subID == "" {
+		return nil
+	}
+	return ls.RecordStoppedPlanSubscription(ctx, accountID, plan, subID, s.now().UTC())
 }
 
 // startPlanStopRetry repeats, beside the tick, the stops that Stripe or the
@@ -567,6 +585,7 @@ func (s *Service) recheckNewSubscription(ctx context.Context, ss StripeStore, ac
 
 type renewalLockReader interface {
 	PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error)
+	PlanStoppedDirect(ctx context.Context, accountID, plan, subID string) (bool, error)
 }
 
 // reapplyRenewalLock stops a locked subscription again when Stripe reports it
@@ -596,6 +615,9 @@ func (s *Service) reapplyRenewalLock(ctx context.Context, locks renewalLockReade
 			return st, err
 		}
 		if err = s.recordFailedPlanPayment(ctx, st); err != nil {
+			return st, err
+		}
+		if err = s.recordStoppedPlanSubscription(ctx, accountID, plan, st.ID); err != nil {
 			return st, err
 		}
 		if st, err = s.endUnlimitedSubscriptionNow(ctx, st); err != nil {

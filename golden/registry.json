@@ -435,6 +435,7 @@
         "billing.sqlite:account_card_blocks",
         "billing.sqlite:plan_renewal_locks",
         "billing.sqlite:plan_failed_payments",
+        "billing.sqlite:plan_stopped_subscriptions",
         "billing.sqlite:plan_lock_signals",
         "billing.sqlite:subscription_bans",
         "billing.sqlite:subscription_ban_signals",

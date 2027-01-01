@@ -651,6 +651,11 @@ func (s *Service) cancelUnlimitedNow(ctx context.Context, us UnlimitedCardStore,
 			return err
 		}
 	}
+	if op == renewalLockEventOp {
+		if err := s.recordStoppedPlanSubscription(ctx, accountID, billing.RenewalLockPlanUnlimited, st.ID); err != nil {
+			return err
+		}
+	}
 	st, err := s.endUnlimitedSubscriptionNow(ctx, st)
 	if err != nil {
 		return err

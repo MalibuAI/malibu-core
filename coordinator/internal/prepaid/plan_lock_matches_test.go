@@ -2,6 +2,7 @@ package prepaid
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -175,4 +176,29 @@ func TestMatchedUnpaidPlanEnds(t *testing.T) {
 		}
 	}
 	t.Fatalf("notices %+v", all)
+}
+
+// A matched non-renewal lock on an account with no running plan must not hide
+// ErrRenewalLockNoPlan when an operator locks that account directly.
+func TestLockPlanRenewalDoesNotSwallowMatchedLock(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(30 * 24 * time.Hour)
+	fake.addSub("sub_x", "acct_x", "monthly", "active", 1, *now, end)
+	fake.addInvoice("in_x", "sub_x", "acct_x", "pi_x", "subscription_create", "fp_x", billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_x", "invoice.paid", map[string]any{"id": "in_x"}); rec.Code != http.StatusOK {
+		t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+	}
+	if err := store.SetSubscriptionBanMatching(ctx, true, *now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.LockPlanRenewal(ctx, "acct_x", "unlimited", "terms", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.NoteSubscriptionCard(ctx, "acct_m", "fp_x", *now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.LockPlanRenewal(ctx, "acct_m", "unlimited", "own lock", false); !errors.Is(err, ErrRenewalLockNoPlan) {
+		t.Fatalf("got %v, want ErrRenewalLockNoPlan", err)
+	}
 }

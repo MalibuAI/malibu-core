@@ -156,7 +156,7 @@ ON CONFLICT DO NOTHING`, accountID, note, at); err != nil {
 		if err := refreshBanCardsTx(ctx, conn, accountID, at); err != nil {
 			return err
 		}
-		return refreshPlanLockMatchesTx(ctx, conn, now)
+		return refreshBanLockMatchesForAccountTx(ctx, conn, accountID, now)
 	})
 	return banID, rows > 0 && err == nil, err
 }

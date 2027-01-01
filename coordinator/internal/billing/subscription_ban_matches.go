@@ -130,18 +130,37 @@ ON CONFLICT(id) DO UPDATE SET enabled = ?1, updated_at_utc = ?2 WHERE enabled <>
 	if !enabled {
 		return nil
 	}
-	accounts, err := bannedAccountsQ(ctx, s.db)
+	return s.refreshAllMatches(ctx, now)
+}
+
+func (s *Store) refreshAllMatches(ctx context.Context, now time.Time) error {
+	at := now.UTC().Format(time.RFC3339Nano)
+	banned, err := bannedAccountsQ(ctx, s.db)
 	if err != nil {
 		return err
 	}
-	for _, a := range accounts {
-		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error { return refreshBanCardsTx(ctx, conn, a, at) }); err != nil {
+	for _, a := range banned {
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			if err := refreshBanCardsTx(ctx, conn, a, at); err != nil {
+				return err
+			}
+			return refreshBanLockMatchesForAccountTx(ctx, conn, a, now)
+		}); err != nil {
 			return err
 		}
 	}
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		return refreshPlanLockMatchesTx(ctx, conn, now)
-	})
+	locked, err := lockedAccountsQ(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	for _, a := range locked {
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			return refreshPlanLockMatchesForAccountTx(ctx, conn, a, now)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func bannedAccountsQ(ctx context.Context, q allowanceDB) ([]string, error) {
@@ -238,17 +257,7 @@ func (s *Store) RefreshSubscriptionBans(ctx context.Context, now time.Time) erro
 	} else if !on {
 		return s.withImmediateTx(ctx, func(conn *sql.Conn) error { return dropUnusedBanSignalsTx(ctx, conn) })
 	}
-	accounts, err := bannedAccountsQ(ctx, s.db)
-	if err != nil {
-		return err
-	}
-	at := now.UTC().Format(time.RFC3339Nano)
-	for _, a := range accounts {
-		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error { return refreshBanCardsTx(ctx, conn, a, at) }); err != nil {
-			return err
-		}
-	}
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error { return refreshPlanLockMatchesTx(ctx, conn, now) })
+	return s.refreshAllMatches(ctx, now)
 }
 
 func scanStrings(rows *sql.Rows) ([]string, error) {
@@ -373,6 +382,17 @@ func (s *Store) BansWithoutSignIns(ctx context.Context, limit int) ([]string, er
 	return accounts, err
 }
 
+const bansWithoutSignInsBeforeSQL = `
+SELECT MAX(pos) AS last, account_id FROM (
+  SELECT 2 * b.id + 1 AS pos, b.account_id FROM subscription_bans b
+   WHERE b.released_at_utc = '' AND NOT EXISTS (SELECT 1 FROM subscription_ban_signals s WHERE s.ban_id = b.id AND s.kind = 'sign_in')
+  UNION ALL
+  SELECT 2 * l.id, l.account_id FROM plan_renewal_locks l INDEXED BY idx_plan_renewal_locks_active
+   WHERE ` + matchingLockSQL + ` AND NOT EXISTS (SELECT 1 FROM plan_lock_signals g WHERE g.lock_id = l.id AND g.kind = 'sign_in'))
+ WHERE ` + banMatchingOnSQL + `
+ GROUP BY account_id HAVING ?1 = 0 OR last < ?1
+ ORDER BY last DESC LIMIT ?2`
+
 // BansWithoutSignInsBefore lists up to limit accounts of BansWithoutSignIns, those
 // below the cursor beforeID (all when it is 0). nextBeforeID is the cursor of the
 // next page, non-zero when more may remain. Cursors number bans (odd) and
@@ -381,16 +401,7 @@ func (s *Store) BansWithoutSignInsBefore(ctx context.Context, beforeID int64, li
 	if limit <= 0 {
 		return nil, 0, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `
-SELECT MAX(pos) AS last, account_id FROM (
-  SELECT 2 * b.id + 1 AS pos, b.account_id FROM subscription_bans b
-   WHERE b.released_at_utc = '' AND NOT EXISTS (SELECT 1 FROM subscription_ban_signals s WHERE s.ban_id = b.id AND s.kind = 'sign_in')
-  UNION ALL
-  SELECT 2 * l.id, l.account_id FROM plan_renewal_locks l INDEXED BY idx_plan_renewal_locks_active
-   WHERE `+matchingLockSQL+` AND NOT EXISTS (SELECT 1 FROM plan_lock_signals g WHERE g.lock_id = l.id AND g.kind = 'sign_in'))
- WHERE `+banMatchingOnSQL+`
- GROUP BY account_id HAVING ?1 = 0 OR last < ?1
- ORDER BY last DESC LIMIT ?2`, beforeID, limit)
+	rows, err := s.db.QueryContext(ctx, bansWithoutSignInsBeforeSQL, beforeID, limit)
 	if err != nil {
 		return nil, 0, fmt.Errorf("subscription ban: without sign-ins: %w", err)
 	}

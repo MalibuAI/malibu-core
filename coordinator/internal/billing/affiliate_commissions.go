@@ -53,6 +53,19 @@ CREATE TABLE IF NOT EXISTS affiliate_payg_terms (
     referred_account_id TEXT PRIMARY KEY,
     started_at_utc TEXT NOT NULL
 );
+-- Payg commission each referred account has earned its referrer, less returns.
+-- Kept as a total because a busy account has too many ledger rows to add up.
+CREATE TABLE IF NOT EXISTS affiliate_payg_totals (
+    referred_account_id TEXT PRIMARY KEY,
+    commission_credits INTEGER NOT NULL CHECK(commission_credits >= 0)
+);
+-- Accounts that earned before this total existed.
+INSERT INTO affiliate_payg_totals (referred_account_id, commission_credits)
+SELECT t.referred_account_id,
+       COALESCE((SELECT SUM(l.commission_credits) FROM affiliate_ledger l WHERE l.referred_account_id = t.referred_account_id AND l.status <> 'void'), 0)
+     + COALESCE((SELECT SUM(c.commission_credits - c.reversed_credits) FROM affiliate_commission_ledger c WHERE c.kind = 'card_usage' AND c.referred_account_id = t.referred_account_id AND c.status <> 'void'), 0)
+  FROM affiliate_payg_terms t
+ WHERE NOT EXISTS (SELECT 1 FROM affiliate_payg_totals p WHERE p.referred_account_id = t.referred_account_id);
 CREATE INDEX IF NOT EXISTS idx_acl_card_usage ON affiliate_commission_ledger(referred_account_id, id) WHERE kind = 'card_usage';
 CREATE INDEX IF NOT EXISTS idx_acl_referrer_status ON affiliate_commission_ledger(referrer_account_id, status, id);
 CREATE INDEX IF NOT EXISTS idx_acl_pending_mature ON affiliate_commission_ledger(mature_at_utc) WHERE status = 'pending';
@@ -316,15 +329,20 @@ UPDATE affiliate_commission_ledger
 // settled becomes owed.
 func returnCommissionSpendTx(ctx context.Context, conn *sql.Conn, id, returned int64, now time.Time) (int64, error) {
 	var spend, commission, settled, reversed, owed int64
-	var status string
+	var kind, referredID, status string
 	if err := conn.QueryRowContext(ctx, `
-SELECT spend_credits, commission_credits, settled_credits, reversed_credits, owed_credits, status
-  FROM affiliate_commission_ledger WHERE id = ?`, id).Scan(&spend, &commission, &settled, &reversed, &owed, &status); err != nil {
+SELECT kind, referred_account_id, spend_credits, commission_credits, settled_credits, reversed_credits, owed_credits, status
+  FROM affiliate_commission_ledger WHERE id = ?`, id).Scan(&kind, &referredID, &spend, &commission, &settled, &reversed, &owed, &status); err != nil {
 		return 0, fmt.Errorf("affiliate commission: load reversal: %w", err)
 	}
 	take := min(returned, spend)
 	left := spend - take
 	keep := mulDivInt64(commission-reversed, left, spend)
+	if kind == "card_usage" {
+		if err := addPaygCommissionTx(ctx, conn, referredID, keep-(commission-reversed)); err != nil {
+			return 0, err
+		}
+	}
 	reversedAt, ref := "", ""
 	if left == 0 {
 		reversedAt, ref = now.Format(unlimTSFmt), "payment_returned"
@@ -478,6 +496,27 @@ func startAffiliatePaygTermTx(ctx context.Context, conn *sql.Conn, referredID st
 INSERT INTO affiliate_payg_terms (referred_account_id, started_at_utc) VALUES (?, ?)
 ON CONFLICT(referred_account_id) DO NOTHING`, referredID, now.UTC().Format(unlimTSFmt)); err != nil {
 		return fmt.Errorf("affiliate commission: start usage term: %w", err)
+	}
+	return nil
+}
+
+// paygCommissionLeftTx is how much more payg commission the referred account can
+// earn its referrer under the limited terms.
+func paygCommissionLeftTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, referredID string) (int64, error) {
+	var earned int64
+	err := conn.QueryRowContext(ctx, `SELECT commission_credits FROM affiliate_payg_totals WHERE referred_account_id = ?`, referredID).Scan(&earned)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("affiliate commission: payg total: %w", err)
+	}
+	return max(cfg.PaygCommissionCap-earned, 0), nil
+}
+
+// addPaygCommissionTx moves the total that paygCommissionLeftTx reads.
+func addPaygCommissionTx(ctx context.Context, conn *sql.Conn, referredID string, delta int64) error {
+	if _, err := conn.ExecContext(ctx, `
+INSERT INTO affiliate_payg_totals (referred_account_id, commission_credits) VALUES (?1, max(?2, 0))
+ON CONFLICT(referred_account_id) DO UPDATE SET commission_credits = max(commission_credits + ?2, 0)`, referredID, delta); err != nil {
+		return fmt.Errorf("affiliate commission: update payg total: %w", err)
 	}
 	return nil
 }

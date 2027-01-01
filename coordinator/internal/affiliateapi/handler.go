@@ -419,6 +419,7 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request, accoun
 		"ledger":                       dash.Ledger,
 		"payg_crypto_bps":              dash.PaygCryptoBps,
 		"payg_card_bps":                dash.PaygCardBps,
+		"payg_commission_cap_usdc":     formatUSDC(dash.PaygCommissionCap),
 		"new_terms_since_utc":          dash.NewTermsSinceUTC,
 		"unlimited_bps":                dash.UnlimitedBps,
 		"new_terms_months":             dash.NewTermsMonths,

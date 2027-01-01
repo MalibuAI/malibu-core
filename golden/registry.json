@@ -454,6 +454,7 @@
         "billing.sqlite:affiliate_cursors",
         "billing.sqlite:affiliate_fee_returns",
         "billing.sqlite:affiliate_payg_terms",
+        "billing.sqlite:affiliate_payg_totals",
         "billing.sqlite:affiliate_payment_returns",
         "billing.sqlite:affiliate_queue",
         "billing.sqlite:account_payer_wallets",

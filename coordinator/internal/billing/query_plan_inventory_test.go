@@ -603,6 +603,8 @@ UPDATE affiliate_commission_ledger
    SET spend_credits = spend_credits + ?1, commission_credits = commission_credits + ?2, mature_at_utc = ?3
  WHERE id = (SELECT MAX(id) FROM affiliate_commission_ledger WHERE kind = 'card_usage' AND referred_account_id = ?4)
    AND status = 'pending' AND reversed_at_utc = '' AND rate_bps = ?5 AND substr(accrued_at_utc, 1, 10) = ?6`, want: []string{"idx_acl_card_usage"}},
+		{name: "affiliate payg total", class: "hot", src: "affiliate_commissions.go",
+			sql: `SELECT commission_credits FROM affiliate_payg_totals WHERE referred_account_id = ?`, want: []string{"(referred_account_id=?)"}},
 		{name: "affiliate usage term", class: "hot", src: "affiliate_commissions.go",
 			sql: `SELECT started_at_utc FROM affiliate_payg_terms WHERE referred_account_id = ?`, want: []string{"(referred_account_id=?)"}},
 		{name: "affiliate returned payment", class: "hot", src: "affiliate_commissions.go",
@@ -618,7 +620,7 @@ SELECT id, accrued_at_utc FROM affiliate_commission_ledger
  ORDER BY id DESC LIMIT 1`, want: []string{"idx_acl_card_usage"}},
 		{name: "affiliate row to reverse", class: "periodic", src: "affiliate_commissions.go",
 			sql: `
-SELECT spend_credits, commission_credits, settled_credits, reversed_credits, owed_credits, status
+SELECT kind, referred_account_id, spend_credits, commission_credits, settled_credits, reversed_credits, owed_credits, status
   FROM affiliate_commission_ledger WHERE id = ?`, want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
 		{name: "affiliate available commission", class: "periodic", src: "affiliate_commissions.go",
 			sql: `

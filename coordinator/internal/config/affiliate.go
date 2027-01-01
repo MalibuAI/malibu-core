@@ -30,12 +30,15 @@ type AffiliateConfig struct {
 	// or after it; empty (default) keeps every referral on the lifetime terms.
 	// Payg rates replace the tier rates for those accounts. UnlimitedBps pays on
 	// Unlimited fees. CardHoldDays holds card-funded and Unlimited commission.
-	PaygCryptoBps    int64  `yaml:"payg_crypto_bps"`
-	PaygCardBps      int64  `yaml:"payg_card_bps"`
-	UnlimitedBps     int64  `yaml:"unlimited_bps"`
-	NewTermsMonths   int    `yaml:"new_terms_months"`
-	CardHoldDays     int    `yaml:"card_hold_days"`
-	NewTermsSinceUTC string `yaml:"new_terms_since_utc"`
+	PaygCryptoBps int64 `yaml:"payg_crypto_bps"`
+	PaygCardBps   int64 `yaml:"payg_card_bps"`
+	// PaygCommissionCap is the most one referred account can earn its referrer on
+	// payg usage under the limited terms, by crypto and card together.
+	PaygCommissionCap int64  `yaml:"payg_commission_cap_credits"`
+	UnlimitedBps      int64  `yaml:"unlimited_bps"`
+	NewTermsMonths    int    `yaml:"new_terms_months"`
+	CardHoldDays      int    `yaml:"card_hold_days"`
+	NewTermsSinceUTC  string `yaml:"new_terms_since_utc"`
 	// The buyers' bonus on a first top-up for those accounts: first_deposit_bonus_bps
 	// by crypto, BuyerCardTopupBps by card, up to BuyerTopupBonusCap. Older referrals
 	// keep first_deposit_bonus_cap_credits.
@@ -63,6 +66,7 @@ func DefaultAffiliateConfig() AffiliateConfig {
 		FirstDepositBonusCap:           20_000_000, // $20.00 max bonus
 		CreditConversionBonusBps:       1000,       // +10% bonus when converting to Malibu credit
 		BuyerTopupBonusCap:             15_000_000, // $15.00 max bonus on the limited terms
+		PaygCommissionCap:              50_000_000, // $50.00 payg commission per referred account
 		NewTermsMonths:                 12,
 		CardHoldDays:                   30,
 	}
@@ -159,6 +163,9 @@ func (c Config) validateAffiliate() error {
 	}
 	if a.PaygCryptoBps == 0 {
 		return fmt.Errorf("affiliate.payg_crypto_bps must be > 0 when new_terms_since_utc is set")
+	}
+	if a.PaygCommissionCap <= 0 {
+		return fmt.Errorf("affiliate.payg_commission_cap_credits must be > 0 when new_terms_since_utc is set")
 	}
 	if t := a.WithDefaults(); t.NewTermsMonths < 1 || t.NewTermsMonths > 36 || t.CardHoldDays < 1 || t.CardHoldDays > 90 {
 		return fmt.Errorf("affiliate.new_terms_months must be in [1, 36] and card_hold_days in [1, 90]")

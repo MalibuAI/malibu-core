@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-ehbp"
+	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
@@ -768,4 +769,211 @@ func TestEHBPRoutedQueuesForSlotThenServes(t *testing.T) {
 		t.Fatalf("admitCount=%d want 1", admitCount.Load())
 	}
 	assertPoolIdle(t, pool)
+}
+
+func TestEHBPResellerChildBlockedModels(t *testing.T) {
+	teeIdentity, err := ehbp.NewIdentity()
+	if err != nil {
+		t.Fatalf("NewIdentity tee: %v", err)
+	}
+	teeConfig, err := teeIdentity.MarshalConfig()
+	if err != nil {
+		t.Fatalf("MarshalConfig tee: %v", err)
+	}
+	teeFP := ehbp.ConfigFingerprint(teeConfig)
+
+	const (
+		paidModel    = "paid-model-tee"
+		blockedModel = "blocked-model-free"
+		blockedAlias = "stealth-tee-alias"
+	)
+
+	var teeChatCalls atomic.Int32
+	teeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case ehbp.KeysPath:
+			w.Header().Set("Content-Type", ehbp.KeysMediaType)
+			w.Header().Set(ehbpKeyIDHeader, teeFP)
+			_, _ = w.Write(teeConfig)
+		case "/v1/chat/completions":
+			teeChatCalls.Add(1)
+			_, respCtx, err := teeIdentity.DecryptFullRequestBody(r, 1<<20)
+			if err != nil {
+				ehbp.WriteProblemKeyConfig(w, err.Error())
+				return
+			}
+			w.Header().Add("Trailer", ehbpUsagePromptHdr)
+			w.Header().Add("Trailer", ehbpUsageCompletionHdr)
+			encWriter, err := teeIdentity.SetupDerivedResponseEncryption(w, respCtx)
+			if err != nil {
+				t.Errorf("SetupDerivedResponseEncryption: %v", err)
+				return
+			}
+			w.Header().Set(ehbpKeyIDHeader, teeFP)
+			_, _ = encWriter.Write([]byte(`{"id":"chatcmpl-ok","choices":[{"message":{"content":"ok"}}]}`))
+			_ = encWriter.Finish()
+			w.Header().Set(ehbpUsagePromptHdr, "5")
+			w.Header().Set(ehbpUsageCompletionHdr, "3")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer teeSrv.Close()
+
+	var admitCalls atomic.Int32
+	var coordChatCalls atomic.Int32
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+		case "/internal/routing":
+			writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case "/internal/routed-billing/admit":
+			n := admitCalls.Add(1)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "rh_ehbp_child_" + strconv.Itoa(int(n)), AccountID: "acct-ehbp-child", RequestID: "r-" + strconv.Itoa(int(n)),
+				Model: paidModel, NormalizedModel: paidModel, Funding: "prepaid", Day: "2026-12-07", BoundCredits: 500,
+			})
+		case "/internal/routed-billing/close":
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 10})
+		case "/v1/chat/completions":
+			coordChatCalls.Add(1)
+			writeError(w, http.StatusBadGateway, "api_error", "unexpected_coord_dispatch", "should not dispatch to coordinator")
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer coordSrv.Close()
+
+	var srv *Server
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Features.EHBP = config.EHBPConfig{Enabled: true, MaxRequestBytes: 1 << 20}
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled:             true,
+			BaseURL:             teeSrv.URL,
+			APIKey:              "tee-secret",
+			TimeoutSeconds:      10,
+			MaxConcurrency:      4,
+			PerModelConcurrency: 2,
+			Models: []config.RouterBackendModelConfig{
+				{
+					ID:              paidModel,
+					MaxOutputTokens: 256,
+					ContextWindow:   8192,
+					EHBPEnabled:     true,
+					EHBPUpstreamURL: teeSrv.URL,
+				},
+				{
+					ID:              blockedModel,
+					Aliases:         []string{blockedAlias},
+					MaxOutputTokens: 256,
+					ContextWindow:   8192,
+					EHBPEnabled:     true,
+					EHBPUpstreamURL: teeSrv.URL,
+				},
+			},
+		}
+	}, func(s *Server) { srv = s })
+
+	// Sanity check precondition: alias itself must NOT be caught by the pre-match check,
+	// so case (b) specifically proves the post-match teeModel.ID check blocks alias bypasses.
+	if srv.isResellerChildBlockedModel(blockedAlias) {
+		t.Fatalf("expected alias %q not to be directly blocked before model resolution", blockedAlias)
+	}
+	if !srv.isResellerChildBlockedModel(blockedModel) {
+		t.Fatalf("expected %q to be recognized as a blocked model", blockedModel)
+	}
+
+	ctx := context.Background()
+	acctID := "acct-ehbp-child"
+	if err := store.CreateAccount(ctx, storage.Account{
+		AccountID: acctID, Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "default", CreatedAt: fixedNow(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	normalKey, _ := issueKey(t, store, cfg, acctID)
+
+	km := auth.NewKeyManager(cfg.Auth.KeyPrefix, cfg.Auth.KeyHash, cfg.Auth.KeyHashSecret)
+	childKey, childRec, err := km.GenerateResellerChild(acctID)
+	if err != nil {
+		t.Fatalf("GenerateResellerChild: %v", err)
+	}
+	if err := store.CreateResellerKeyAtomic(ctx, storage.ResellerKeyCreateParams{
+		Key:                childRec,
+		AllowedModels:      []string{},
+		DefaultTrustTier:   "standard",
+		Actor:              "operator",
+		RequestID:          "req-ehbp-child-setup",
+		MaxActiveChildKeys: 10,
+		MintLimitPerMinute: 10,
+		MintLimitPerDay:    100,
+	}, fixedNow()); err != nil {
+		t.Fatalf("CreateResellerKeyAtomic: %v", err)
+	}
+
+	gwSrv := httptest.NewServer(h)
+	defer gwSrv.Close()
+
+	sendEHBP := func(key, model string) (int, string) {
+		t.Helper()
+		tr, err := ehbp.NewTransport(gwSrv.URL, ehbp.WithKeysQuery("model="+model))
+		if err != nil {
+			t.Fatalf("NewTransport(%s): %v", model, err)
+		}
+		client := &http.Client{Transport: tr}
+		req, err := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(ehbpModelHeader, model)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("do(%s): %v", model, err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+
+	// (a) Reseller child key calling blocked/free-tier model returns 403 and never dispatches or opens a hold.
+	if status, body := sendEHBP(childKey, blockedModel); status != http.StatusForbidden ||
+		!strings.Contains(body, errCodeChildKeyForbidden) ||
+		!strings.Contains(body, "Free-tier models are not allowed for this child key") {
+		t.Fatalf("(a) blocked model: got status=%d body=%s", status, body)
+	}
+	if admitCalls.Load() != 0 || teeChatCalls.Load() != 0 || coordChatCalls.Load() != 0 {
+		t.Fatalf("(a) unexpected side effects: admit=%d tee=%d coord=%d", admitCalls.Load(), teeChatCalls.Load(), coordChatCalls.Load())
+	}
+
+	// (b) Reseller child key calling an alias that resolves to a blocked/free-tier model returns 403 and never dispatches or opens a hold.
+	if status, body := sendEHBP(childKey, blockedAlias); status != http.StatusForbidden ||
+		!strings.Contains(body, errCodeChildKeyForbidden) ||
+		!strings.Contains(body, "Free-tier models are not allowed for this child key") {
+		t.Fatalf("(b) alias bypass: got status=%d body=%s", status, body)
+	}
+	if admitCalls.Load() != 0 || teeChatCalls.Load() != 0 || coordChatCalls.Load() != 0 {
+		t.Fatalf("(b) unexpected side effects: admit=%d tee=%d coord=%d", admitCalls.Load(), teeChatCalls.Load(), coordChatCalls.Load())
+	}
+
+	// (c) Reseller child key calling an allowed paid model is NOT blocked.
+	if status, body := sendEHBP(childKey, paidModel); status != http.StatusOK || !strings.Contains(body, "chatcmpl-ok") {
+		t.Fatalf("(c) allowed paid model: got status=%d body=%s", status, body)
+	}
+	if admitCalls.Load() != 1 || teeChatCalls.Load() != 1 || coordChatCalls.Load() != 0 {
+		t.Fatalf("(c) unexpected dispatch counts: admit=%d tee=%d coord=%d", admitCalls.Load(), teeChatCalls.Load(), coordChatCalls.Load())
+	}
+
+	// (d) Non-child key calling the free-tier model is unaffected.
+	if status, body := sendEHBP(normalKey, blockedModel); status != http.StatusOK || !strings.Contains(body, "chatcmpl-ok") {
+		t.Fatalf("(d) non-child key on free-tier model: got status=%d body=%s", status, body)
+	}
+	if admitCalls.Load() != 2 || teeChatCalls.Load() != 2 || coordChatCalls.Load() != 0 {
+		t.Fatalf("(d) unexpected dispatch counts: admit=%d tee=%d coord=%d", admitCalls.Load(), teeChatCalls.Load(), coordChatCalls.Load())
+	}
 }

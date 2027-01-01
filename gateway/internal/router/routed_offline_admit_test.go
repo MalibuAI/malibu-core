@@ -1,10 +1,12 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -306,7 +308,7 @@ func TestClassifyLateAdmitDispositions(t *testing.T) {
 		{409, body("routed_hold_conflict", nil), lateAdmitSeal, ""},
 		{409, body("routed_request_open_hold", map[string]any{"hold_id": "rh_online"}), lateAdmitOpenHold, ""},
 		{409, body("routed_request_open_hold", nil), lateAdmitRetryLimit, ""},
-		{409, body("routed_request_already_settled", nil), lateAdmitSeal, ""},
+		{409, body("routed_request_already_settled", nil), lateAdmitAlreadySettled, ""},
 		{409, body("late_admit_not_eligible", nil), lateAdmitSeal, ""},
 		{503, body("routed_billing_unavailable", nil), lateAdmitUnavailable, ""},
 		{0, nil, lateAdmitUnavailable, ""},
@@ -323,6 +325,9 @@ func TestClassifyLateAdmitDispositions(t *testing.T) {
 		if got.action != tc.action || got.closeHoldID != tc.closeHold {
 			t.Fatalf("status %d body %s: got %+v want %s/%s", tc.status, tc.body, got, tc.action, tc.closeHold)
 		}
+	}
+	if got := classifyLateAdmit(409, body("routed_request_already_settled", nil), own, false); got.action != lateAdmitAlreadySettled || got.label != "already_settled" {
+		t.Fatalf("already settled classification: got %+v want action=%s label=already_settled", got, lateAdmitAlreadySettled)
 	}
 	// A zero-bound class record is never sealed on an invalid answer (an
 	// older coordinator cannot parse offline_class): it is retried toward
@@ -655,6 +660,12 @@ func TestRoutedOfflineRedriveDispositions(t *testing.T) {
 					c.closeBody = map[string]any{"hold_id": resp.HoldID, "gross_credits": 50, "overdraft_credits": 30}
 				}
 			})
+			var logBuf bytes.Buffer
+			if tc.name == "already settled" || tc.name == "not eligible" {
+				prev := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+				defer slog.SetDefault(prev)
+			}
 			h.startup(t)
 			_, lates, closes := coord.counts()
 			if lates != 1 || closes != tc.want.closes {
@@ -689,6 +700,23 @@ func TestRoutedOfflineRedriveDispositions(t *testing.T) {
 			}
 			if tc.name == "open hold seals without a close" && !strings.Contains(h.srv.routedOfflinePrometheus(), `gateway_routed_late_admit_replays_total{disposition="open_hold_sealed_unclosed"} 1`) {
 				t.Fatalf("open hold metric: %s", h.srv.routedOfflinePrometheus())
+			}
+			if tc.name == "already settled" {
+				if !strings.Contains(h.srv.routedOfflinePrometheus(), `gateway_routed_late_admit_replays_total{disposition="already_settled"} 1`) {
+					t.Fatalf("already settled metric: %s", h.srv.routedOfflinePrometheus())
+				}
+				logs := logBuf.String()
+				if !strings.Contains(logs, "routed late admit already settled; sealing the offline record without a duplicate charge") {
+					t.Fatalf("already settled log missing accurate message: %s", logs)
+				}
+				if strings.Contains(logs, "routed late admit refused; sealing the offline record without a charge") {
+					t.Fatalf("already settled log emitted inaccurate refused message: %s", logs)
+				}
+			}
+			if tc.name == "not eligible" {
+				if !strings.Contains(logBuf.String(), "routed late admit refused; sealing the offline record without a charge") {
+					t.Fatalf("not eligible log missing refused message: %s", logBuf.String())
+				}
 			}
 			if tc.name == "accepted then close" && !strings.Contains(h.srv.routedOfflinePrometheus(), "gateway_routed_offline_overdraft_credits_total 30") {
 				t.Fatalf("overdraft metric: %s", h.srv.routedOfflinePrometheus())

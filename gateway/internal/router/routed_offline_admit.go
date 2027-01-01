@@ -1319,9 +1319,9 @@ const (
 	lateAdmitOpenHold       = "open_hold"
 	lateAdmitAlreadySettled = "already_settled"
 	lateAdmitSeal           = "seal"
-	lateAdmitRetry       = "retry"         // not counted toward the retry limit
-	lateAdmitRetryLimit  = "retry_limited" // counted; quarantined at the limit
-	lateAdmitUnavailable = "unavailable"   // transport / 5xx
+	lateAdmitRetry          = "retry"         // not counted toward the retry limit
+	lateAdmitRetryLimit     = "retry_limited" // counted; quarantined at the limit
+	lateAdmitUnavailable    = "unavailable"   // transport / 5xx
 )
 
 type lateAdmitResult struct {

@@ -772,6 +772,16 @@ func TestEHBPRoutedQueuesForSlotThenServes(t *testing.T) {
 }
 
 func TestEHBPResellerChildBlockedModels(t *testing.T) {
+	coordIdentity, err := ehbp.NewIdentity()
+	if err != nil {
+		t.Fatalf("NewIdentity coord: %v", err)
+	}
+	coordConfig, err := coordIdentity.MarshalConfig()
+	if err != nil {
+		t.Fatalf("MarshalConfig coord: %v", err)
+	}
+	coordFP := ehbp.ConfigFingerprint(coordConfig)
+
 	teeIdentity, err := ehbp.NewIdentity()
 	if err != nil {
 		t.Fatalf("NewIdentity tee: %v", err)
@@ -783,9 +793,10 @@ func TestEHBPResellerChildBlockedModels(t *testing.T) {
 	teeFP := ehbp.ConfigFingerprint(teeConfig)
 
 	const (
-		paidModel    = "paid-model-tee"
-		blockedModel = "blocked-model-free"
-		blockedAlias = "stealth-tee-alias"
+		paidModel        = "paid-model-tee"
+		blockedModel     = "blocked-model-free"
+		blockedAlias     = "stealth-tee-alias"
+		unconfiguredFree = "unconfigured-free"
 	)
 
 	var teeChatCalls atomic.Int32
@@ -830,6 +841,13 @@ func TestEHBPResellerChildBlockedModels(t *testing.T) {
 			writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
 		case "/poolz":
 			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case "/v1/ehbp/keys":
+			writeJSON(w, http.StatusOK, ehbpKeyJSONPayload{
+				KeyID:        coordFP,
+				ConfigBase64: base64.StdEncoding.EncodeToString(coordConfig),
+				ModelID:      unconfiguredFree,
+				Boundary:     "provider",
+			})
 		case "/internal/routed-billing/admit":
 			n := admitCalls.Add(1)
 			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
@@ -840,7 +858,23 @@ func TestEHBPResellerChildBlockedModels(t *testing.T) {
 			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 10})
 		case "/v1/chat/completions":
 			coordChatCalls.Add(1)
-			writeError(w, http.StatusBadGateway, "api_error", "unexpected_coord_dispatch", "should not dispatch to coordinator")
+			_, respCtx, err := coordIdentity.DecryptFullRequestBody(r, 1<<20)
+			if err != nil {
+				ehbp.WriteProblemKeyConfig(w, err.Error())
+				return
+			}
+			w.Header().Add("Trailer", ehbpUsagePromptHdr)
+			w.Header().Add("Trailer", ehbpUsageCompletionHdr)
+			encWriter, err := coordIdentity.SetupDerivedResponseEncryption(w, respCtx)
+			if err != nil {
+				t.Errorf("SetupDerivedResponseEncryption coord: %v", err)
+				return
+			}
+			w.Header().Set(ehbpKeyIDHeader, coordFP)
+			_, _ = encWriter.Write([]byte(`{"id":"chatcmpl-coord","choices":[{"message":{"content":"coord-ok"}}]}`))
+			_ = encWriter.Finish()
+			w.Header().Set(ehbpUsagePromptHdr, "5")
+			w.Header().Set(ehbpUsageCompletionHdr, "3")
 		default:
 			writeJSON(w, http.StatusOK, map[string]any{})
 		}
@@ -886,6 +920,12 @@ func TestEHBPResellerChildBlockedModels(t *testing.T) {
 	}
 	if !srv.isResellerChildBlockedModel(blockedModel) {
 		t.Fatalf("expected %q to be recognized as a blocked model", blockedModel)
+	}
+	if !srv.isResellerChildBlockedModel(unconfiguredFree) {
+		t.Fatalf("expected %q to be recognized as a blocked model", unconfiguredFree)
+	}
+	if _, isTEE, err := srv.matchEHBPTEEModel(context.Background(), unconfiguredFree); err != nil || isTEE {
+		t.Fatalf("expected %q to be non-TEE so pre-match guard is independently falsified: isTEE=%v err=%v", unconfiguredFree, isTEE, err)
 	}
 
 	ctx := context.Background()
@@ -949,6 +989,17 @@ func TestEHBPResellerChildBlockedModels(t *testing.T) {
 	}
 	if admitCalls.Load() != 0 || teeChatCalls.Load() != 0 || coordChatCalls.Load() != 0 {
 		t.Fatalf("(a) unexpected side effects: admit=%d tee=%d coord=%d", admitCalls.Load(), teeChatCalls.Load(), coordChatCalls.Load())
+	}
+
+	// (a2) Reseller child key calling a non-TEE free-tier model returns 403 and never dispatches
+	// to either the coordinator or upstream (independently falsifies the pre-match check in handleEHBPChat).
+	if status, body := sendEHBP(childKey, unconfiguredFree); status != http.StatusForbidden ||
+		!strings.Contains(body, errCodeChildKeyForbidden) ||
+		!strings.Contains(body, "Free-tier models are not allowed for this child key") {
+		t.Fatalf("(a2) non-TEE blocked model: got status=%d body=%s", status, body)
+	}
+	if admitCalls.Load() != 0 || teeChatCalls.Load() != 0 || coordChatCalls.Load() != 0 {
+		t.Fatalf("(a2) unexpected side effects: admit=%d tee=%d coord=%d", admitCalls.Load(), teeChatCalls.Load(), coordChatCalls.Load())
 	}
 
 	// (b) Reseller child key calling an alias that resolves to a blocked/free-tier model returns 403 and never dispatches or opens a hold.

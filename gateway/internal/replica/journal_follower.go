@@ -207,6 +207,10 @@ type JournalFollowerStatus struct {
 	Unreachable bool
 	// Stopped: Close was called.
 	Stopped bool
+	// Archives counts the mirror's archives (<dir>.<unix-ts>[-N]); at
+	// JournalMaxArchives the follower stops archiving and an operator must
+	// remove settled ones.
+	Archives int
 	// VerifyFailures counts prefix hash mismatches; PullErrors failed
 	// requests and writes by code.
 	VerifyFailures uint64
@@ -673,9 +677,11 @@ func (f *JournalFollower) openLocked() error {
 		return err
 	}
 	f.opened = true
+	archives, _ := countJournalArchives(f.Dir)
 	f.setStatus(func(st *JournalFollowerStatus) {
 		st.SourceDatabase = src.DatabaseID
 		st.Segments = len(local)
+		st.Archives = archives
 	})
 	return nil
 }
@@ -1105,10 +1111,15 @@ func (f *JournalFollower) rotateLocked(reason string) error {
 		f.pullError("rotate_wait")
 		return fmt.Errorf("%w (%s)", errJournalRotateWait, reason)
 	}
-	if n, err := countJournalArchives(f.Dir); err != nil {
+	n, err := countJournalArchives(f.Dir)
+	if err != nil {
 		return err
-	} else if n >= JournalMaxArchives {
+	}
+	f.setStatus(func(st *JournalFollowerStatus) { st.Archives = n })
+	if n >= JournalMaxArchives {
 		f.pullError("archive_limit")
+		slog.Error("replication standby: journal mirror has too many archives; it writes nothing until an operator removes settled ones",
+			"archives", n, "reason", reason)
 		return fmt.Errorf("%w (%d; %s)", errJournalArchives, n, reason)
 	}
 	base := f.Dir + "." + strconv.FormatInt(f.now().Unix(), 10)
@@ -1129,6 +1140,7 @@ func (f *JournalFollower) rotateLocked(reason string) error {
 		return fmt.Errorf("%w: archive journal mirror: %w", errJournalWrite, err)
 	}
 	f.lastRotate = f.now()
+	f.setStatus(func(st *JournalFollowerStatus) { st.Archives = n + 1 })
 	fail := func(err error) error {
 		// The lock now locks the archive: drop it and open afresh.
 		if f.lock != nil {
@@ -1136,6 +1148,9 @@ func (f *JournalFollower) rotateLocked(reason string) error {
 			f.lock = nil
 		}
 		f.opened = false
+		// Nothing describes the archived directory any more.
+		f.local, f.foreign, f.deleteBlocked = map[string]int64{}, false, false
+		f.haveSrc, f.src = false, JournalMirrorSource{}
 		f.pullError("write")
 		return fmt.Errorf("%w: %w", errJournalWrite, err)
 	}

@@ -1433,8 +1433,17 @@ func TestJournalMirrorArchivesAreBounded(t *testing.T) {
 	if len(archives) != replica.JournalMaxArchives {
 		t.Fatalf("archives %d, want %d", len(archives), replica.JournalMaxArchives)
 	}
-	if st := f.Status(); st.LastError != "archive_limit" {
+	st := f.Status()
+	if st.LastError != "archive_limit" {
 		t.Fatalf("last_error %q", st.LastError)
+	}
+	if p := journalReplicaStatus(f, time.Now()); p.Archives != replica.JournalMaxArchives {
+		t.Fatalf("journal_replica.archives %d, want %d", p.Archives, replica.JournalMaxArchives)
+	}
+	var b strings.Builder
+	journalReplicaMetrics(&b, f, time.Now())
+	if !strings.Contains(b.String(), fmt.Sprintf("gateway_settlement_journal_replica_archives %d\n", replica.JournalMaxArchives)) {
+		t.Fatalf("metrics:\n%s", b.String())
 	}
 }
 
@@ -2014,5 +2023,195 @@ func TestJournalMirrorUnknownClosedValueIsNoMark(t *testing.T) {
 	converge(t, f)
 	if a, _ := filepath.Glob(mirror + ".*"); len(a) != 1 {
 		t.Fatalf("archives %v, want one", a)
+	}
+}
+
+// A torn tail appended under a running follower is cut at the next
+// write error, and the mirror converges.
+func TestJournalMirrorTornTailWhileRunningIsCut(t *testing.T) {
+	p := newMirrorPrimary(t, 1<<20)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	p.effect(journal.EffectSettle)
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	for name := range mirrorSegments(t, mirror) {
+		fd, err := os.OpenFile(filepath.Join(mirror, name), os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fd.Write([]byte(`{"v":1,"kind":"eff`))
+		_ = fd.Close()
+	}
+	p.effect(journal.EffectSettle)
+	for i := 0; i < 5; i++ {
+		_, _ = f.Pass(context.Background())
+	}
+	converge(t, f)
+	assertMirrorEqual(t, p, mirror)
+}
+
+// A segment about to go whose only unresolved effect is quarantined
+// archives the mirror, like an unsealed one.
+func TestJournalMirrorQuarantineKeepsSegment(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	k := p.effect(journal.EffectSettle)
+	if err := p.journal().WriteQuarantine(k, "test", 1); err != nil {
+		t.Fatal(err)
+	}
+	p.effect(journal.EffectSettle)
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	res, _ := journal.ScanDir(mirror)
+	if res.Quarantined == 0 {
+		t.Fatalf("setup: %+v", res)
+	}
+	// Seal the unsealed one so only the quarantine remains unresolved.
+	p.seal(p.keys[1])
+	p.effect(journal.EffectSettle)
+	converge(t, f)
+	p.seal(p.keys[2])
+	p.restart()
+	converge(t, f)
+	if n := len(unsealedKeys(t, mirror)); n != 0 {
+		t.Logf("setup: %d unsealed remain", n)
+	}
+	if err := p.journal().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(p.dir); err != nil {
+		t.Fatal(err)
+	}
+	p.open()
+	p.effect(journal.EffectRoutedDispatch)
+	for i := 0; i < 3; i++ {
+		_, _ = f.Pass(context.Background())
+	}
+	a, _ := filepath.Glob(mirror + ".*")
+	res, _ = journal.ScanDir(mirror)
+	if len(a) == 0 && res.Quarantined == 0 {
+		t.Fatal("quarantined effect deleted without archive")
+	}
+}
+
+// With the identity check not due and a planned-promote mark set, the
+// re-check before deletions is what archives the mirror of another
+// database instead of emptying it.
+func TestJournalMirrorIdentityRecheckBeforeDeletions(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	for i := 0; i < 5; i++ {
+		p.effect(journal.EffectSettle)
+	}
+	parent := t.TempDir()
+	mirror := filepath.Join(parent, replica.JournalMirrorDirName)
+	f := p.follower(mirror)
+	converge(t, f)
+	if err := f.MarkPlannedPromote(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	other := newMirrorPrimary(t, 4096)
+	other.gen.Store("aaaaaaaaaaaa/5") // same db, newer gen: the planned reuse
+	other.effect(journal.EffectSettle)
+	f = other.follower(mirror)
+	f.ManifestInterval = time.Hour
+	defer func() { _ = f.Close() }()
+	converge(t, f) // mark cleared, old segments gone
+	// Now the peer answers for another database with an empty-ish journal.
+	third := newMirrorPrimary(t, 4096)
+	third.gen.Store("bbbbbbbbbbbb/1")
+	for i := 0; i < 3; i++ {
+		other.effect(journal.EffectSettle)
+	}
+	converge(t, f)
+	held := len(unsealedKeys(t, mirror))
+	if err := f.MarkPlannedPromote(); err != nil { // as if promoted and demoted again
+		t.Fatal(err)
+	}
+	f.BaseURL, f.Client = third.srv.URL, third.client
+	for i := 0; i < 3; i++ {
+		_, _ = f.Pass(context.Background())
+	}
+	a, _ := filepath.Glob(mirror + ".*")
+	if len(a) == 0 {
+		t.Fatalf("mirror of another database (%d unsealed) emptied, not archived", held)
+	}
+}
+
+// The planned-promote mark is written only by a successful, non-dry-run
+// promote with sync_final.
+func TestJournalMirrorMarkOnlyOnSuccessfulSyncFinalPromote(t *testing.T) {
+	post := func(t *testing.T, h *promoteHarness, body string) int {
+		req := httptest.NewRequest(http.MethodPost, "/admin/replication/promote", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer op-token")
+		rr := httptest.NewRecorder()
+		h.ctrl.handler().ServeHTTP(rr, req)
+		return rr.Code
+	}
+	closed := func(t *testing.T, h *promoteHarness) string {
+		src, _, _ := replica.ReadJournalMirrorSource(h.mirror)
+		return src.Closed
+	}
+	for _, tc := range []struct {
+		name, body string
+		ok         bool
+	}{
+		{"dry_run", `{"dry_run":true,"sync_final":true}`, true},
+		{"failed", `{"dry_run":false,"sync_final":true,"min_generation":18446744073709551615}`, false},
+		{"no_sync_final", `{"dry_run":false,"sync_final":false}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPromoteHarness(t)
+			if _, err := h.ctrl.journal.f.Pass(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "no_sync_final" {
+				var eb bytes.Buffer
+				if _, err := runSyncFinalCore(context.Background(), h.ctrl.repl, h.ctrl.dbs, h.ctrl.followers, &eb); err != nil {
+					t.Fatalf("setup sync: %v %s", err, eb.String())
+				}
+			}
+			code := post(t, h, tc.body)
+			if (code == http.StatusOK) != tc.ok {
+				t.Fatalf("setup: promote answered %d", code)
+			}
+			if c := closed(t, h); c != "" {
+				t.Fatalf("mark %q written by a %s promote", c, tc.name)
+			}
+		})
+	}
+}
+
+// A promote while the mirror loop waits out the 60 s unsupported retry
+// does not wait for it: the loop holds nothing between passes.
+func TestJournalMirrorPromoteDuringRetryWait(t *testing.T) {
+	h := newPromoteHarness(t)
+	inner := h.p.wrap.Load().(func(http.Handler) http.Handler)
+	h.p.setWrap(func(next http.Handler) http.Handler {
+		wrapped := inner(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/peer/v1/journal") {
+				http.NotFound(w, r) // the routes are absent
+				return
+			}
+			wrapped.ServeHTTP(w, r)
+		})
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.ctrl.runJournalMirror(ctx)
+	deadline := time.Now().Add(10 * time.Second)
+	for h.ctrl.journal.f.Status().LastError != "unsupported" {
+		if time.Now().After(deadline) {
+			t.Fatalf("setup: never unsupported: %+v", h.ctrl.journal.f.Status())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	start := time.Now()
+	h.promote(t)
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("promote took %v", d)
 	}
 }

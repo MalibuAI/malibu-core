@@ -314,6 +314,7 @@ type journalReplicaPayload struct {
 	Verified       bool     `json:"verified"`
 	VerifiedAt     string   `json:"verified_at,omitempty"`
 	Unsealed       *int     `json:"unsealed"`
+	Archives       int      `json:"archives"`
 	LastError      string   `json:"last_error"`
 }
 
@@ -329,6 +330,7 @@ func journalReplicaStatus(f *replica.JournalFollower, now time.Time) *journalRep
 		Segments:       st.Segments,
 		LagBytes:       st.LagBytes,
 		Verified:       st.Verified,
+		Archives:       st.Archives,
 		LastError:      st.LastError,
 	}
 	if !st.CaughtUpAt.IsZero() {
@@ -362,6 +364,9 @@ func journalReplicaMetrics(b *strings.Builder, f *replica.JournalFollower, now t
 	b.WriteString("# HELP gateway_settlement_journal_replica_verify_failures_total Journal mirror segments that differed from the primary's prefix hash.\n")
 	b.WriteString("# TYPE gateway_settlement_journal_replica_verify_failures_total counter\n")
 	fmt.Fprintf(b, "gateway_settlement_journal_replica_verify_failures_total %d\n", st.VerifyFailures)
+	b.WriteString("# HELP gateway_settlement_journal_replica_archives Journal mirror archives kept beside the mirror; at 8 the mirror stops.\n")
+	b.WriteString("# TYPE gateway_settlement_journal_replica_archives gauge\n")
+	fmt.Fprintf(b, "gateway_settlement_journal_replica_archives %d\n", st.Archives)
 	b.WriteString("# HELP gateway_settlement_journal_replica_pull_errors_total Failed journal mirror requests and writes, by code.\n")
 	b.WriteString("# TYPE gateway_settlement_journal_replica_pull_errors_total counter\n")
 	codes := make([]string, 0, len(st.PullErrors))

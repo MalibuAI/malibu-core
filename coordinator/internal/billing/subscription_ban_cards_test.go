@@ -76,7 +76,8 @@ func TestBannedCardListing(t *testing.T) {
 	check("off", "rsl_1", "rsl_1", 0, 1)
 	must(store.MarkBannedCardRemoveRefused(ctx, "rsl_1", "fp_1", now))
 	check("remove refused deferred", "rsl_1", "rsl_1", 0, 0)
-	if remove, err := store.ReleasedCardsToUnlist(ctx, "rsl_1", "rsl_1", now.Add(time.Minute), 10); err != nil || len(remove) != 1 || remove[0] != "fp_1" {
+	refusedBefore = now.Add(time.Minute) // backoff elapsed
+	if remove, err := store.ReleasedCardsToUnlist(ctx, "rsl_1", "rsl_1", refusedBefore, 10); err != nil || len(remove) != 1 || remove[0] != "fp_1" {
 		t.Fatalf("remove refused retry after backoff: %v %v", remove, err)
 	}
 

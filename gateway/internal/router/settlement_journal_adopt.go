@@ -1,0 +1,173 @@
+package router
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
+)
+
+// Adopting a former primary's journal mirror after an unplanned promotion:
+// a peer pass, except that effects which may still be live on the old
+// primary keep a grace window (routed_dispatch, ambiguous admit cancels,
+// media_admit), and settle effects sealed after the promoted database copy's
+// watermark are re-driven once (journal.ScanOptions.Revalidate), since a
+// seal proves only that the old primary's database had them. The mirror is
+// never pruned: cmd/gateway renames it whole once settled.
+
+const (
+	// adoptedUnlimitedDispatchGrace: an Unlimited or Pass dispatch runs for
+	// at most unlimitedMaxRequestBudget after its record is written, plus
+	// its close; still below the coordinator's 25 min stale-hold reaper.
+	adoptedUnlimitedDispatchGrace = unlimitedMaxRequestBudget + 2*time.Minute
+	// adoptedMediaAdmitGrace: the longest media job (an image or audio
+	// request: the upstream timeout plus the write timeout).
+	adoptedMediaAdmitGrace = time.Duration(config.MaxImageModelTimeoutSeconds)*time.Second + imageWriteTimeout + time.Minute
+)
+
+// adoptedDispatchGrace is how long an adopted hold without its close waits:
+// past the longest routed request bound (stream ceiling, non-stream
+// timeout, router timeout; validated under the coordinator's 3 h routed
+// reaper) plus a close margin, and never less than the Unlimited budget.
+// The journaled funding cannot tell them apart: Unlimited and Pass holds
+// are journaled as "prepaid" too.
+func (s *Server) adoptedDispatchGrace(routedGrace time.Duration) time.Duration {
+	t := s.cfg.Timeouts
+	longest := time.Duration(max(t.StreamCeilingMaxSeconds, t.NonStreamRequestSeconds, t.CoordinatorRequestSeconds, s.cfg.RouterBackend.TimeoutSeconds)) * time.Second
+	return max(routedGrace, adoptedUnlimitedDispatchGrace, longest+2*time.Minute)
+}
+
+// revalidatingJournal is a journal that can list sealed settle effects.
+type revalidatingJournal interface {
+	ScanWith(journal.ScanOptions) (journal.ScanResult, error)
+}
+
+func scanForRecovery(j SettlementJournal, adopt *journal.ScanOptions) (journal.ScanResult, error) {
+	if adopt == nil {
+		return j.Scan()
+	}
+	rj, ok := j.(revalidatingJournal)
+	if !ok {
+		return journal.ScanResult{}, errors.New("adopted settlement journal cannot list sealed effects")
+	}
+	return rj.ScanWith(*adopt)
+}
+
+// RecoverAdoptedSettlementJournal runs one adoption pass over j, the mirror
+// of a former primary's journal. Settle effects sealed at or after
+// sealedSince are re-driven too (zero: every sealed settle effect). The
+// caller holds the mirror's lock and runs one pass at a time.
+func (s *Server) RecoverAdoptedSettlementJournal(ctx context.Context, j SettlementJournal, limit int, sealedSince time.Time) (SettlementJournalRecoverySummary, error) {
+	if j == nil {
+		return SettlementJournalRecoverySummary{}, fmt.Errorf("adopted settlement journal must be set")
+	}
+	return s.recoverSettlementJournalIn(ctx, j, limit, false, true, false, &journal.ScanOptions{Revalidate: true, SealedSince: sealedSince})
+}
+
+// Journal adoption states (JournalAdoptionStatus.State).
+const (
+	JournalAdoptionNone    = "none"
+	JournalAdoptionBlocked = "blocked"
+	JournalAdoptionPending = "pending"
+	JournalAdoptionDone    = "done"
+)
+
+// JournalAdoptionStatus is journal_adoption in the primary's
+// /admin/replication/status.
+type JournalAdoptionStatus struct {
+	State string `json:"state"`
+	// Reason says why an adoption is blocked.
+	Reason              string `json:"reason,omitempty"`
+	Unsealed            int64  `json:"unsealed"`
+	RevalidateRemaining int64  `json:"revalidate_remaining"`
+	Quarantined         int64  `json:"quarantined"`
+	SourceDatabase      string `json:"source_database"`
+	// LastError is the last failed pass of a pending adoption.
+	LastError string `json:"last_error,omitempty"`
+}
+
+// Pending is what a pending adoption adds to journal_pending: its unsealed
+// effects and re-checks, and at least 1 until it is done (quarantined
+// effects, or a mirror not scanned yet, pin it).
+func (st JournalAdoptionStatus) Pending() int64 {
+	if st.State != JournalAdoptionPending {
+		return 0
+	}
+	return max(st.Unsealed+st.RevalidateRemaining, 1)
+}
+
+func (s *Server) journalAdoption() JournalAdoptionStatus {
+	if s == nil || s.replicationFence.hooks.JournalAdoption == nil {
+		return JournalAdoptionStatus{State: JournalAdoptionNone}
+	}
+	return s.replicationFence.hooks.JournalAdoption()
+}
+
+// adoptedRedrivePace remembers when each adopted effect was last re-driven.
+type adoptedRedrivePace struct {
+	mu   sync.Mutex
+	last map[journal.Key]time.Time
+}
+
+// due reports whether k may be re-driven now, and if so records it.
+func (p *adoptedRedrivePace) due(k journal.Key, now time.Time, every time.Duration) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if t, ok := p.last[k]; ok && now.Sub(t) < every {
+		return false
+	}
+	if p.last == nil {
+		p.last = make(map[journal.Key]time.Time)
+	}
+	p.last[k] = now
+	return true
+}
+
+func (p *adoptedRedrivePace) prune(now time.Time, older time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for k, t := range p.last {
+		if now.Sub(t) >= older {
+			delete(p.last, k)
+		}
+	}
+}
+
+// revalidateAdopted re-drives sealed effects of an adopted journal whose
+// seal proves only that the former primary's database had them: settle
+// effects through the idempotent settle ladder, video media admits through
+// the admit ladder (a job row missing from this copy means no poller owns
+// the job here: its hold is refunded rather than left to the coordinator
+// reaper). Other media admits hold nothing in this database and are only
+// marked checked. Each re-check's seal lands in an adopter segment. These
+// have their own budget: effects the pass retries must not starve them.
+func (s *Server) revalidateAdopted(ctx context.Context, j SettlementJournal, recs []journal.Record, limit int, now time.Time, every, videoGrace time.Duration, summary *SettlementJournalRecoverySummary) {
+	n := 0
+	for _, rec := range recs {
+		if n >= limit || ctx.Err() != nil {
+			return
+		}
+		if rec.Effect == journal.EffectMediaAdmit && rec.MediaKind != "video" {
+			s.sealSettlementEffectIn(j, rec.Key(), journal.SealSettled)
+			continue
+		}
+		if rec.Effect == journal.EffectMediaAdmit && now.Sub(rec.WrittenAt()) < videoGrace {
+			// The job may still be polled by a former primary cut off from
+			// the peer channel only.
+			summary.Skipped++
+			continue
+		}
+		if !s.adoptPace.due(rec.Key(), now, every) {
+			summary.Skipped++
+			continue
+		}
+		n++
+		summary.Scanned++
+		result, err := s.redriveSettlementEffect(ctx, j, rec) // by effect kind
+		s.tallyRecovery(j, summary, rec, result, err)
+	}
+}

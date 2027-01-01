@@ -629,12 +629,39 @@ func buildIndex(dir string) (*index, []segmentFile, error) {
 }
 
 // payloadRef is an unsealed record to decode: in memory, or at off/n in the
-// named segment.
+// named segment. revalidate marks a sealed record for ScanResult.Revalidate.
 type payloadRef struct {
-	line    []byte
-	segment string
-	off     int64
-	n       int
+	line       []byte
+	segment    string
+	off        int64
+	n          int
+	revalidate bool
+}
+
+// revalidate returns the keys ScanOptions.Revalidate selects: EffectSettle
+// or EffectMediaAdmit,
+// an effect record, seals only, none in an adopter segment, the newest at or
+// after since (zero: any).
+func (ix *index) revalidate(since time.Time) map[*keyState]struct{} {
+	out := map[*keyState]struct{}{}
+	for _, ks := range ix.keys {
+		if (ks.key.Effect != EffectSettle && ks.key.Effect != EffectMediaAdmit) || ks.quars > 0 || ks.seals == 0 || len(ks.occ) == 0 {
+			continue
+		}
+		adopted, newest := false, int64(0)
+		for _, r := range ks.res {
+			if IsAdopterSegment(r.seg.name) {
+				adopted = true
+				break
+			}
+			newest = max(newest, r.writtenAt)
+		}
+		if adopted || (!since.IsZero() && newest < since.UnixMilli()) {
+			continue
+		}
+		out[ks] = struct{}{}
+	}
+	return out
 }
 
 // render reduces the index to a ScanResult. modTimes come from the directory
@@ -642,7 +669,7 @@ type payloadRef struct {
 // are returned as references (decode them with decodeUnsealed) so the caller
 // can decode them without holding the journal lock: held bytes are never
 // mutated, and a pending effect's segment is never pruned.
-func (ix *index) render(files []segmentFile) (ScanResult, []payloadRef) {
+func (ix *index) render(files []segmentFile, opts ScanOptions) (ScanResult, []payloadRef) {
 	var result ScanResult
 	modTimes := make(map[string]time.Time, len(files))
 	for _, f := range files {
@@ -686,6 +713,16 @@ func (ix *index) render(files []segmentFile) (ScanResult, []payloadRef) {
 	for _, p := range pending {
 		lines = append(lines, payloadRef{line: p.first.line, segment: p.first.seg.name, off: p.first.off, n: p.first.n})
 	}
+	if opts.Revalidate {
+		sel := sortByFirst(ix.revalidate(opts.SealedSince))
+		result.RevalidateTotal = len(sel)
+		if opts.RevalidateLimit > 0 && len(sel) > opts.RevalidateLimit {
+			sel = sel[:opts.RevalidateLimit]
+		}
+		for _, r := range sel {
+			lines = append(lines, payloadRef{line: r.first.line, segment: r.first.seg.name, off: r.first.off, n: r.first.n, revalidate: true})
+		}
+	}
 	for _, sp := range sortByFirst(ix.special) {
 		if sp.ks.key.Effect == EffectRoutedOfflineAdmit {
 			result.RoutedOfflineAdmitKeys = append(result.RoutedOfflineAdmitKeys, sp.ks.key)
@@ -704,7 +741,22 @@ func decodeUnsealed(dir string, result *ScanResult, refs []payloadRef) error {
 	if len(refs) == 0 {
 		return nil
 	}
-	result.Unsealed = make([]Record, len(refs))
+	n := 0
+	for _, ref := range refs {
+		if !ref.revalidate {
+			n++
+		}
+	}
+	decoded := make([]Record, len(refs))
+	defer func() {
+		result.Unsealed = decoded[:n]
+		if n == 0 {
+			result.Unsealed = nil
+		}
+		if n < len(refs) {
+			result.Revalidate = decoded[n:]
+		}
+	}()
 	files := map[string]*os.File{}
 	defer func() {
 		for _, f := range files {
@@ -732,7 +784,7 @@ func decodeUnsealed(dir string, result *ScanResult, refs []payloadRef) error {
 			}
 			line = buf
 		}
-		if err := json.Unmarshal(line, &result.Unsealed[i]); err != nil {
+		if err := json.Unmarshal(line, &decoded[i]); err != nil {
 			return fmt.Errorf("%w: decode record in %s: %v", errIndexPayloadUnreadable, ref.segment, err)
 		}
 	}

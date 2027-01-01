@@ -201,6 +201,8 @@ type Server struct {
 	// offlineAdmit is the routed offline admit state: funding snapshots,
 	// rates and unsealed offline exposure (routed_offline_admit.go).
 	offlineAdmit routedOfflineAdmitState
+	// adoptPace spaces the re-drives of one adopted journal effect.
+	adoptPace adoptedRedrivePace
 	// routedInflight refuses a concurrent duplicate routed request id
 	// without a database write (#215).
 	routedInflight  routedInflightRequests

@@ -2373,6 +2373,10 @@ type BillingConfig struct {
 	// SPEC-005 §2.1d). On by default; `enabled: false` is the kill switch.
 	// The routed_holds part is off by default (`holds_enabled`).
 	RoutedRetention RoutedRetentionConfig `yaml:"routed_retention"`
+	// FinalityRetention exports old frozen settlement finality rows to a
+	// verified archive and then deletes them (SPEC-022 R-15.12). Off by
+	// default.
+	FinalityRetention FinalityRetentionConfig `yaml:"finality_retention"`
 	// SlowStepWarnMS is the slow-step warning threshold for coordinator
 	// database write steps (billing write transactions run through
 	// TransactObserved or withImmediateTx, and retention, rollup and vacuum
@@ -2847,8 +2851,9 @@ func Default() Config {
 					MaxPayoutsPerRun: 200,
 				},
 			},
-			RoutedRetention: DefaultRoutedRetentionConfig(),
-			SlowStepWarnMS:  DefaultSlowStepWarnMS,
+			RoutedRetention:   DefaultRoutedRetentionConfig(),
+			FinalityRetention: DefaultFinalityRetentionConfig(),
+			SlowStepWarnMS:    DefaultSlowStepWarnMS,
 		},
 		Settlement: SettlementConfig{
 			CadenceDays:                 7,
@@ -4390,6 +4395,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateRoutedRetention(); err != nil {
+		return err
+	}
+	if err := c.validateFinalityRetention(); err != nil {
 		return err
 	}
 	if err := c.validateSlowStepWarn(); err != nil {

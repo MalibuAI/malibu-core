@@ -26,7 +26,8 @@ import (
 // replaced by per-payout, per-provider, per-hour, per-model, per-fault-flag
 // aggregates in ledger_settled_rollups. Every reader of payable totals,
 // earnings, payouts, and statements adds the aggregates, so its totals do
-// not change. The frozen settlement finality of the request stays hot.
+// not change. The frozen settlement finality of the request stays hot
+// (finality retention, R-15.12, may archive it later).
 
 const (
 	ledgerRollupFormat     = "macprovider-ledger-rollup-archive-v1"

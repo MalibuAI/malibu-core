@@ -59,3 +59,28 @@ func ledgerRollupArchive(args []string, stdout io.Writer) error {
 	enc.SetIndent("", "  ")
 	return enc.Encode(manifest)
 }
+
+// settlementFinalityArchive verifies a SPEC-022 R-15.12 settlement finality
+// archive from the file alone.
+//
+//	coordinator-cli settlement-finality-archive verify --archive <file>
+func settlementFinalityArchive(args []string, stdout io.Writer) error {
+	if len(args) < 1 || args[0] != "verify" {
+		return fmt.Errorf("usage: settlement-finality-archive verify --archive <file>")
+	}
+	fs := flag.NewFlagSet("settlement-finality-archive verify", flag.ContinueOnError)
+	archive := fs.String("archive", "", "path to a settlement-finality-*.jsonl.gz archive (manifest beside it)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *archive == "" {
+		return fmt.Errorf("--archive is required")
+	}
+	manifest, err := billing.VerifyFinalityArchiveFile(*archive)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(manifest)
+}

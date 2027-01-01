@@ -19,12 +19,13 @@ type FinalityRetentionConfig struct {
 	// request's evidence was archived. Default 90, in [35, 3650], and never
 	// below FinalityRetentionFloorDays.
 	RetentionDays int `yaml:"retention_days"`
-	// GatewayHoldHorizonHours is the longest a gateway settlement hold can
-	// still ask for a request's finality: the gateway's
-	// quotas.reservation_max_age_hours plus
-	// quotas.stale_settlement_hold_grace_hours (24 + 24 by default). The
-	// coordinator cannot read the gateway configuration, so the operator
-	// keeps this at least that sum. Default 48, in [1, 8760].
+	// GatewayHoldHorizonHours is a floor input the operator keeps at least
+	// the gateway's quotas.reservation_max_age_hours plus
+	// quotas.stale_settlement_hold_grace_hours (24 + 24 by default). A live
+	// gateway re-asks for a held reservation's finality at least daily, so
+	// the real bound is the request_log floor plus a working reconciler; a
+	// hold that outlives the window is answered not found (operator review,
+	// no debit). Default 48, in [1, 8760].
 	GatewayHoldHorizonHours int `yaml:"gateway_hold_horizon_hours"`
 	// MaxRowsPerArchive bounds the rows one archive file holds. Default
 	// 100000, in [1, 1000000].

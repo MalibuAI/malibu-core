@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -21,11 +22,14 @@ import (
 // (R-15.6) freezes each archived request's settlement finality in
 // settlement_evidence_archived_finality, and nothing else ever removes those
 // rows. A frozen row answers only a gateway hold that still waits for the
-// request's finality, and a bound lookup reaches it only through the
-// request's request_log rows (settlement_finality.go), which
-// storage.request_log_retention_days already prunes. Once a row is older than
+// request's finality. Every gateway lookup is bound (it names the
+// reservation's internal request and time), and a bound lookup reaches the
+// row only through the request's request_log rows (settlement_finality.go),
+// which storage.request_log_retention_days already prunes. An unbound lookup
+// reaches it directly; once the row is gone it answers not found, which a
+// gateway hold treats as operator review, never as a debit. Rows older than
 // billing.finality_retention.retention_days (default 90, never below the
-// floor of FinalityRetentionFloorDays), no live lookup can reach it.
+// floor of FinalityRetentionFloorDays) may leave.
 //
 // This nightly stage, after the ledger rollup and under the same
 // single-flight lock, moves such rows out in four steps, each resumable:
@@ -68,15 +72,15 @@ const (
 	finalityArchiveRole       = "detail"
 
 	// Report statuses.
-	FinalityRetentionStatusOff              = "off"
-	FinalityRetentionStatusNothingDue       = "nothing_due"
-	FinalityRetentionStatusPruned           = "pruned"
-	FinalityRetentionStatusDisabled         = "disabled"
-	FinalityRetentionStatusBudget           = "run_budget_spent"
-	FinalityRetentionStatusRefusedFloor     = "refused_below_floor"
-	FinalityRetentionStatusDiskLow          = "refused_archive_disk_low"
-	FinalityRetentionStatusInvalid          = "refused_archive_invalid"
-	FinalityRetentionStatusOffhostUnverifed = "refused_offhost_unverified"
+	FinalityRetentionStatusOff               = "off"
+	FinalityRetentionStatusNothingDue        = "nothing_due"
+	FinalityRetentionStatusPruned            = "pruned"
+	FinalityRetentionStatusDisabled          = "disabled"
+	FinalityRetentionStatusBudget            = "run_budget_spent"
+	FinalityRetentionStatusRefusedFloor      = "refused_below_floor"
+	FinalityRetentionStatusDiskLow           = "refused_archive_disk_low"
+	FinalityRetentionStatusInvalid           = "refused_archive_invalid"
+	FinalityRetentionStatusOffhostUnverified = "refused_offhost_unverified"
 
 	// finalityRetentionScanChunk is the rows one walk read takes.
 	finalityRetentionScanChunk = 2000
@@ -204,7 +208,9 @@ type FinalityRetentionReport struct {
 }
 
 // SetFinalityRetentionOptions installs the effective settings (startup and
-// SIGHUP).
+// SIGHUP). The request_log pruner keeps the retention it started with, so the
+// floor keeps the larger of that value and a reloaded one: a reload that
+// lowers storage.request_log_retention_days never lowers the floor.
 func (s *Store) SetFinalityRetentionOptions(opts FinalityRetentionOptions) {
 	if s == nil {
 		return
@@ -212,6 +218,9 @@ func (s *Store) SetFinalityRetentionOptions(opts FinalityRetentionOptions) {
 	s.evidenceRetention.mu.Lock()
 	defer s.evidenceRetention.mu.Unlock()
 	copied := opts
+	if prev := s.evidenceRetention.finality; prev != nil && prev.RequestLogRetention > copied.RequestLogRetention {
+		copied.RequestLogRetention = prev.RequestLogRetention
+	}
 	s.evidenceRetention.finality = &copied
 }
 
@@ -340,11 +349,13 @@ END;`); err != nil {
 
 // finalityRetentionWalkSQL reads the rows past the export cursor in rowid
 // order: each row, whether it was archived before the cutoff (?1; NULL for
-// an unreadable time), and its evidence archive's status.
+// an unreadable time), its evidence archive's status, and whether request_log
+// still holds a row of its request.
 const finalityRetentionWalkSQL = `
 SELECT f.rowid, f.account_scope_hash, f.request_id, f.archive_id, f.finality_json, f.archived_at_utc,
        julianday(f.archived_at_utc) < julianday(?1),
-       COALESCE((SELECT a.status FROM settlement_evidence_archives a WHERE a.id = f.archive_id), '')
+       COALESCE((SELECT a.status FROM settlement_evidence_archives a WHERE a.id = f.archive_id), ''),
+       EXISTS (SELECT 1 FROM request_log rl WHERE rl.request_id = f.request_id)
   FROM settlement_evidence_archived_finality f
  WHERE f.rowid > ?2
  ORDER BY f.rowid
@@ -354,14 +365,17 @@ SELECT f.rowid, f.account_scope_hash, f.request_id, f.archive_id, f.finality_jso
 // when every column still equals the archived copy (?1..?5), it was archived
 // before the cutoff (?6), it is not the table's highest rowid (deleting that
 // one would let SQLite hand its rowid out again, below the export cursor),
-// and its evidence archive is still deleted.
+// its evidence archive is still deleted, and request_log holds no row of its
+// request (a bound lookup reaches the frozen row only through request_log, so
+// the row stays while one is left, whatever the configured retention says).
 const finalityRetentionDeleteSQL = `
 DELETE FROM settlement_evidence_archived_finality
  WHERE account_scope_hash = ?1 AND request_id = ?2
    AND archive_id = ?3 AND finality_json = ?4 AND archived_at_utc = ?5
    AND julianday(archived_at_utc) < julianday(?6)
    AND rowid < (SELECT MAX(rowid) FROM settlement_evidence_archived_finality)
-   AND EXISTS (SELECT 1 FROM settlement_evidence_archives a WHERE a.id = ?3 AND a.status = 'deleted')`
+   AND EXISTS (SELECT 1 FROM settlement_evidence_archives a WHERE a.id = ?3 AND a.status = 'deleted')
+   AND NOT EXISTS (SELECT 1 FROM request_log rl WHERE rl.request_id = ?2)`
 
 // finalityRetentionMarkSQL records the per-evidence-archive marker.
 const finalityRetentionMarkSQL = `
@@ -466,7 +480,12 @@ func (s *Store) RunFinalityRetention(ctx context.Context, opts FinalityRetention
 				report.Error = reason
 				return report, nil
 			}
-			archive, err = s.exportFinalityArchive(ctx, opts, cutoff, deadline, &report)
+			// A window raised by a reload since the run began applies at once.
+			exportCutoff := cutoff
+			if cur, ok := s.finalityRetentionOptions(); ok && cur.Retention > opts.Retention {
+				exportCutoff = s.nowUTC().Add(-cur.Retention)
+			}
+			archive, err = s.exportFinalityArchive(ctx, opts, exportCutoff, deadline, &report)
 			if errors.Is(err, errEvidenceArchiveDiskLow) {
 				report.Status = FinalityRetentionStatusDiskLow
 				report.Error = err.Error()
@@ -481,20 +500,29 @@ func (s *Store) RunFinalityRetention(ctx context.Context, opts FinalityRetention
 			report.Archives++
 		}
 		report.ArchiveFile, report.ArchiveSHA256 = archive.fileName, archive.manifest.SHA256
+		if err := mayRun(); err != nil {
+			return finish(err)
+		}
 		path := filepath.Join(opts.ArchiveDir, archive.fileName)
 		verified, evidenceArchives, verr := verifyFinalityArchive(path, archive.manifest)
 		if verr != nil {
 			report.Status = FinalityRetentionStatusInvalid
-			return report, errors.Join(verr, s.failFinalityArchive(context.WithoutCancel(ctx), archive, verr))
+			return report, errors.Join(verr, s.refuseFinalityArchive(context.WithoutCancel(ctx), archive, verr))
+		}
+		if err := mayRun(); err != nil {
+			return finish(err)
 		}
 		if archive.status == "exported" {
 			if opts.OffhostVerifier != nil {
 				if oerr := opts.OffhostVerifier(ctx, verified.Path, verified.Manifest.SHA256); oerr != nil {
-					report.Status = FinalityRetentionStatusOffhostUnverifed
+					report.Status = FinalityRetentionStatusOffhostUnverified
 					report.Error = oerr.Error()
 					_ = s.setFinalityArchiveStatus(context.WithoutCancel(ctx), archive.id, "exported", oerr.Error())
 					return report, nil
 				}
+			}
+			if err := mayRun(); err != nil {
+				return finish(err)
 			}
 			if err := s.markFinalityArchive(ctx, archive, evidenceArchives); err != nil {
 				return report, err
@@ -506,15 +534,20 @@ func (s *Store) RunFinalityRetention(ctx context.Context, opts FinalityRetention
 		if err != nil {
 			if errors.Is(err, verifiedarchive.ErrInvalid) {
 				report.Status = FinalityRetentionStatusInvalid
-				return report, errors.Join(err, s.failFinalityArchive(context.WithoutCancel(ctx), archive, err))
+				return report, errors.Join(err, s.refuseFinalityArchive(context.WithoutCancel(ctx), archive, err))
 			}
 			return finish(err)
 		}
-		if err := s.setFinalityArchiveStatus(ctx, archive.id, "pruned", ""); err != nil {
+		if err := s.finishFinalityArchive(ctx, archive, skipped); err != nil {
 			return report, err
 		}
 		report.PrunedArchives++
 		report.Status = FinalityRetentionStatusPruned
+		if skipped > 0 {
+			// The cursor moved back over rows the re-check kept: end the run,
+			// so it does not export the same rows again at once.
+			return report, nil
+		}
 	}
 }
 
@@ -567,9 +600,49 @@ UPDATE settlement_finality_archives SET status = ?, last_error = ?, updated_at_u
 	return err
 }
 
+// finishFinalityArchive marks an archive pruned. When the delete re-check
+// kept any of its rows (the window was raised since the export, or a resumed
+// run met rows an earlier run already deleted), the export cursor moves back
+// to where the archive's walk started, in the same transaction, so rows it
+// kept are exported again once they are due.
+func (s *Store) finishFinalityArchive(ctx context.Context, archive *finalityArchiveRecord, skipped int64) error {
+	stamp := sqliteTimeText(s.nowUTC())
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `UPDATE settlement_finality_archives SET status = 'pruned', last_error = '', updated_at_utc = ? WHERE id = ?`, stamp, archive.id); err != nil {
+		return err
+	}
+	if skipped > 0 {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE settlement_finality_retention_state
+   SET export_cursor_rowid = MIN(export_cursor_rowid, ?), updated_at_utc = ?
+ WHERE id = 1`, archive.walkFromRowid, stamp); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// refuseFinalityArchive handles an archive that failed verification. An
+// archive still exported has deleted nothing and has no marks: it is marked
+// failed and its rows are exported again. A verified archive may already
+// have deleted rows (it is then their only copy besides any off-host one),
+// and the error may be transient (the file briefly unreadable, the archive
+// directory changed): it stays verified with the error recorded, and every
+// run refuses it until an operator restores the file.
+func (s *Store) refuseFinalityArchive(ctx context.Context, archive *finalityArchiveRecord, cause error) error {
+	if archive.status != "exported" {
+		return s.setFinalityArchiveStatus(ctx, archive.id, archive.status, cause.Error())
+	}
+	return s.failFinalityArchive(ctx, archive, cause)
+}
+
 // failFinalityArchive marks an archive failed and moves the export cursor
-// back to where its walk started, so its rows are exported again. Rows it
-// already deleted are in the file; the rest stay hot.
+// back to where its walk started, so its rows are exported again. Only an
+// archive that deleted nothing is failed (refuseFinalityArchive).
 func (s *Store) failFinalityArchive(ctx context.Context, archive *finalityArchiveRecord, cause error) error {
 	msg := cause.Error()
 	if len(msg) > 1000 {
@@ -625,7 +698,9 @@ func (s *Store) exportFinalityArchive(ctx context.Context, opts FinalityRetentio
 	} else if err != nil {
 		return nil, err
 	}
-	if storedVersion != version {
+	if storedVersion == -1 {
+		cursor = 0
+	} else if storedVersion != version {
 		// A VACUUM (or any schema change) may have renumbered the rowids: the
 		// walk starts again from 0. It only re-reads rows still present, and
 		// every delete re-checks its row.
@@ -652,15 +727,20 @@ func (s *Store) exportFinalityArchive(ctx context.Context, opts FinalityRetentio
 	}
 	exported := 0
 	next := cursor
-	done := false
+	done, budgetStop := false, false
 	for !done && exported < opts.MaxRowsPerArchive {
 		if err := ctx.Err(); err != nil {
 			abort()
 			return nil, err
 		}
+		if !s.finalityRetentionLive() {
+			abort()
+			return nil, errFinalityRetentionDisabled
+		}
 		if !s.nowUTC().Before(deadline) {
 			// A long run of kept rows: write what the walk has, and go on
 			// from here next run.
+			budgetStop = true
 			break
 		}
 		rows, err := s.reader().QueryContext(ctx, finalityRetentionWalkSQL, cutoffText, next, min(finalityRetentionScanChunk, opts.MaxRowsPerArchive-exported))
@@ -673,11 +753,12 @@ func (s *Store) exportFinalityArchive(ctx context.Context, opts FinalityRetentio
 			row    finalityRow
 			old    sql.NullInt64
 			status string
+			logged bool
 		}
 		var batch []walked
 		for rows.Next() {
 			var x walked
-			if err := rows.Scan(&x.rowid, &x.row.scopeHash, &x.row.requestID, &x.row.archiveID, &x.row.finalityJSON, &x.row.archivedAt, &x.old, &x.status); err != nil {
+			if err := rows.Scan(&x.rowid, &x.row.scopeHash, &x.row.requestID, &x.row.archiveID, &x.row.finalityJSON, &x.row.archivedAt, &x.old, &x.status, &x.logged); err != nil {
 				rows.Close()
 				abort()
 				return nil, err
@@ -708,6 +789,12 @@ func (s *Store) exportFinalityArchive(ctx context.Context, opts FinalityRetentio
 				done = true
 				break
 			}
+			if x.logged {
+				// request_log still holds the request (its prune lags): wait
+				// for it rather than pass the row.
+				done = true
+				break
+			}
 			if !x.old.Valid || x.status != evidenceArchiveStatusDeleted {
 				// An unreadable time, or an evidence archive that failed or is
 				// missing: the row stays hot for good.
@@ -734,13 +821,23 @@ func (s *Store) exportFinalityArchive(ctx context.Context, opts FinalityRetentio
 			}
 		}
 	}
-	report.ExportCursor = next
 	report.CaughtUp = done
 	var manifest verifiedarchive.Manifest
+	recorded := false
 	if w != nil {
-		if manifest, _, err = w.Finish(); err != nil {
+		var finalPath string
+		if manifest, finalPath, err = w.Finish(); err != nil {
 			return nil, err
 		}
+		// A file whose record does not commit is removed, so no archive
+		// lies in the directory without a record (its rows are exported
+		// again next run).
+		defer func() {
+			if !recorded {
+				_ = os.Remove(finalPath + verifiedarchive.ManifestSuffix)
+				_ = os.Remove(finalPath)
+			}
+		}()
 	}
 	// The record and the cursor commit together, under the write lock, where
 	// the schema version is read again.
@@ -766,6 +863,7 @@ func (s *Store) exportFinalityArchive(ctx context.Context, opts FinalityRetentio
 	if nowVersion != version {
 		store = 0
 	}
+	report.ExportCursor = store
 	stamp := sqliteTimeText(s.nowUTC())
 	if _, err := conn.ExecContext(ctx, `
 INSERT INTO settlement_finality_retention_state (id, export_cursor_rowid, cursor_schema_version, updated_at_utc) VALUES (1, ?, ?, ?)
@@ -799,8 +897,11 @@ INSERT INTO settlement_finality_archives (
 		return nil, err
 	}
 	committed = true
+	recorded = true
 	if rec != nil {
 		report.ExportedRows += int64(rec.manifest.RequestCount)
+	} else if budgetStop {
+		return nil, errFinalityRetentionBudget
 	}
 	return rec, nil
 }
@@ -958,6 +1059,10 @@ func (s *Store) pruneFinalityArchive(ctx context.Context, pacer *retentionPacer,
 	return pruned, skipped, run()
 }
 
+// finalityRetentionAfterBatchHook, set only by tests, runs after each
+// committed delete transaction.
+var finalityRetentionAfterBatchHook func()
+
 // pruneFinalityBatch deletes rows from the front of batch in one
 // transaction, which it commits early once the pacer's target duration is
 // spent. It returns how many rows it handled (at least one) and deleted.
@@ -1013,6 +1118,9 @@ UPDATE settlement_finality_archives SET pruned_rows = pruned_rows + ?, updated_a
 		return 0, 0, err
 	}
 	committed = true
+	if finalityRetentionAfterBatchHook != nil {
+		finalityRetentionAfterBatchHook()
+	}
 	return handled, deleted, nil
 }
 
@@ -1032,7 +1140,7 @@ func (s *Store) runNightlyFinalityRetention(ctx context.Context, logf func(Final
 	ran := false
 	err := waitWhileRetentionBusy(ctx, time.Minute, func() (err error) {
 		opts, ok := s.finalityRetentionOptions()
-		if ran = ok; ran {
+		if ran = ok && opts.Enabled; ran {
 			report, err = s.RunFinalityRetention(ctx, opts)
 		}
 		return err

@@ -2898,8 +2898,9 @@ recorded in the append-only `ledger_rollup_abandoned_payouts` (payout,
 provider, window end, source credit count, gross and provider credits at that
 time, `after_days`, time; no update or delete). This is the record of
 unclaimed liability: a recorded payout still `ready` is owed. A first such
-request also records billing compat contract 22, the contract shared by the
-Epic #355 P1.5 retention stages, so an older binary refuses the database.
+request also records billing compat contract 22, so an older binary refuses
+the database. (v0.4.28) Later Epic #355 P1.5 stages record contracts of their
+own (R-15.12 records 23).
 
 Because the rule matches addresses as the runner selects them, a payout
 whose only address is blocked (`payout_allowed = 0`) counts as having none,
@@ -2953,15 +2954,19 @@ same single-flight lock and write pacing (R-15.5), and moves old rows out:
    (`settlement-finality-archive-v1`, one group per row, in the retention
    archive directory; the free-space floor applies). The walk stops at the
    first younger row, at a row whose evidence archive is still pending, and
-   before the table's highest rowid. It passes, and keeps for good, a row
+   before the table's highest rowid, and at a row whose request still has a
+   `request_log` row (its prune lags). It passes, and keeps for good, a row
    whose evidence archive failed or is missing, or whose time is unreadable.
-   The archive record and the cursor commit together. After a schema change
-   (such as a VACUUM, which may renumber rowids), the cursor starts again
-   from 0.
+   The archive record and the cursor commit together. After any schema change
+   (a VACUUM, which may renumber rowids, or the trigger refresh of each
+   restart), the cursor starts again from 0.
 3. Verify. The file is re-read against its manifest (checksum, size, counts,
    every line). When `billing.retention.offhost_verify_command` is set, it
-   MUST pass first. A failed file deletes nothing, and its rows are exported
-   again.
+   MUST pass first. A file that fails before it is marked has deleted
+   nothing: it is marked `failed` and its rows are exported again. A marked
+   file that later fails (it may already have deleted rows, whose copy it
+   then holds) stays `verified` with the error recorded, and every run
+   refuses it until the file is restored; it MUST be kept.
 4. Mark. One transaction records a per-evidence-archive marker
    (`settlement_finality_archive_marks`, append-only, with the file's
    SHA-256) for each evidence archive in the file. It also raises the global
@@ -2971,23 +2976,33 @@ same single-flight lock and write pacing (R-15.5), and moves old rows out:
    primary key in short transactions. A row is deleted only when every column
    still equals its archived copy, it is older than the lower of the file's
    cutoff and the current window, its evidence archive is still `deleted`,
-   and it is not the table's highest rowid.
+   `request_log` holds no row of its request, and it is not the table's
+   highest rowid. If the re-check kept any row, the cursor moves back to
+   where the file's walk started, so the row is exported again once due.
 
 The no-delete trigger on `settlement_evidence_archived_finality` refuses any
 delete of a row whose evidence archive has no marker or that was archived at
-or after the horizon. Only step 5 deletes, and only rows of a verified file.
-So no row leaves the table unless it is in a verified archive. The
-archive is the authority for a pruned row's finality.
+or after the horizon. It is a coarse backstop (a marker is per evidence
+archive, whose rows may span files), not a per-row proof. Only step 5
+deletes, and only rows of a verified file that equal their archived copy, so
+no row leaves the table unless it is in a verified archive. A marker names
+the first file that held rows of its evidence archive. The archives are the
+authority for a pruned row's finality.
 `coordinator-cli settlement-finality-archive verify` checks a file alone.
 
 A deleted row changes no money answer. No payable, settlement, payout,
 earnings or reconcile reader reads this table. A frozen row answers only a
-gateway hold still waiting for the request's finality. Such a hold is gone
-long before the window ends. If one were not, the lookup answers not found.
-The gateway then sends the hold to operator review and, after its stale
-grace, ends it without a debit. The failure mode is an undercharged buyer,
+gateway hold still waiting for the request's finality. A working gateway
+settles or re-asks for each held reservation at least daily, so such a hold
+is normally gone long before the window ends. If one were not (the gateway's
+reconciler stopped for longer than the window), the lookup answers not found.
+The gateway then sends the hold to operator review and, if its stale grace
+is set, ends it without a debit. The failure mode is an undercharged buyer,
 never a double payment. The rejection-only sibling check of R-8.6 reads the
-table only together with `request_log`, so its answer does not change.
+table only together with `request_log`, and no row is deleted while its
+request has a `request_log` row, so its answer does not change. The floor
+uses the larger of the request_log retention the coordinator started with
+and a reloaded one, because the request_log prune keeps its start value.
 Evidence retention never writes a pruned request's row again (the row is
 written only with the deletion of hot evidence). Tombstones are not touched
 (R-15.11).
@@ -2995,7 +3010,7 @@ written only with the deletion of hot evidence). Tombstones are not touched
 The first deleting transaction records billing compat contract 23, so a
 release from before this one refuses the database from then on. Until then
 the switch can be turned on and off and the release rolled back. Turning it
-off stops a run at its next transaction. A stopped or refused run resumes the
+off stops a run at its next step or transaction. A stopped or refused run resumes the
 same archive. The run report counts archives written and pruned, rows exported,
 kept, pruned, and kept by the delete re-check. It also gives the cursor, the
 floor, and the horizon.

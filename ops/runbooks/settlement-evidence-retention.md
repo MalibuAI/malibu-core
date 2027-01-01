@@ -409,8 +409,9 @@ restore into a scratch copy of the database, never into the live one.
   their credit exists: a trigger refuses updates, and deletes except in the
   ledger rollup that deletes the credit (§8). A tombstoned credit's money
   columns are immutable (`trg_lrc_archived_money_immutable`), settled or not.
-- Frozen finality rows are immutable. A trigger refuses every delete except
-  that of a row the finality retention (§8b) exported, verified and marked.
+- Frozen finality rows are immutable. A trigger refuses deletes of rows whose
+  evidence archive has no finality marker or that are at or after the
+  finality horizon (§8b); only §8b's prune deletes them.
 
 ## 7. Hot footprint (SPEC-022 R-15.10)
 
@@ -598,22 +599,35 @@ archive and deletes them. It never touches tombstones.
      `finality_pruned_before_utc`.
   4. Delete the rows by primary key in paced transactions.
 - **Walk.** The walk stops at the first younger row, at a row whose
-  evidence archive is still pending, and before the table's highest rowid.
-  It keeps for good a row whose evidence archive failed (`kept_rows`).
-- **Failures.** A file that fails verification deletes nothing. It is
-  marked `failed`, and its rows are exported again by the next run.
+  evidence archive is still pending, at a row whose request still has a
+  `request_log` row, and before the table's highest rowid. It keeps for good
+  a row whose evidence archive failed (`kept_rows`). Its cursor starts again
+  from 0 after any schema change, which includes every restart
+  (`cursor_reset=true`); that only re-reads rows still present.
+- **Failures.** A file that fails before it is marked has deleted nothing:
+  it is marked `failed` and the next run exports its rows again. A marked
+  (`verified`) file that fails later stays `verified` with `last_error` set,
+  and each run reports `refused_archive_invalid`. It may already have
+  deleted rows and then holds their only local copy: **never delete it**.
+  Restore it from the off-host copy (or fix the archive directory) and the
+  next run resumes it.
+- **Space.** The stage frees pages but runs no vacuum. The nightly evidence
+  retention vacuum and the routed retention vacuum return them.
 - **Compat.** The first deletion records billing contract 23. From then on a
   release from before this one refuses to start: roll forward only.
-- **Startup.** The release creates three small tables and recreates
-  `trg_seaf_no_delete` once, with a WHEN clause, on its first start. It
-  builds no index and moves no rows.
+- **Startup.** The release creates three small, empty tables (with one
+  index on the empty archive table) and recreates `trg_seaf_no_delete` once,
+  with a WHEN clause, on its first start. It builds no index on an existing
+  table and moves no rows.
 - **Enable.** Set `billing.finality_retention.enabled: true` and send
   SIGHUP. `max_rows_per_archive` (default 100000) bounds one file and
   `run_budget_minutes` (default 60) one run. The retention archive
   directory, free-space floor, off-host verify command, batch size and pause
   apply. Turning it off with SIGHUP stops it at the next transaction.
-- **Report.** The `nightly finality retention finished` line gives `status`
-  (`off`, `nothing_due`, `pruned`, `run_budget_spent`, `disabled`,
+- **Off-host copy.** Configure `billing.retention.offhost_verify_command`
+  before enabling: otherwise the only copy of a pruned row is the local file.
+- **Report.** When enabled, the `nightly finality retention finished` line
+  gives `status` (`nothing_due`, `pruned`, `run_budget_spent`, `disabled`,
   `refused_below_floor`, `refused_archive_disk_low`,
   `refused_archive_invalid`, `refused_offhost_unverified`). It also gives
   `floor_days`, `archives`, `pruned_archives`, `exported_rows`, `kept_rows`,

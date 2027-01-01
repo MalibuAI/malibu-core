@@ -154,7 +154,7 @@ func TestLedgerRollupAbandonedPayoutKeepsTotalsAndIsStillPaid(t *testing.T) {
 		t.Fatalf("payout row changed: %+v -> %+v", rowBefore, got)
 	}
 	if got := scalar(t, f.store.db, `SELECT contract FROM billing_compat_floor WHERE id = 1`); got != billingCompatContractP15Retention || billingCompatContractP15Retention != 22 {
-		t.Fatalf("floor after abandoned rollup=%d (contract %d), want 22", got, billingCompatContract)
+		t.Fatalf("floor after abandoned rollup=%d (P1.5 contract %d), want 22", got, billingCompatContractP15Retention)
 	}
 	var markedProvider string
 	var markedGross, markedAfter int64

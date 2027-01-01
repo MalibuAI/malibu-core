@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -222,7 +223,7 @@ func TestFinalityRetentionOffhostRefusalAndInvalidArchive(t *testing.T) {
 	failing := &recordingVerifier{err: errors.New("no off-host copy")}
 	opts.OffhostVerifier = failing.verify
 	r, err := f.store.RunFinalityRetention(ctx, opts)
-	if err != nil || r.Status != FinalityRetentionStatusOffhostUnverifed || r.PrunedRows != 0 || len(failing.calls) != 1 || finalityRows(t, f.store) != 4 {
+	if err != nil || r.Status != FinalityRetentionStatusOffhostUnverified || r.PrunedRows != 0 || len(failing.calls) != 1 || finalityRows(t, f.store) != 4 {
 		t.Fatalf("refused run=%+v err=%v calls=%v", r, err, failing.calls)
 	}
 	if n := scalar(t, f.store.db, `SELECT COUNT(*) FROM settlement_finality_archive_marks`); n != 0 {
@@ -302,21 +303,206 @@ func TestFinalityRetentionKillSwitchAndResume(t *testing.T) {
 	calls := 0
 	verifier := &recordingVerifier{hook: func() {
 		calls++
-		off := opts
-		off.Enabled = false
-		f.store.SetFinalityRetentionOptions(off)
+		if calls == 1 {
+			off := opts
+			off.Enabled = false
+			f.store.SetFinalityRetentionOptions(off)
+		}
 	}}
 	opts.OffhostVerifier = verifier.verify
 	r, err := f.store.RunFinalityRetention(ctx, opts)
 	if err != nil || r.Status != FinalityRetentionStatusDisabled || r.PrunedRows != 0 || finalityRows(t, f.store) != 4 {
 		t.Fatalf("killed run=%+v err=%v", r, err)
 	}
-	if st := scalar(t, f.store.db, `SELECT COUNT(*) FROM settlement_finality_archives WHERE status = 'verified'`); st != 1 {
-		t.Fatal("archive not left verified")
+	// Stopped before the mark: the archive stays exported, nothing marked.
+	if st := scalar(t, f.store.db, `SELECT COUNT(*) FROM settlement_finality_archives WHERE status = 'exported'`); st != 1 {
+		t.Fatal("archive not left exported")
+	}
+	if n := scalar(t, f.store.db, `SELECT COUNT(*) FROM settlement_finality_archive_marks`); n != 0 {
+		t.Fatal("marked after the kill switch")
 	}
 	f.store.SetFinalityRetentionOptions(opts)
 	r, err = f.store.RunFinalityRetention(ctx, opts)
-	if err != nil || r.Status != FinalityRetentionStatusPruned || r.Archives != 0 || r.PrunedArchives != 1 || r.PrunedRows != 3 || calls != 1 {
+	if err != nil || r.Status != FinalityRetentionStatusPruned || r.Archives != 0 || r.PrunedArchives != 1 || r.PrunedRows != 3 || calls != 2 {
 		t.Fatalf("resumed run=%+v err=%v verifier calls=%d", r, err, calls)
+	}
+}
+
+// A verified archive that fails verification later (it may already have
+// deleted rows, or the file may be briefly unreadable) stays verified and is
+// refused until the file is back; it is never marked failed.
+func TestFinalityRetentionVerifiedArchiveIsNeverFailed(t *testing.T) {
+	ctx := context.Background()
+	f := newFinalityFixture(t)
+	f.advance(100 * 24 * time.Hour)
+	dir := t.TempDir()
+	opts := finalityRetentionTestOptions(dir)
+	opts.BatchSize = 1
+	opts.MaxWriteHold = 0
+	// Stop after the first delete transaction.
+	deletes := 0
+	prev := finalityRetentionAfterBatchHook
+	t.Cleanup(func() { finalityRetentionAfterBatchHook = prev })
+	finalityRetentionAfterBatchHook = func() {
+		deletes++
+		off := opts
+		off.Enabled = false
+		f.store.SetFinalityRetentionOptions(off)
+	}
+	r, err := f.store.RunFinalityRetention(ctx, opts)
+	if err != nil || r.Status != FinalityRetentionStatusDisabled || r.PrunedRows != 1 || finalityRows(t, f.store) != 3 {
+		t.Fatalf("partial run=%+v err=%v", r, err)
+	}
+	finalityRetentionAfterBatchHook = nil
+	var file string
+	if err := f.store.db.QueryRow(`SELECT file_name FROM settlement_finality_archives WHERE status = 'verified'`).Scan(&file); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, file)
+	good, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	f.store.SetFinalityRetentionOptions(opts)
+	r, err = f.store.RunFinalityRetention(ctx, opts)
+	if err == nil || r.Status != FinalityRetentionStatusInvalid || finalityRows(t, f.store) != 3 {
+		t.Fatalf("missing-file run=%+v err=%v", r, err)
+	}
+	if n := scalar(t, f.store.db, `SELECT COUNT(*) FROM settlement_finality_archives WHERE status = 'verified' AND pruned_rows = 1 AND last_error <> ''`); n != 1 {
+		t.Fatal("verified archive not kept verified with its error")
+	}
+	// Restored, the archive resumes and finishes.
+	if err := os.WriteFile(path, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, err = f.store.RunFinalityRetention(ctx, opts)
+	if err != nil || r.Status != FinalityRetentionStatusPruned || r.PrunedRows != 2 || r.Archives != 0 {
+		t.Fatalf("restored run=%+v err=%v", r, err)
+	}
+}
+
+// A row whose request still has a request_log row stays, and stops the walk.
+func TestFinalityRetentionKeepsRowsWhileRequestLogHoldsThem(t *testing.T) {
+	ctx := context.Background()
+	f := newFinalityFixture(t)
+	f.advance(100 * 24 * time.Hour)
+	first := scalar(t, f.store.db, `SELECT rowid FROM settlement_evidence_archived_finality ORDER BY rowid LIMIT 1`)
+	var requestID string
+	if err := f.store.db.QueryRow(`SELECT request_id FROM settlement_evidence_archived_finality WHERE rowid = ?`, first).Scan(&requestID); err != nil {
+		t.Fatal(err)
+	}
+	insertFinalityRequestLogRow(t, f, requestID)
+	r, err := f.store.RunFinalityRetention(ctx, finalityRetentionTestOptions(t.TempDir()))
+	if err != nil || r.Status != FinalityRetentionStatusNothingDue || r.ExportedRows != 0 || finalityRows(t, f.store) != 4 {
+		t.Fatalf("logged run=%+v err=%v", r, err)
+	}
+	// The delete re-checks it too: a row exported before its request_log row
+	// came back (as after a restore) is kept.
+	if _, err := f.store.db.Exec(`DELETE FROM request_log WHERE request_id = ?`, requestID); err != nil {
+		t.Fatal(err)
+	}
+	opts := finalityRetentionTestOptions(t.TempDir())
+	hook := &recordingVerifier{hook: func() { insertFinalityRequestLogRow(t, f, requestID) }}
+	opts.OffhostVerifier = hook.verify
+	r, err = f.store.RunFinalityRetention(ctx, opts)
+	if err != nil || r.PrunedRows != 2 || r.SkippedRows != 1 {
+		t.Fatalf("re-check run=%+v err=%v", r, err)
+	}
+	if n := scalar(t, f.store.db, `SELECT COUNT(*) FROM settlement_evidence_archived_finality WHERE request_id = ?`, requestID); n != 1 {
+		t.Fatal("row deleted while request_log held its request")
+	}
+}
+
+// With request_log pruned, a bound lookup and the rejection-only sibling
+// check answer the same before and after the prune.
+func TestFinalityRetentionBoundLookupUnchanged(t *testing.T) {
+	ctx := context.Background()
+	f := newFinalityFixture(t)
+	if _, err := f.store.db.Exec(`DELETE FROM request_log`); err != nil {
+		t.Fatal(err)
+	}
+	f.advance(100 * 24 * time.Hour)
+	type answer struct {
+		finality RequestSettlementFinality
+		found    bool
+		sibling  bool
+	}
+	read := func() map[string]answer {
+		out := map[string]answer{}
+		for _, suffix := range []string{"a", "b", "c", "d"} {
+			in := f.inputs[suffix]
+			fin, found, err := f.store.RequestSettlementFinalityForAccountBound(ctx, "acct-bound", in.RequestID, in.RequestID, f.store.nowUTC().UnixMilli(), f.windowStart.UnixMilli())
+			if err != nil {
+				t.Fatal(err)
+			}
+			sib, err := f.store.rejectionOnlySiblingWithoutEvidence(ctx, in.RequestID, f.store.nowUTC().UnixMilli())
+			if err != nil {
+				t.Fatal(err)
+			}
+			out[suffix] = answer{fin, found, sib}
+		}
+		return out
+	}
+	before := read()
+	r, err := f.store.RunFinalityRetention(ctx, finalityRetentionTestOptions(t.TempDir()))
+	if err != nil || r.PrunedRows != 3 {
+		t.Fatalf("run=%+v err=%v", r, err)
+	}
+	if after := read(); !reflect.DeepEqual(before, after) {
+		t.Fatalf("answers changed:\nbefore %+v\nafter  %+v", before, after)
+	}
+}
+
+// A window raised between the mark and the prune keeps the rows, and the
+// cursor moves back so they are exported again once they are due.
+func TestFinalityRetentionRaisedWindowRewindsCursor(t *testing.T) {
+	ctx := context.Background()
+	f := newFinalityFixture(t)
+	f.advance(100 * 24 * time.Hour)
+	opts := finalityRetentionTestOptions(t.TempDir())
+	raise := &recordingVerifier{hook: func() {
+		longer := opts
+		longer.Retention = 200 * 24 * time.Hour
+		f.store.SetFinalityRetentionOptions(longer)
+	}}
+	opts.OffhostVerifier = raise.verify
+	r, err := f.store.RunFinalityRetention(ctx, opts)
+	if err != nil || r.PrunedRows != 0 || r.SkippedRows != 3 || finalityRows(t, f.store) != 4 {
+		t.Fatalf("raised run=%+v err=%v", r, err)
+	}
+	if c := scalar(t, f.store.db, `SELECT export_cursor_rowid FROM settlement_finality_retention_state`); c != 0 {
+		t.Fatalf("cursor=%d after a run that kept every row, want 0", c)
+	}
+	opts.OffhostVerifier = nil
+	f.store.SetFinalityRetentionOptions(opts)
+	r, err = f.store.RunFinalityRetention(ctx, opts)
+	if err != nil || r.Status != FinalityRetentionStatusPruned || r.PrunedRows != 3 {
+		t.Fatalf("re-export run=%+v err=%v", r, err)
+	}
+}
+
+// A reload that lowers the request_log retention keeps the startup floor.
+func TestFinalityRetentionReloadKeepsRequestLogFloor(t *testing.T) {
+	f := newRetentionFixture(t, false)
+	opts := finalityRetentionTestOptions(t.TempDir())
+	opts.RequestLogRetention = 60 * 24 * time.Hour
+	f.store.SetFinalityRetentionOptions(opts)
+	opts.RequestLogRetention = 14 * 24 * time.Hour
+	f.store.SetFinalityRetentionOptions(opts)
+	got, _ := f.store.finalityRetentionOptions()
+	if got.RequestLogRetention != 60*24*time.Hour || got.floor() != 68*24*time.Hour {
+		t.Fatalf("request_log retention after reload=%s floor=%s", got.RequestLogRetention, got.floor())
+	}
+}
+
+func insertFinalityRequestLogRow(t *testing.T, f *retentionFixture, requestID string) {
+	t.Helper()
+	if _, err := f.store.db.Exec(`
+INSERT INTO request_log (ts_utc, request_id, attempt_n, external_request_id, account_id, model, latency_ms, routing_ms, status, stream)
+VALUES (?, ?, 1, ?, 'acct-bound', 'm', 1, 1, 200, 0)`, sqliteTimeText(f.windowStart), requestID, requestID); err != nil {
+		t.Fatal(err)
 	}
 }

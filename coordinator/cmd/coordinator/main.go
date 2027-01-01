@@ -1961,8 +1961,11 @@ func runCoordinator() (exitCode int) {
 	billingStore.StartWeeklySettlement(shutdownCtx, cfg.Settlement)
 	billingStore.SetFinalityRetentionLogger(func(report billing.FinalityRetentionReport, err error) {
 		event := logger.Info()
-		if err != nil {
+		switch {
+		case err != nil:
 			event = logger.Error().Err(err)
+		case strings.HasPrefix(report.Status, "refused_"):
+			event = logger.Warn()
 		}
 		event.Str("event", "finality_retention").
 			Str("status", report.Status).

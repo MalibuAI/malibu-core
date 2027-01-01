@@ -164,6 +164,35 @@ type JournalMirrorSource struct {
 // with a final sync.
 const JournalClosedPlannedPromote = "planned_promote"
 
+// Adoption markers a promoted gateway writes in its mirror (cmd/gateway
+// journal_adopt.go); foreign files to the follower.
+const (
+	JournalAdoptPendingFile = "adopt.pending"
+	JournalAdoptBlockedFile = "adopt.blocked"
+)
+
+// JournalMirrorHeldDir is where the follower keeps a mirror that still
+// carries an adoption marker (see JournalFollowerStatus.Held).
+func JournalMirrorHeldDir(dir string) string { return filepath.Clean(dir) + ".held" }
+
+// HasJournalAdoptMarker reports whether dir holds an adoption marker.
+func HasJournalAdoptMarker(dir string) (bool, error) { return hasJournalAdoptMarker(dir) }
+
+func hasJournalAdoptMarker(dir string) (bool, error) {
+	for _, name := range []string{JournalAdoptPendingFile, JournalAdoptBlockedFile} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return true, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// CountJournalArchives counts the archives (<dir>.<unix-ts>[-N]) beside the
+// mirror directory dir.
+func CountJournalArchives(dir string) (int, error) { return countJournalArchives(dir) }
+
 // ReadJournalMirrorSource reads dir's source.json; ok is false when it is
 // missing.
 func ReadJournalMirrorSource(dir string) (JournalMirrorSource, bool, error) {
@@ -213,6 +242,10 @@ type JournalFollowerStatus struct {
 	// JournalMaxArchives the follower stops archiving and an operator must
 	// remove settled ones.
 	Archives int
+	// Held: a mirror with an adoption marker is kept at JournalMirrorHeldDir
+	// until an operator acts on a primary; HeldSourceDatabase is its source.
+	Held               bool
+	HeldSourceDatabase string
 	// VerifyFailures counts prefix hash mismatches; PullErrors failed
 	// requests and writes by code.
 	VerifyFailures uint64
@@ -646,6 +679,7 @@ var (
 	errJournalBusy        = errors.New("replica: journal primary busy")
 	errJournalRotateWait  = errors.New("replica: journal mirror archived too recently; not archiving again yet")
 	errJournalArchives    = errors.New("replica: too many journal mirror archives; an operator must remove old ones")
+	errJournalHeld        = errors.New("replica: a journal mirror awaiting adoption is already held; an operator must adopt or discard it on a primary")
 	errJournalRefetchWait = errors.New("replica: journal segment fetched again too recently")
 )
 
@@ -687,10 +721,17 @@ func (f *JournalFollower) openLocked() error {
 	}
 	f.opened = true
 	archives, _ := countJournalArchives(f.Dir)
+	held, heldSrc := false, ""
+	if _, err := os.Lstat(JournalMirrorHeldDir(f.Dir)); err == nil {
+		// The same predicate as the held slot in holdLocked.
+		s, _, _ := ReadJournalMirrorSource(JournalMirrorHeldDir(f.Dir))
+		held, heldSrc = true, s.DatabaseID
+	}
 	f.setStatus(func(st *JournalFollowerStatus) {
 		st.SourceDatabase = src.DatabaseID
 		st.Segments = len(local)
 		st.Archives = archives
+		st.Held, st.HeldSourceDatabase = held, heldSrc
 	})
 	return nil
 }
@@ -878,6 +919,17 @@ func (f *JournalFollower) markUnsupported() {
 func (f *JournalFollower) checkSourceLocked(id string, gen uint64) error {
 	switch {
 	case f.foreign:
+		marked, err := hasJournalAdoptMarker(f.Dir)
+		if err != nil {
+			return err
+		}
+		if marked {
+			// Effects a former primary may still owe: kept, never archived.
+			if err := f.holdLocked(); err != nil {
+				return err
+			}
+			return f.startSourceLocked(id, gen)
+		}
 		if err := f.rotateLocked("the mirror holds files the follower does not write"); err != nil {
 			return err
 		}
@@ -994,6 +1046,11 @@ func (f *JournalFollower) MarkPlannedPromote() error {
 	defer f.mu.Unlock()
 	if f.closed || !f.opened || !f.haveSrc {
 		return nil
+	}
+	if marked, err := hasJournalAdoptMarker(f.Dir); err != nil || marked {
+		// An earlier promotion's unadopted effects: a planned mark would
+		// make them un-adoptable. The new primary sees the stale marker.
+		return err
 	}
 	src := f.src
 	src.Closed = JournalClosedPlannedPromote
@@ -1183,6 +1240,56 @@ func (f *JournalFollower) rotateLocked(reason string) error {
 	}
 	f.lastRotate = f.now()
 	f.setStatus(func(st *JournalFollowerStatus) { st.Archives = n + 1 })
+	return f.startAfreshLocked("journal mirror archived; starting a new one", reason, archive)
+}
+
+// holdLocked moves a mirror carrying an adoption marker to
+// JournalMirrorHeldDir and starts afresh. A pending adoption becomes a
+// blocked one: a held mirror is adopted only on operator request. With the
+// held slot taken the follower writes nothing until an operator acts.
+func (f *JournalFollower) holdLocked() error {
+	held := JournalMirrorHeldDir(f.Dir)
+	// First, in any case: a marked mirror never stays pending, held or not.
+	pending := filepath.Join(f.Dir, JournalAdoptPendingFile)
+	if _, err := os.Lstat(pending); err == nil {
+		blocked := filepath.Join(f.Dir, JournalAdoptBlockedFile)
+		block := func() error { return os.Rename(pending, blocked) }
+		if _, berr := os.Lstat(blocked); berr == nil {
+			block = func() error { return os.Remove(pending) } // keep its reason
+		}
+		if err := block(); err != nil {
+			f.pullError("write")
+			return fmt.Errorf("%w: block held adoption: %w", errJournalWrite, err)
+		}
+		if err := syncDirNoFollow(f.Dir); err != nil {
+			f.pullError("write")
+			return fmt.Errorf("%w: %w", errJournalWrite, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if _, err := os.Lstat(held); err == nil {
+		if f.Status().LastError != "adoption_held" {
+			slog.Error("replication standby: the journal mirror awaits adoption and another one is already held; it writes nothing until an operator adopts or discards the held one on a primary",
+				"held", filepath.Base(held))
+		}
+		f.pullError("adoption_held")
+		return errJournalHeld
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(f.Dir, held); err != nil {
+		f.pullError("write")
+		return fmt.Errorf("%w: hold journal mirror: %w", errJournalWrite, err)
+	}
+	src, _, _ := ReadJournalMirrorSource(held)
+	f.setStatus(func(st *JournalFollowerStatus) { st.Held, st.HeldSourceDatabase = true, src.DatabaseID })
+	return f.startAfreshLocked("journal mirror awaiting adoption held aside; starting a new one", "adoption marker", held)
+}
+
+// startAfreshLocked recreates the mirror directory after it was moved to
+// moved, and takes its lock.
+func (f *JournalFollower) startAfreshLocked(msg, reason, moved string) error {
 	fail := func(err error) error {
 		// The lock now locks the archive: drop it and open afresh.
 		if f.lock != nil {
@@ -1209,7 +1316,7 @@ func (f *JournalFollower) rotateLocked(reason string) error {
 	if f.lock != nil {
 		_ = f.lock.Unlock()
 	}
-	slog.Warn("replication standby: journal mirror archived; starting a new one", "reason", reason, "archive", filepath.Base(archive))
+	slog.Warn("replication standby: "+msg, "reason", reason, "moved_to", filepath.Base(moved))
 	f.lock = lock
 	f.local = map[string]int64{}
 	f.verifiedSize, f.verifiedAt = map[string]int64{}, map[string]time.Time{}

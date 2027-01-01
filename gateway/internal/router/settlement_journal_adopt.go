@@ -2,9 +2,12 @@ package router
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
@@ -105,6 +108,9 @@ type JournalAdoptionStatus struct {
 	RevalidateRemaining int64  `json:"revalidate_remaining"`
 	Quarantined         int64  `json:"quarantined"`
 	SourceDatabase      string `json:"source_database"`
+	// HeldMirror: a mirror held while a standby exists (next once this one
+	// is adopted or discarded).
+	HeldMirror bool `json:"held_mirror,omitempty"`
 	// LastError is the last failed pass of a pending adoption.
 	LastError string `json:"last_error,omitempty"`
 }
@@ -247,4 +253,94 @@ func (s *Server) revalidateAdopted(ctx context.Context, j SettlementJournal, rec
 		}
 		s.tallyRecovery(j, summary, rec, result, err)
 	}
+}
+
+// JournalAdoptionError is an adopt-journal refusal: Code is the error code
+// of the 409 answer.
+type JournalAdoptionError struct {
+	Code    string
+	Message string
+}
+
+func (e *JournalAdoptionError) Error() string { return e.Code + ": " + e.Message }
+
+// Confirm phrases of adopt-journal: adopt needs force (the operator states
+// the former primary is stopped); discard leaves effects to settle by hand.
+const (
+	AdoptJournalForceConfirmPhrase = "former-primary-stopped-adopt-journal"
+	DiscardJournalConfirmPhrase    = "discard-blocked-journal-mirror"
+)
+
+// handleAdminReplicationAdoptJournal adopts or discards a former primary's
+// journal mirror on operator request.
+func (s *Server) handleAdminReplicationAdoptJournal(w http.ResponseWriter, r *http.Request) {
+	if !s.replicationAuthorized(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	hooks := s.replicationFence.hooks
+	if hooks.Role != "primary" {
+		writeError(w, http.StatusConflict, "invalid_request_error", "replication_not_primary", "Journal adoption is only available on a primary gateway")
+		return
+	}
+	if hooks.AdoptJournal == nil || hooks.DiscardJournal == nil {
+		writeError(w, http.StatusConflict, "invalid_request_error", "journal_replication_off", "Settlement journal replication is off")
+		return
+	}
+	var req struct {
+		Confirm string `json:"confirm"`
+		Force   bool   `json:"force"`
+		Discard bool   `json:"discard"`
+	}
+	if r.Body == nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid adopt-journal request body")
+		return
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) || (req.Force && req.Discard) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid adopt-journal request body")
+		return
+	}
+	phrase := AdoptJournalForceConfirmPhrase
+	if req.Discard {
+		phrase = DiscardJournalConfirmPhrase
+	}
+	if req.Confirm != phrase || !req.Force && !req.Discard {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_adopt_confirmation", "send \"force\":true (or \"discard\":true) with confirm \""+phrase+"\"")
+		return
+	}
+	if s.ReplicationFenced() || s.ReplicationDemotingOrDemoted() {
+		writeError(w, http.StatusConflict, "invalid_request_error", "replication_fenced", "The primary is fenced or demoting; it adopts no journal")
+		return
+	}
+	var (
+		st  JournalAdoptionStatus
+		err error
+	)
+	if req.Discard {
+		st, err = hooks.DiscardJournal(r.Context())
+	} else {
+		st, err = hooks.AdoptJournal(r.Context(), req.Force)
+	}
+	if err != nil {
+		var refused *JournalAdoptionError
+		if errors.As(err, &refused) {
+			writeError(w, http.StatusConflict, "invalid_request_error", refused.Code, refused.Message)
+			return
+		}
+		slog.Error("replication adopt-journal failed", "discard", req.Discard, "error", err)
+		writeError(w, http.StatusInternalServerError, "server_error", "adopt_journal_failed", "The request could not be carried out")
+		return
+	}
+	if req.Discard {
+		slog.Warn("replication: an operator discarded the blocked settlement journal mirror; its effects are settled by hand", "source_database", st.SourceDatabase)
+	} else {
+		slog.Warn("replication: an operator started adopting the replicated settlement journal", "force", req.Force, "source_database", st.SourceDatabase)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "journal_adoption": st})
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -688,5 +689,103 @@ func TestAdoptedJournalRecheckOfSettledUsageIsANoop(t *testing.T) {
 	res, err := mirror.ScanWith(journal.ScanOptions{Revalidate: true})
 	if err != nil || res.RevalidateTotal != 0 || res.Quarantined != 0 {
 		t.Fatalf("re-check left %d, quarantined %d, err %v; want verified and sealed", res.RevalidateTotal, res.Quarantined, err)
+	}
+}
+
+// The operator route: each action needs its own confirm phrase, force and
+// discard exclude each other, a refusal is a 409 with its code, and only a
+// primary with both hooks serves it.
+func TestAdminAdoptJournalRoute(t *testing.T) {
+	var adopted, discarded atomic.Int32
+	var forced atomic.Bool
+	refuse, fail := atomic.Bool{}, atomic.Bool{}
+	hooks := ReplicationFenceHooks{
+		Role:            "primary",
+		Generations:     func() map[string]string { return map[string]string{"gateway": "abcd1234/5"} },
+		JournalAdoption: func() JournalAdoptionStatus { return JournalAdoptionStatus{State: JournalAdoptionBlocked} },
+		AdoptJournal: func(_ context.Context, force bool) (JournalAdoptionStatus, error) {
+			if fail.Load() {
+				return JournalAdoptionStatus{}, errors.New("disk full")
+			}
+			adopted.Add(1)
+			forced.Store(force)
+			return JournalAdoptionStatus{State: JournalAdoptionPending}, nil
+		},
+		DiscardJournal: func(context.Context) (JournalAdoptionStatus, error) {
+			if refuse.Load() {
+				return JournalAdoptionStatus{}, &JournalAdoptionError{Code: "journal_adoption_not_blocked", Message: "x"}
+			}
+			discarded.Add(1)
+			return JournalAdoptionStatus{State: JournalAdoptionNone}, nil
+		},
+	}
+	h, srv := newReadinessHarness(t, func(cfg *config.Config) { cfg.Coordinator.OperatorKey = "op_secret" }, WithReplicationFence(hooks))
+	call := func(body string) (int, string) {
+		req := httptest.NewRequest(http.MethodPost, "/admin/replication/adopt-journal", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer op_secret")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		var out map[string]any
+		_ = json.Unmarshal(rr.Body.Bytes(), &out)
+		e, _ := out["error"].(map[string]any)
+		code, _ := e["code"].(string)
+		return rr.Code, code
+	}
+	disc, force := `{"confirm":"`+DiscardJournalConfirmPhrase+`","discard":true}`, `{"confirm":"`+AdoptJournalForceConfirmPhrase+`","force":true}`
+	for _, tc := range []struct{ body, code string }{
+		{`{"confirm":"` + AdoptJournalForceConfirmPhrase + `"}`, "invalid_adopt_confirmation"},
+		{`{"confirm":"` + DiscardJournalConfirmPhrase + `","force":true}`, "invalid_adopt_confirmation"},
+		{`{"confirm":"` + AdoptJournalForceConfirmPhrase + `","discard":true}`, "invalid_adopt_confirmation"},
+		{`{"confirm":"` + DiscardJournalConfirmPhrase + `","discard":true,"force":true}`, "invalid_json"},
+	} {
+		if status, code := call(tc.body); status != http.StatusBadRequest || code != tc.code {
+			t.Fatalf("%s: %d %s, want 400 %s", tc.body, status, code, tc.code)
+		}
+	}
+	if adopted.Load() != 0 || discarded.Load() != 0 {
+		t.Fatal("a refused request reached a hook")
+	}
+	// A fenced primary adopts and discards nothing.
+	srv.SetReplicationFenced(true)
+	for _, body := range []string{force, disc} {
+		if status, code := call(body); status != http.StatusConflict || code != "replication_fenced" {
+			t.Fatalf("fenced %s: %d %s, want 409 replication_fenced", body, status, code)
+		}
+	}
+	srv.SetReplicationFenced(false)
+	srv.replicationFence.demoted = true
+	if status, code := call(force); status != http.StatusConflict || code != "replication_fenced" {
+		t.Fatalf("demoted: %d %s", status, code)
+	}
+	srv.replicationFence.demoted = false
+	if adopted.Load() != 0 || discarded.Load() != 0 {
+		t.Fatal("a fenced request reached a hook")
+	}
+	if status, _ := call(force); status != http.StatusOK || adopted.Load() != 1 || !forced.Load() {
+		t.Fatalf("forced adopt: %d, adopted %d forced %v", status, adopted.Load(), forced.Load())
+	}
+	fail.Store(true)
+	if status, code := call(force); status != http.StatusInternalServerError || code != "adopt_journal_failed" {
+		t.Fatalf("failing hook: %d %s, want 500 adopt_journal_failed", status, code)
+	}
+	fail.Store(false)
+	if status, _ := call(disc); status != http.StatusOK || discarded.Load() != 1 || adopted.Load() != 1 {
+		t.Fatalf("discard: %d, discarded %d adopted %d", status, discarded.Load(), adopted.Load())
+	}
+	refuse.Store(true)
+	if status, code := call(disc); status != http.StatusConflict || code != "journal_adoption_not_blocked" {
+		t.Fatalf("refused discard: %d %s, want 409 journal_adoption_not_blocked", status, code)
+	}
+	hooks.Role = "standby"
+	h, _ = newReadinessHarness(t, func(cfg *config.Config) { cfg.Coordinator.OperatorKey = "op_secret" }, WithReplicationFence(hooks))
+	if status, code := call(force); status != http.StatusConflict || code != "replication_not_primary" {
+		t.Fatalf("on a standby: %d %s", status, code)
+	}
+	hooks.Role = "primary"
+	hooks.DiscardJournal = nil
+	h2, _ := newReadinessHarness(t, func(cfg *config.Config) { cfg.Coordinator.OperatorKey = "op_secret" }, WithReplicationFence(hooks))
+	h = h2
+	if status, code := call(force); status != http.StatusConflict || code != "journal_replication_off" {
+		t.Fatalf("without the discard hook: %d %s", status, code)
 	}
 }

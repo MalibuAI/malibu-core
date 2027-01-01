@@ -236,9 +236,15 @@ type standbyController struct {
 	followers map[string]*replica.Follower
 	// journal is the settlement journal mirror, nil when
 	// envJournalReplication is off. Set before the control listener starts.
-	journal    *standbyJournal
-	cancelMu   sync.Mutex
-	passCancel context.CancelFunc
+	journal *standbyJournal
+	// adoptPeerGone and adoptArchives are what the first attempt of a
+	// promotion found for the journal adoption (journal_adopt.go): whether
+	// recordPromotion wrote PeerGone, and the mirror archives before the
+	// final pull. Under opMu.
+	adoptPeerGone bool
+	adoptArchives *int
+	cancelMu      sync.Mutex
+	passCancel    context.CancelFunc
 
 	pauseReq  atomic.Bool
 	halted    atomic.Bool
@@ -596,19 +602,22 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		promSummary.Databases[name] = prev
 	}
 	if !req.DryRun && !keepHalted {
-		// One last best-effort copy of the primary's journal (bounded; no
-		// adoption here).
+		// One last best-effort copy of the primary's journal (bounded; the
+		// new primary adopts it only after an unplanned promotion).
+		c.noteJournalArchives()
 		c.finalJournalPull(r.Context())
 	}
 	if !req.DryRun && !syncFinal {
 		c.clearJournalPlannedPromote()
 	}
 	if !req.DryRun && !keepHalted && c.repl.Auto {
-		if err := recordPromotion(promoteCtx, c.repl, c.dbs[mainDatabase], syncFinal); err != nil {
+		gone, err := recordPromotion(promoteCtx, c.repl, c.dbs[mainDatabase], syncFinal)
+		if err != nil {
 			slog.Error("standby HTTP promote: the owner record could not be prepared", "error", err)
 			writeControlError(w, http.StatusConflict, "promote_failed", "The owner record next to the main database could not be prepared")
 			return
 		}
+		c.adoptPeerGone = gone
 	}
 	if len(remaining) > 0 {
 		remSummary, err := runPromoteDBsCore(promoteCtx, remaining, c.repl.CaddyDataDir, req.DryRun, req.MinGeneration, &errBuf)
@@ -659,9 +668,12 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		SyncFinal: syncSummary,
 		Databases: promSummary.Databases,
 	}
+	retried := keepHalted // a partial commit halted an earlier attempt
 	if !req.DryRun {
 		if syncFinal {
 			c.markJournalPlannedPromote()
+		} else {
+			c.writeJournalAdoption(promSummary.Databases[mainDatabase], retried)
 		}
 		c.promoted.Store(true)
 		c.halt()

@@ -991,7 +991,7 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 			lastVerified[f.Name] = time.Now()
 			status.recordDBPass(f.Name, st.Verified, dur, false, "")
 			if st.Verified {
-				status.recordDBVerifiedPassStart(f.Name, passStart)
+				ctrl.noteVerifiedPass(f.Name, f.Path, passStart)
 			}
 			slog.Info("replication pass", "db", f.Name, "pages", st.PageCount, "pages_written", st.PagesWritten,
 				"delta", st.Delta, "truncated", st.Truncated, "verified", st.Verified, "duration_ms", st.Duration.Milliseconds(),

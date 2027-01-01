@@ -2268,6 +2268,7 @@ PROD_FORBIDDEN_ROUTE_STRINGS = (
     "/admin/replication/fence",
     "/admin/replication/unfence",
     "/admin/replication/demote-reset",
+    "/admin/replication/adopt-journal",
     "/admin/kill-switch",
 )
 
@@ -3790,6 +3791,7 @@ def check_standby(
         "/admin/replication/demote-reset",
         "/admin/replication/fence",
         "/admin/replication/unfence",
+        "/admin/replication/adopt-journal",
     ):
         if forbidden_cf in st_cf_nc:
             errors.append(f"docker-compose.standby.yaml: caddyfile must not contain {forbidden_cf!r}")

@@ -51,9 +51,16 @@ type standbyJournal struct {
 }
 
 // newStandbyJournal returns the journal mirror of a standby whose main
-// database is at mainDBPath, or nil when envJournalReplication is off.
+// database is at mainDBPath, or nil when envJournalReplication is off. Stale
+// pending markers are blocked either way.
 func newStandbyJournal(o replicationOptions, mainDBPath string, client *http.Client) *standbyJournal {
-	if !o.JournalReplication || strings.TrimSpace(mainDBPath) == "" {
+	if strings.TrimSpace(mainDBPath) == "" {
+		return nil
+	}
+	dir := replica.JournalMirrorDir(mainDBPath)
+	blockStaleJournalAdoptions(dir)
+	blockStaleJournalAdoptions(replica.JournalMirrorHeldDir(dir))
+	if !o.JournalReplication {
 		return nil
 	}
 	sem := make(chan struct{}, 1)
@@ -316,6 +323,10 @@ type journalReplicaPayload struct {
 	Unsealed       *int     `json:"unsealed"`
 	Archives       int      `json:"archives"`
 	LastError      string   `json:"last_error"`
+	// Held: a mirror awaiting adoption is kept aside (see
+	// replica.JournalFollowerStatus.Held).
+	Held               bool   `json:"held_for_adoption"`
+	HeldSourceDatabase string `json:"held_source_database,omitempty"`
 }
 
 func journalReplicaStatus(f *replica.JournalFollower, now time.Time) *journalReplicaPayload {
@@ -332,6 +343,9 @@ func journalReplicaStatus(f *replica.JournalFollower, now time.Time) *journalRep
 		Verified:       st.Verified,
 		Archives:       st.Archives,
 		LastError:      st.LastError,
+		Held:           st.Held,
+
+		HeldSourceDatabase: st.HeldSourceDatabase,
 	}
 	if !st.CaughtUpAt.IsZero() {
 		lag := max(now.Sub(st.CaughtUpAt).Seconds(), 0)
@@ -367,6 +381,13 @@ func journalReplicaMetrics(b *strings.Builder, f *replica.JournalFollower, now t
 	b.WriteString("# HELP gateway_settlement_journal_replica_archives Journal mirror archives kept beside the mirror; at 8 the mirror stops.\n")
 	b.WriteString("# TYPE gateway_settlement_journal_replica_archives gauge\n")
 	fmt.Fprintf(b, "gateway_settlement_journal_replica_archives %d\n", st.Archives)
+	b.WriteString("# HELP gateway_settlement_journal_replica_held A journal mirror awaiting adoption is kept aside (1) until an operator adopts or discards it on a primary.\n")
+	b.WriteString("# TYPE gateway_settlement_journal_replica_held gauge\n")
+	held := 0
+	if st.Held {
+		held = 1
+	}
+	fmt.Fprintf(b, "gateway_settlement_journal_replica_held %d\n", held)
 	b.WriteString("# HELP gateway_settlement_journal_replica_pull_errors_total Failed journal mirror requests and writes, by code.\n")
 	b.WriteString("# TYPE gateway_settlement_journal_replica_pull_errors_total counter\n")
 	codes := make([]string, 0, len(st.PullErrors))

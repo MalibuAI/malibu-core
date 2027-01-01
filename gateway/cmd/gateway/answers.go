@@ -29,14 +29,14 @@ const (
 
 // recordPromotion prepares the record for a promotion of a standby. Without
 // the final pass, and when the former primary does not answer either, nobody
-// will say that its answers ended.
-func recordPromotion(ctx context.Context, o replicationOptions, dbPath string, finalPass bool) error {
+// will say that its answers ended. peerGone reports that it wrote PeerGone.
+func recordPromotion(ctx context.Context, o replicationOptions, dbPath string, finalPass bool) (peerGone bool, err error) {
 	if finalPass {
-		return replica.ClearPairOwner(dbPath)
+		return false, replica.ClearPairOwner(dbPath)
 	}
 	peer, err := newPeerChecker(o)
 	if err != nil {
-		return err
+		return false, err
 	}
 	view, err := peer.look(ctx, replica.Identity{}, false)
 	for i := 1; i < peerCheckAttempts && err == nil && !view.Reachable; i++ {
@@ -45,13 +45,16 @@ func recordPromotion(ctx context.Context, o replicationOptions, dbPath string, f
 	}
 	if err != nil || view.Reachable {
 		slog.Warn("replication standby: promoting without the final pass although the peer answers; the reservations of its answers stay until they expire")
-		return replica.ClearPairOwner(dbPath)
+		return false, replica.ClearPairOwner(dbPath)
 	}
 	name, err := sqlite.NewPairOwner()
 	if err != nil {
-		return err
+		return false, err
 	}
-	return replica.WritePairOwner(dbPath, replica.PairOwner{Name: name, PeerGone: true})
+	if err := replica.WritePairOwner(dbPath, replica.PairOwner{Name: name, PeerGone: true}); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // releaseGonePeer releases the reservations of a former primary that is gone.

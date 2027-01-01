@@ -60,6 +60,7 @@ func adminTestRoutes() map[string][]adminTestRoute {
 			{method: http.MethodPost, path: "/admin/replication/fence"},
 			{method: http.MethodPost, path: "/admin/replication/unfence"},
 			{method: http.MethodPost, path: "/admin/replication/demote-reset", body: map[string]any{}},
+			{method: http.MethodPost, path: "/admin/replication/adopt-journal", body: map[string]any{"confirm": AdoptJournalForceConfirmPhrase, "force": true}},
 		},
 		"read": {
 			{method: http.MethodGet, path: "/admin/signup-metrics"},
@@ -114,6 +115,8 @@ var adminRegisteredPatterns = map[string]string{
 	"/admin/seller/analytics":         "admin",
 	"/admin/seller/denylist":          "admin",
 	"/admin/seller/denylist/remove":   "admin",
+
+	"/admin/replication/adopt-journal": "replication",
 }
 
 // TestAdminRouteTableCoversRegistrations reads the package source for /admin
@@ -457,6 +460,7 @@ func TestAdminScopeForRequest(t *testing.T) {
 		{http.MethodPost, "/admin/replication/fence", adminScopeReplication},
 		{http.MethodPost, "/admin/replication/unfence", adminScopeReplication},
 		{http.MethodPost, "/admin/replication/demote-reset", adminScopeReplication},
+		{http.MethodPost, "/admin/replication/adopt-journal", adminScopeReplication},
 		{http.MethodGet, "/admin/replication/fence", adminScopeReplication},
 		{http.MethodGet, "/admin/replication/status", adminScopeReplicationStatus},
 		{http.MethodHead, "/admin/replication/status", adminScopeReplicationStatus},

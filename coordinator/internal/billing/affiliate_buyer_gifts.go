@@ -114,7 +114,7 @@ SELECT kind, CASE WHEN returned_final = 1 THEN credits - taken_credits - collect
 		}
 		room -= kept
 		expires = first.AddDate(0, 0, cfg.BuyerGiftWindowDays)
-		open = open && !paidAt.After(expires)
+		open = open && !paidAt.After(expires) && !first.After(paidAt.AddDate(0, 0, cfg.BuyerGiftWindowDays))
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return 0, time.Time{}, false, fmt.Errorf("buyer gift: iterate room: %w", err)
@@ -299,6 +299,15 @@ SELECT EXISTS(` + buyerGiftPayerOthersCTE + `
      WHERE others.account_id <> ?1
        AND (g.granted_at_utc < ?4 OR (g.granted_at_utc = ?4 AND g.account_id < ?1)))`
 
+const buyerGiftPayerReusedLaterSQL = `
+` + buyerGiftPayerOthersCTE + `
+SELECT DISTINCT g.account_id, g.credits - g.taken_credits - g.collected_credits
+  FROM others CROSS JOIN affiliate_buyer_gifts g ON g.account_id = others.account_id AND g.kind = ?3
+ WHERE others.account_id <> ?1
+   AND g.status = 'granted'
+   AND (g.granted_at_utc > ?4 OR (g.granted_at_utc = ?4 AND g.account_id > ?1))
+ ORDER BY g.account_id`
+
 // buyerGiftUnnamedPayerSQL reports whether a payment of the account names nobody.
 // A wallet that is only linked to the account paid for nothing, so it does not
 // count. ?2 is whether a card is known.
@@ -363,6 +372,13 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ? AND car
 		return out, fmt.Errorf("buyer gift: shared payer: %w", err)
 	}
 	var sharedRefs []string
+	unnamed, err := hasRow(ctx, q, "buyer gift unnamed payer", buyerGiftUnnamedPayerSQL, accountID, hasCard)
+	if err != nil {
+		return out, err
+	}
+	if unnamed {
+		sharedRefs = append(sharedRefs, buyerGiftUnknownPayer)
+	}
 	for rows.Next() {
 		var p string
 		if err := rows.Scan(&p); err != nil {
@@ -377,14 +393,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ? AND car
 		return out, fmt.Errorf("buyer gift: iterate shared payer: %w", err)
 	}
 	if len(sharedRefs) == 0 {
-		unnamed, err := hasRow(ctx, q, "buyer gift unnamed payer", buyerGiftUnnamedPayerSQL, accountID, hasCard)
-		if err != nil {
-			return out, err
-		}
-		if !unnamed {
-			return out, nil
-		}
-		sharedRefs = []string{buyerGiftUnknownPayer}
+		return out, nil
 	}
 	since := now.UTC().AddDate(0, 0, -buyerGiftSharedPayerDays).Format(affiliateSinceLayout)
 	bestCount := -1
@@ -409,9 +418,35 @@ SELECT COUNT(*) FROM affiliate_buyer_gifts g JOIN affiliate_attributions aa ON a
 	return out, nil
 }
 
-// reclaimDuplicateBuyerGiftsTx removes unused credit from a gift when a late
-// card or payer-wallet lookup reveals another account got the same gift earlier
-// with that payer.
+func reclaimOneBuyerGiftTx(ctx context.Context, conn *sql.Conn, accountID, kind string, kept int64, stamp string) error {
+	take := int64(0)
+	if kept > 0 {
+		bal, err := promoBalance(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+		want := min(kept, bal.Available())
+		if want > 0 {
+			res, err := conn.ExecContext(ctx, `UPDATE promo_credit_balances SET granted_credits = granted_credits - ? WHERE account_id = ? AND granted_credits >= spent_credits + ?`, want, accountID, want)
+			if err != nil {
+				return fmt.Errorf("buyer gift: reclaim duplicate promo: %w", err)
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n > 0 {
+				take = want
+			}
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_buyer_gifts SET status = 'blocked', taken_credits = taken_credits + ?, updated_at_utc = ? WHERE account_id = ? AND kind = ?`, take, stamp, accountID, kind); err != nil {
+		return fmt.Errorf("buyer gift: block duplicate: %w", err)
+	}
+	return nil
+}
+
+// reclaimDuplicateBuyerGiftsTx removes unused credit from duplicate gifts when
+// a late card or payer-wallet lookup links accounts that share a payer.
 func reclaimDuplicateBuyerGiftsTx(ctx context.Context, conn *sql.Conn, accountID string, now time.Time) error {
 	rows, err := conn.QueryContext(ctx, `
 SELECT kind, credits - taken_credits - collected_credits, granted_at_utc FROM affiliate_buyer_gifts WHERE account_id = ? AND status = 'granted'`, accountID)
@@ -447,25 +482,36 @@ SELECT kind, credits - taken_credits - collected_credits, granted_at_utc FROM af
 		if err != nil {
 			return err
 		}
-		if !reused {
-			continue
-		}
-		take := int64(0)
-		if g.kept > 0 {
-			bal, err := promoBalance(ctx, conn, accountID)
-			if err != nil {
+		if reused {
+			if err := reclaimOneBuyerGiftTx(ctx, conn, accountID, g.kind, g.kept, stamp); err != nil {
 				return err
 			}
-			take = min(g.kept, bal.Available())
-			if take > 0 {
-				if _, err := conn.ExecContext(ctx, `UPDATE promo_credit_balances SET granted_credits = granted_credits - ? WHERE account_id = ?`, take, accountID); err != nil {
-					return fmt.Errorf("buyer gift: reclaim duplicate promo: %w", err)
-				}
-			}
+			continue
 		}
-		if _, err := conn.ExecContext(ctx, `
-UPDATE affiliate_buyer_gifts SET status = 'blocked', taken_credits = taken_credits + ?, updated_at_utc = ? WHERE account_id = ? AND kind = ?`, take, stamp, accountID, g.kind); err != nil {
-			return fmt.Errorf("buyer gift: block duplicate: %w", err)
+		laterRows, err := conn.QueryContext(ctx, buyerGiftPayerReusedLaterSQL, accountID, list, g.kind, g.granted)
+		if err != nil {
+			return fmt.Errorf("buyer gift: list later duplicates: %w", err)
+		}
+		type later struct {
+			account string
+			kept    int64
+		}
+		var dupes []later
+		for laterRows.Next() {
+			var d later
+			if err := laterRows.Scan(&d.account, &d.kept); err != nil {
+				_ = laterRows.Close()
+				return err
+			}
+			dupes = append(dupes, d)
+		}
+		if err := errors.Join(laterRows.Err(), laterRows.Close()); err != nil {
+			return fmt.Errorf("buyer gift: iterate later duplicates: %w", err)
+		}
+		for _, d := range dupes {
+			if err := reclaimOneBuyerGiftTx(ctx, conn, d.account, g.kind, d.kept, stamp); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

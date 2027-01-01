@@ -660,6 +660,8 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ? AND car
                AND ((card_lookup_method_id <> '' AND card_lookup_tries < ?) OR created_at_utc > ?))`, want: []string{"(account_id=?"}},
 		{name: "buyer gift payer reused earlier", src: "code", class: "periodic", sql: buyerGiftPayerReusedEarlierSQL, args: []any{"a", "[]", "topup", "2026-01-01T00:00:00Z"},
 			allowScan: []string{"mine", "others", "json_each"}},
+		{name: "buyer gift payer reused later", src: "code", class: "periodic", sql: buyerGiftPayerReusedLaterSQL, args: []any{"a", "[]", "topup", "2026-01-01T00:00:00Z"},
+			allowScan: []string{"mine", "others", "json_each"}},
 		{name: "buyer gift shared payers", src: "code", class: "periodic", sql: buyerGiftSharedPayersSQL, want: []string{"(account_id=?"}},
 		{name: "buyer gift list granted for dedupe", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `

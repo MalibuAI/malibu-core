@@ -413,6 +413,46 @@ func TestBuyerGiftLateCardOrWalletReclaimsDuplicate(t *testing.T) {
 	ok(t, s.FinishStripeCardLookup(ctx, "pi_u2", "fp_dup", true, uMn(now, 4)))
 	bgPromo(t, s, "u2", 0, uMn(now, 5))
 	bgPromo(t, s, "u1", 10_000_000, uMn(now, 5))
+
+	// Reverse arrival order via RecordStripePayerWallet: u4 resolves first, u3 resolves second.
+	auAttr(t, s, "ref", "u3", now)
+	auAttr(t, s, "ref", "u4", now)
+	for i, a := range []string{"u3", "u4"} {
+		at := uMn(now, 10+i)
+		ok(t, e2(s.BindStripeCustomer(ctx, a, "cus_"+a, at)))
+		ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: "pi_" + a,
+			AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 9_000_000, PaymentMethodID: "pm_" + a}, at)))
+		seedAdditionalPrepaidDeposit(t, s, a, "n_"+a, 100_000_000, at)
+		bgPromo(t, s, a, 10_000_000, at)
+	}
+	ok(t, s.RecordStripePayerWallet(ctx, "pi_u4", "alipay:dup1", uMn(now, 12)))
+	bgPromo(t, s, "u4", 10_000_000, uMn(now, 12))
+	ok(t, s.RecordStripePayerWallet(ctx, "pi_u3", "alipay:dup1", uMn(now, 13)))
+	bgPromo(t, s, "u3", 10_000_000, uMn(now, 13))
+	bgPromo(t, s, "u4", 0, uMn(now, 13))
+}
+
+func TestBuyerGiftUnnamedPayerDustCannotBypassCap(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	for i := range buyerGiftSharedPayerLimit + 1 {
+		a := fmt.Sprintf("u_dust_%d", i)
+		auAttr(t, s, "ref", a, now)
+		ok(t, e2(s.BindStripeCustomer(ctx, a, "cus_"+a, now)))
+		ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: "pi_" + a,
+			AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 9_000_000, PaymentMethodID: "pm_" + a}, now)))
+		ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			// A fresh personal-address dust deposit must not suppress the unknown-payer cap.
+			if _, err := conn.ExecContext(ctx, `INSERT INTO prepaid_payments (nonce, account_id, payer, pay_to, amount_credits, from_block, valid_before, status, created_at_utc) VALUES (?, ?, ?, 'x', 1, 0, 0, 'credited', ?)`,
+				fmt.Sprintf("tx:base_hd:fresh:%d", i), a, fmt.Sprintf("0xfresh%d", i), now.Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			got, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), a, fmt.Sprintf("0xfresh%d", i), 100_000_000, now)
+			if want := i < buyerGiftSharedPayerLimit; (got > 0) != want {
+				t.Errorf("buyer %d got %d", i, got)
+			}
+			return err
+		}))
+	}
 }
 
 func TestBuyerGiftRoomUnparseableStampFailsClosed(t *testing.T) {

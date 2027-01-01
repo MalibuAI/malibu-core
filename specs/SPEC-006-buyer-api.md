@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.227 (2027-01-01, deposit check limits)
+**Version:** 0.9.228 (2027-01-01, settlement journal serving on the peer channel, off by default)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.228 (2027-01-01):** A primary gateway can serve its settlement journal's durable bytes to the standby over the peer channel (`GET /peer/v1/journal/segments[/{name}]`), behind `MACPROVIDER_GATEWAY_JOURNAL_REPLICATION` (default `off`). Only bytes covered by a successful fsync and ending in a complete record are served; after a failed fsync the next record starts a new segment. The manifest gains `journal_enabled` (omitted when off); the replication protocol version is unchanged. See "Settlement journal serving" in the replication section.
 
 **Change log v0.9.227 (2027-01-01):** The gateway limits `POST /v1/balance/deposit-tx` per account and per client IP, by minute and by day (SPEC-053-R006), and answers `429 rate_limited` with `Retry-After`. Automatic crediting is not affected.
 

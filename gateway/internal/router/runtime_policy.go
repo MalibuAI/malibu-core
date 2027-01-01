@@ -27,22 +27,26 @@ var (
 	gatewayPolicyPublicIDPattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
 	gatewayPolicyCanonicalKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/+-]{0,255}$`)
 	gatewayPolicyRoutedKeyPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9._/+-]{0,255}$`)
+	gatewayPolicyRelayAliasPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$`)
+	gatewayPolicyVideoTokenPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9._:-]{0,63}$`)
 )
 
 const (
 	GatewayPolicySchemaV1        = "macprovider.gateway-policy.v1"
 	GatewayPolicySignatureDomain = "macprovider.gateway-policy.v1\n"
 
-	maxGatewayPolicyEnvelopeBytes    = 512 << 10
-	maxGatewayPolicyDecodedBytes     = 256 << 10
-	maxGatewayPolicyMapEntries       = 256
-	gatewayPolicyMaxFutureSkew       = 5 * time.Minute
-	gatewayPolicyMaxContextWindow    = 4_000_000
-	gatewayPolicyMaxHeaderTimeoutSec = 600
-	gatewayPolicyMaxRelayAliases     = 16
-	gatewayPolicyMaxRelayEfforts     = 16
-	gatewayPolicyMaxOwnedByLen       = 128
-	gatewayPolicyMaxRelayStringLen   = 256
+	maxGatewayPolicyEnvelopeBytes       = 512 << 10
+	maxGatewayPolicyDecodedBytes        = 256 << 10
+	maxGatewayPolicyMapEntries          = 256
+	gatewayPolicyMaxFutureSkew          = 5 * time.Minute
+	gatewayPolicyMaxContextWindow       = 4_000_000
+	gatewayPolicyMaxHeaderTimeoutSec    = 600
+	gatewayPolicyMaxRelayAliases        = 16
+	gatewayPolicyMaxRelayEfforts        = 16
+	gatewayPolicyMaxOwnedByLen          = 128
+	gatewayPolicyMaxRelayStringLen      = 256
+	gatewayPolicyMaxVideoSizes          = 32
+	gatewayPolicyMaxVideoSecondsEntries = 32
 )
 
 var allowedGatewayPolicyRelayPaths = map[string]struct{}{
@@ -52,6 +56,16 @@ var allowedGatewayPolicyRelayPaths = map[string]struct{}{
 	"/_relay/gemini": {},
 	"/_relay/or":     {},
 	"/_relay/text":   {},
+}
+
+var allowedGatewayPolicyVideoRelayPaths = map[string]struct{}{
+	"/_relay/video": {},
+}
+
+var allowedGatewayPolicyInputRefModes = map[string]struct{}{
+	"":                                       {},
+	config.InputReferenceModeFormURL:         {},
+	config.InputReferenceModeMetadataContent: {},
 }
 
 // GatewayPolicyRateCardEntry carries explicit per-Mtok credit prices for one
@@ -88,6 +102,26 @@ type GatewayPolicyRelayRoute struct {
 	DisableAnthropicNative    bool              `json:"disable_anthropic_native,omitempty"`
 }
 
+// GatewayPolicyVideoRelayRoute describes one non-secret, public-only
+// Relay-routed video model. Inline credentials, arbitrary base URLs, sealed
+// TEE fields, and account restriction lists are structurally excluded and
+// rejected by DisallowUnknownFields. Pricing comes from billing.media_rate_card
+// and unpriced models fail closed at admit time (media_model_unpriced).
+type GatewayPolicyVideoRelayRoute struct {
+	ID                 string   `json:"id"`
+	UpstreamID         string   `json:"upstream_id"`
+	RelayPath          string   `json:"relay_path"`
+	Aliases            []string `json:"aliases,omitempty"`
+	OwnedBy            string   `json:"owned_by,omitempty"`
+	Sizes              []string `json:"sizes"`
+	Seconds            []int    `json:"seconds"`
+	TimeoutSeconds     int      `json:"timeout_s,omitempty"`
+	ContentTTLSeconds  int      `json:"content_ttl_s,omitempty"`
+	InputReference     bool     `json:"input_reference,omitempty"`
+	InputReferenceMode string   `json:"input_reference_mode,omitempty"`
+	BuyerRef           bool     `json:"buyer_ref,omitempty"`
+}
+
 // GatewayPolicyEnvelope mirrors the coordinator GET /internal/gateway-policy
 // payload. The gateway verifies the Ed25519 signature over the domain-separated
 // raw JSON policy bytes against its measured runtime_policy.signing_public_keys
@@ -117,6 +151,7 @@ type RuntimePolicy struct {
 	demandModelNormSet      map[string]struct{}
 	RoutedRateCard          map[string]GatewayPolicyRateCardEntry
 	RelayRoutes             []GatewayPolicyRelayRoute
+	VideoRelayRoutes        []GatewayPolicyVideoRelayRoute
 	Version                 int64
 	SHA256                  string
 	KeyID                   string
@@ -144,20 +179,21 @@ func (r modelSlotRule) isLongPrompt(promptTokens int64) bool {
 // RuntimePolicyStatus reports the active runtime policy and poller health for
 // GET /admin/policy and POST /admin/policy/reload.
 type RuntimePolicyStatus struct {
-	Enabled          bool     `json:"enabled"`
-	Source           string   `json:"source"`
-	Version          int64    `json:"version"`
-	SHA256           string   `json:"sha256,omitempty"`
-	KeyID            string   `json:"key_id,omitempty"`
-	GeneratedAt      string   `json:"generated_at,omitempty"`
-	ExpiresAt        string   `json:"expires_at,omitempty"`
-	AppliedAt        string   `json:"applied_at,omitempty"`
-	LastCheckedAt    string   `json:"last_checked_at,omitempty"`
-	LastError        string   `json:"last_error,omitempty"`
-	ClampedFields    []string `json:"clamped_fields,omitempty"`
-	ConfiguredKeys   []string `json:"configured_key_ids,omitempty"`
-	PollIntervalSec  int      `json:"poll_interval_s"`
-	RelayRoutesCount int      `json:"relay_routes_count,omitempty"`
+	Enabled               bool     `json:"enabled"`
+	Source                string   `json:"source"`
+	Version               int64    `json:"version"`
+	SHA256                string   `json:"sha256,omitempty"`
+	KeyID                 string   `json:"key_id,omitempty"`
+	GeneratedAt           string   `json:"generated_at,omitempty"`
+	ExpiresAt             string   `json:"expires_at,omitempty"`
+	AppliedAt             string   `json:"applied_at,omitempty"`
+	LastCheckedAt         string   `json:"last_checked_at,omitempty"`
+	LastError             string   `json:"last_error,omitempty"`
+	ClampedFields         []string `json:"clamped_fields,omitempty"`
+	ConfiguredKeys        []string `json:"configured_key_ids,omitempty"`
+	PollIntervalSec       int      `json:"poll_interval_s"`
+	RelayRoutesCount      int      `json:"relay_routes_count,omitempty"`
+	VideoRelayRoutesCount int      `json:"video_relay_routes_count,omitempty"`
 }
 
 type runtimePolicyPollState struct {
@@ -170,21 +206,22 @@ type runtimePolicyPollState struct {
 }
 
 type gatewayPolicyDocument struct {
-	SchemaVersion  string                                `json:"schema_version"`
-	Version        int64                                 `json:"version"`
-	GeneratedAt    string                                `json:"generated_at"`
-	ExpiresAt      string                                `json:"expires_at,omitempty"`
-	Limits         *gatewayPolicyLimits                  `json:"limits,omitempty"`
-	Quotas         *gatewayPolicyQuotas                  `json:"quotas,omitempty"`
-	Capacity       *gatewayPolicyCapacity                `json:"capacity,omitempty"`
-	Retry503       *gatewayPolicyRetry503                `json:"retry_503,omitempty"`
-	Routing        *gatewayPolicyRouting                 `json:"routing,omitempty"`
-	Timeouts       *gatewayPolicyTimeouts                `json:"timeouts,omitempty"`
-	Auth           *gatewayPolicyAuthSection             `json:"auth,omitempty"`
-	PublicModelIDs map[string]string                     `json:"public_model_ids,omitempty"`
-	DemandModelIDs []string                              `json:"demand_model_ids,omitempty"`
-	RoutedRateCard map[string]GatewayPolicyRateCardEntry `json:"routed_rate_card,omitempty"`
-	RelayRoutes    []GatewayPolicyRelayRoute             `json:"relay_routes,omitempty"`
+	SchemaVersion    string                                `json:"schema_version"`
+	Version          int64                                 `json:"version"`
+	GeneratedAt      string                                `json:"generated_at"`
+	ExpiresAt        string                                `json:"expires_at,omitempty"`
+	Limits           *gatewayPolicyLimits                  `json:"limits,omitempty"`
+	Quotas           *gatewayPolicyQuotas                  `json:"quotas,omitempty"`
+	Capacity         *gatewayPolicyCapacity                `json:"capacity,omitempty"`
+	Retry503         *gatewayPolicyRetry503                `json:"retry_503,omitempty"`
+	Routing          *gatewayPolicyRouting                 `json:"routing,omitempty"`
+	Timeouts         *gatewayPolicyTimeouts                `json:"timeouts,omitempty"`
+	Auth             *gatewayPolicyAuthSection             `json:"auth,omitempty"`
+	PublicModelIDs   map[string]string                     `json:"public_model_ids,omitempty"`
+	DemandModelIDs   []string                              `json:"demand_model_ids,omitempty"`
+	RoutedRateCard   map[string]GatewayPolicyRateCardEntry `json:"routed_rate_card,omitempty"`
+	RelayRoutes      []GatewayPolicyRelayRoute             `json:"relay_routes,omitempty"`
+	VideoRelayRoutes []GatewayPolicyVideoRelayRoute        `json:"video_relay_routes,omitempty"`
 }
 
 type gatewayPolicyModelSharedConcurrency struct {
@@ -469,6 +506,11 @@ func (p *RuntimePolicy) cloneForDerivedMutation() *RuntimePolicy {
 		out.RelayRoutes = cloneGatewayPolicyRelayRoutes(p.RelayRoutes)
 	} else {
 		out.RelayRoutes = nil
+	}
+	if len(p.VideoRelayRoutes) > 0 {
+		out.VideoRelayRoutes = cloneGatewayPolicyVideoRelayRoutes(p.VideoRelayRoutes)
+	} else {
+		out.VideoRelayRoutes = nil
 	}
 	out.ClampedFields = nil
 	out.rebuildLookups()
@@ -1179,6 +1221,12 @@ func applyPolicyModels(doc *gatewayPolicyDocument, next *RuntimePolicy) error {
 	if doc.RelayRoutes != nil {
 		next.RelayRoutes = cloneGatewayPolicyRelayRoutes(doc.RelayRoutes)
 	}
+	if err := validateGatewayPolicyVideoRelayRoutes(doc.VideoRelayRoutes, doc.RelayRoutes, next.PublicModelIDs); err != nil {
+		return err
+	}
+	if doc.VideoRelayRoutes != nil {
+		next.VideoRelayRoutes = cloneGatewayPolicyVideoRelayRoutes(doc.VideoRelayRoutes)
+	}
 	return nil
 }
 
@@ -1388,6 +1436,170 @@ func cloneGatewayPolicyRelayRoutes(in []GatewayPolicyRelayRoute) []GatewayPolicy
 	return out
 }
 
+func isPoolScopedVideoPolicyKey(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return config.IsPoolModelID(lower) || lower == "pool" || strings.HasPrefix(lower, "pool:") || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
+}
+
+func validateGatewayPolicyVideoRelayRoutes(routes []GatewayPolicyVideoRelayRoute, textRoutes []GatewayPolicyRelayRoute, pubIDs map[string]string) error {
+	if len(routes) == 0 {
+		return nil
+	}
+	if len(routes) > maxGatewayPolicyMapEntries {
+		return fmt.Errorf("video_relay_routes exceeds %d entries", maxGatewayPolicyMapEntries)
+	}
+	seenExact := make(map[string]string, (len(routes)+len(textRoutes))*2)
+	seenNorm := make(map[string]string, (len(routes)+len(textRoutes))*2)
+	for _, tr := range textRoutes {
+		owner := "relay_routes:" + tr.ID
+		for _, tok := range append([]string{tr.ID}, tr.Aliases...) {
+			low := strings.ToLower(strings.TrimSpace(tok))
+			if low == "" {
+				continue
+			}
+			seenExact[low] = owner
+			if norm := config.NormalizeModelKeyWithOverlay(tok, pubIDs); norm != "" {
+				seenNorm[norm] = owner
+			}
+		}
+	}
+	for i, r := range routes {
+		if !gatewayPolicyRoutedKeyPattern.MatchString(r.ID) || r.ID == "default" || strings.HasPrefix(r.ID, "malibu/") || isPoolScopedVideoPolicyKey(r.ID) || hasUnsafePolicyText(r.ID, false) {
+			return fmt.Errorf("video_relay_routes[%d].id %q is invalid", i, r.ID)
+		}
+		norm := config.NormalizeModelKeyWithOverlay(r.ID, pubIDs)
+		if norm == "" || norm != r.ID || norm == "default" || isPoolScopedVideoPolicyKey(norm) {
+			return fmt.Errorf("video_relay_routes[%d].id %q must be canonical (normalizes to %q)", i, r.ID, norm)
+		}
+		if mappedCanon, inPub := pubIDs[r.ID]; inPub && mappedCanon != r.ID {
+			return fmt.Errorf("video_relay_routes[%d].id %q collides with public_model_ids entry for %q", i, r.ID, mappedCanon)
+		}
+		for pub, canon := range pubIDs {
+			if canon == r.ID {
+				return fmt.Errorf("video_relay_routes[%d].id %q cannot be targeted by public_model_ids[%q] (use aliases on video_relay_routes)", i, r.ID, pub)
+			}
+		}
+		if prev, dup := seenExact[strings.ToLower(r.ID)]; dup {
+			return fmt.Errorf("video_relay_routes[%d].id %q collides with %q", i, r.ID, prev)
+		}
+		if prev, dup := seenNorm[norm]; dup {
+			return fmt.Errorf("video_relay_routes[%d].id %q collides with %q under normalization", i, r.ID, prev)
+		}
+		seenExact[strings.ToLower(r.ID)] = r.ID
+		seenNorm[norm] = r.ID
+		upID := strings.TrimSpace(r.UpstreamID)
+		if upID == "" || upID != r.UpstreamID || len(upID) > gatewayPolicyMaxRelayStringLen || hasUnsafePolicyText(upID, false) {
+			return fmt.Errorf("video_relay_routes[%d].upstream_id %q is invalid", i, r.UpstreamID)
+		}
+		if _, ok := allowedGatewayPolicyVideoRelayPaths[r.RelayPath]; !ok {
+			return fmt.Errorf("video_relay_routes[%d].relay_path %q is not in allowlist", i, r.RelayPath)
+		}
+		if len(r.OwnedBy) > gatewayPolicyMaxOwnedByLen || strings.TrimSpace(r.OwnedBy) != r.OwnedBy || hasUnsafePolicyText(r.OwnedBy, true) {
+			return fmt.Errorf("video_relay_routes[%d].owned_by %q is invalid", i, r.OwnedBy)
+		}
+		if len(r.Sizes) == 0 || len(r.Sizes) > gatewayPolicyMaxVideoSizes {
+			return fmt.Errorf("video_relay_routes[%d].sizes must list 1..%d tokens", i, gatewayPolicyMaxVideoSizes)
+		}
+		seenSizes := make(map[string]struct{}, len(r.Sizes))
+		for j, sz := range r.Sizes {
+			if !gatewayPolicyVideoTokenPattern.MatchString(sz) {
+				return fmt.Errorf("video_relay_routes[%d].sizes[%d] %q must be a lowercase token", i, j, sz)
+			}
+			if _, dup := seenSizes[sz]; dup {
+				return fmt.Errorf("video_relay_routes[%d].sizes[%d] %q is listed twice", i, j, sz)
+			}
+			seenSizes[sz] = struct{}{}
+		}
+		if len(r.Seconds) == 0 || len(r.Seconds) > gatewayPolicyMaxVideoSecondsEntries {
+			return fmt.Errorf("video_relay_routes[%d].seconds must list 1..%d durations", i, gatewayPolicyMaxVideoSecondsEntries)
+		}
+		seenSeconds := make(map[int]struct{}, len(r.Seconds))
+		for j, sec := range r.Seconds {
+			if sec < 1 || sec > config.MaxVideoModelSeconds {
+				return fmt.Errorf("video_relay_routes[%d].seconds[%d] %d must be in 1..%d", i, j, sec, config.MaxVideoModelSeconds)
+			}
+			if _, dup := seenSeconds[sec]; dup {
+				return fmt.Errorf("video_relay_routes[%d].seconds[%d] %d is listed twice", i, j, sec)
+			}
+			seenSeconds[sec] = struct{}{}
+		}
+		if r.TimeoutSeconds < 0 || r.TimeoutSeconds > config.MaxVideoModelTimeoutSeconds {
+			return fmt.Errorf("video_relay_routes[%d].timeout_s must be in 0..%d", i, config.MaxVideoModelTimeoutSeconds)
+		}
+		if r.ContentTTLSeconds != 0 && (r.ContentTTLSeconds < config.MinVideoContentTTLSeconds || r.ContentTTLSeconds > config.MaxVideoContentTTLSeconds) {
+			return fmt.Errorf("video_relay_routes[%d].content_ttl_s must be 0 or in %d..%d", i, config.MinVideoContentTTLSeconds, config.MaxVideoContentTTLSeconds)
+		}
+		if _, ok := allowedGatewayPolicyInputRefModes[r.InputReferenceMode]; !ok {
+			return fmt.Errorf("video_relay_routes[%d].input_reference_mode %q is invalid", i, r.InputReferenceMode)
+		}
+		if r.InputReferenceMode != "" && !r.InputReference {
+			return fmt.Errorf("video_relay_routes[%d].input_reference_mode requires input_reference: true", i)
+		}
+		if len(r.Aliases) > gatewayPolicyMaxRelayAliases {
+			return fmt.Errorf("video_relay_routes[%d].aliases exceeds %d entries", i, gatewayPolicyMaxRelayAliases)
+		}
+	}
+	for i, r := range routes {
+		owner := r.ID
+		ownAliases := make(map[string]struct{}, len(r.Aliases))
+		for j, rawAlias := range r.Aliases {
+			if rawAlias == "" || strings.TrimSpace(rawAlias) != rawAlias || !gatewayPolicyRelayAliasPattern.MatchString(rawAlias) || hasUnsafePolicyText(rawAlias, false) {
+				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q is invalid", i, j, rawAlias)
+			}
+			lower := strings.ToLower(rawAlias)
+			if lower == strings.ToLower(owner) {
+				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q duplicates primary id %q", i, j, rawAlias, owner)
+			}
+			if _, dup := ownAliases[lower]; dup {
+				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q is duplicated on route %q", i, j, rawAlias, owner)
+			}
+			ownAliases[lower] = struct{}{}
+			if lower == "default" || strings.HasPrefix(lower, "malibu/") || isPoolScopedVideoPolicyKey(lower) {
+				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q is reserved", i, j, rawAlias)
+			}
+			if mappedCanon, inPub := pubIDs[strings.TrimPrefix(lower, "malibu/")]; inPub && mappedCanon != owner {
+				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q collides with public_model_ids entry for %q", i, j, rawAlias, mappedCanon)
+			}
+			for pub, canon := range pubIDs {
+				if strings.EqualFold(canon, rawAlias) {
+					return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q cannot be targeted by public_model_ids[%q] (use aliases on video_relay_routes)", i, j, rawAlias, pub)
+				}
+			}
+			aliasNorm := config.NormalizeModelKeyWithOverlay(rawAlias, pubIDs)
+			if aliasNorm == "" || aliasNorm == "default" || isPoolScopedVideoPolicyKey(aliasNorm) {
+				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q normalizes to reserved key", i, j, rawAlias)
+			}
+			if prev, exists := seenExact[lower]; exists && prev != owner {
+				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q collides with %q", i, j, rawAlias, prev)
+			}
+			if prev, exists := seenNorm[aliasNorm]; exists && prev != owner {
+				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q collides with %q under normalization", i, j, rawAlias, prev)
+			}
+			seenExact[lower] = owner
+			seenNorm[aliasNorm] = owner
+		}
+	}
+	return nil
+}
+
+func cloneGatewayPolicyVideoRelayRoutes(in []GatewayPolicyVideoRelayRoute) []GatewayPolicyVideoRelayRoute {
+	out := make([]GatewayPolicyVideoRelayRoute, len(in))
+	for i, r := range in {
+		cp := r
+		if r.Aliases != nil {
+			cp.Aliases = append([]string(nil), r.Aliases...)
+		}
+		if r.Sizes != nil {
+			cp.Sizes = append([]string(nil), r.Sizes...)
+		}
+		if r.Seconds != nil {
+			cp.Seconds = append([]int(nil), r.Seconds...)
+		}
+		out[i] = cp
+	}
+	return out
+}
+
 func validateResolvedRuntimePolicy(p, base *RuntimePolicy) error {
 	if p.Routing.StickyEnabled && !p.hasKeyHashSecret {
 		return errors.New("routing.sticky_enabled requires auth.key_hash_secret")
@@ -1553,8 +1765,9 @@ func (s *Server) PollRuntimePolicyOnce(ctx context.Context) (RuntimePolicyStatus
 		active.KeyID == resolved.KeyID
 	if !unchanged {
 		if s.routerBackend != nil {
-			if relayErr := s.routerBackend.applyDynamicRelayRoutesWithCommit(
+			if relayErr := s.routerBackend.applyDynamicRoutesWithCommit(
 				resolved.RelayRoutes,
+				resolved.VideoRelayRoutes,
 				resolved,
 				now,
 				func() { s.runtimePolicy.Store(resolved) },
@@ -1565,7 +1778,7 @@ func (s *Server) PollRuntimePolicyOnce(ctx context.Context) (RuntimePolicyStatus
 				s.policyState.lastError = relayErr.Error()
 				out := s.runtimePolicyStatusLocked()
 				s.policyStateMu.Unlock()
-				slog.Warn("gateway runtime policy relay_routes rejected", "error", relayErr.Error(), "version", resolved.Version)
+				slog.Warn("gateway runtime policy relay routes rejected", "error", relayErr.Error(), "version", resolved.Version)
 				return out, relayErr
 			}
 		} else {
@@ -1645,16 +1858,17 @@ func (s *Server) runtimePolicyStatusLocked() RuntimePolicyStatus {
 	}
 	sort.Strings(keyIDs)
 	out := RuntimePolicyStatus{
-		Enabled:          s.cfg.RuntimePolicy.Enabled,
-		Source:           active.Source,
-		Version:          active.Version,
-		SHA256:           active.SHA256,
-		KeyID:            active.KeyID,
-		LastError:        s.policyState.lastError,
-		ClampedFields:    append([]string(nil), active.ClampedFields...),
-		ConfiguredKeys:   keyIDs,
-		PollIntervalSec:  s.cfg.RuntimePolicy.PollIntervalSeconds,
-		RelayRoutesCount: len(active.RelayRoutes),
+		Enabled:               s.cfg.RuntimePolicy.Enabled,
+		Source:                active.Source,
+		Version:               active.Version,
+		SHA256:                active.SHA256,
+		KeyID:                 active.KeyID,
+		LastError:             s.policyState.lastError,
+		ClampedFields:         append([]string(nil), active.ClampedFields...),
+		ConfiguredKeys:        keyIDs,
+		PollIntervalSec:       s.cfg.RuntimePolicy.PollIntervalSeconds,
+		RelayRoutesCount:      len(active.RelayRoutes),
+		VideoRelayRoutesCount: len(active.VideoRelayRoutes),
 	}
 	if !active.GeneratedAt.IsZero() {
 		out.GeneratedAt = active.GeneratedAt.UTC().Format(time.RFC3339)

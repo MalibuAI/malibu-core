@@ -136,6 +136,9 @@ func (s *Server) videoModels() []config.RouterBackendVideoModelConfig {
 	if s.routerBackend == nil {
 		return nil
 	}
+	if ptr := s.routerBackend.mergedVideoModels.Load(); ptr != nil {
+		return *ptr
+	}
 	return s.routerBackend.cfg.VideoModels
 }
 
@@ -190,6 +193,7 @@ func (s *Server) videoModelBase(m config.RouterBackendVideoModelConfig) string {
 // it was created at, so renaming or removing its model does not strand it;
 // only removing every model at that base does.
 func (s *Server) videoUpstreamKey(base string) (string, bool) {
+	base = config.NormalizeVideoBaseURL(base)
 	if base == "" {
 		return "", false
 	}
@@ -201,6 +205,15 @@ func (s *Server) videoUpstreamKey(base string) (string, bool) {
 			return m.APIKey, true
 		}
 		return s.routerBackend.cfg.APIKey, true
+	}
+	if s.routerBackend != nil {
+		if retained := s.routerBackend.retainedVideoKeys.Load(); retained != nil {
+			if e, ok := (*retained)[base]; ok {
+				if e.expiresAt.IsZero() || s.now().UTC().Before(e.expiresAt) {
+					return e.apiKey, true
+				}
+			}
+		}
 	}
 	return "", false
 }
@@ -1659,12 +1672,22 @@ func (s *Server) advanceVideoJob(ctx context.Context, vs videoJobStore, j *stora
 			// (a fixed anchor, so a re-poll yields the same expiry) and
 			// from when completion was observed otherwise. A completed_at in
 			// the future is not trusted.
-			if m, ok := s.matchVideoModel(j.Model); ok && m.ContentTTLSeconds > 0 {
+			ttl := 0
+			if m, ok := s.matchVideoModel(j.Model); ok {
+				ttl = m.ContentTTLSeconds
+			} else if s.routerBackend != nil {
+				if retained := s.routerBackend.retainedVideoTTL.Load(); retained != nil {
+					if e, ok := (*retained)[j.Model]; ok && (e.expiresAt.IsZero() || now.Before(e.expiresAt)) {
+						ttl = e.ttl
+					}
+				}
+			}
+			if ttl > 0 {
 				anchor := now
 				if !v.completedAt.IsZero() && !v.completedAt.After(now) {
 					anchor = v.completedAt
 				}
-				v.expiresAt = anchor.Add(time.Duration(m.ContentTTLSeconds) * time.Second).UTC()
+				v.expiresAt = anchor.Add(time.Duration(ttl) * time.Second).UTC()
 			}
 		}
 		next := *j

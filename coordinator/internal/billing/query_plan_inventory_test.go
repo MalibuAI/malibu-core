@@ -653,23 +653,18 @@ SELECT COALESCE((SELECT SUM(credited_credits - clawback_offset_credits - refunde
 			sql: `
 SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ? AND card_fingerprint = ''
                AND ((card_lookup_method_id <> '' AND card_lookup_tries < ?) OR created_at_utc > ?))`, want: []string{"(account_id=?"}},
-		{name: "buyer gift payer reused earlier", src: "code", class: "periodic", sql: buyerGiftPayerReusedEarlierSQL, args: []any{"a", "fp", "2026-01-01T00:00:00Z"},
-			allowScan: []string{"links", "others"}},
-		{name: "buyer gift payer reused later", src: "code", class: "periodic", sql: buyerGiftPayerReusedLaterSQL, args: []any{"a", "fp", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"},
-			allowScan: []string{"links", "others"}},
+		{name: "buyer gift payer reused earlier", src: "code", class: "periodic", sql: buyerGiftPayerReusedEarlierSQL, args: []any{"a", "[]", "2026-01-01T00:00:00Z"},
+			allowScan: []string{"mine", "others", "json_each"}},
+		{name: "buyer gift payer reused later", src: "code", class: "periodic", sql: buyerGiftPayerReusedLaterSQL, args: []any{"a", "[]", "2026-01-01T00:00:00Z"},
+			allowScan: []string{"mine", "others", "json_each"}},
 		{name: "buyer gift shared payers", src: "code", class: "periodic", sql: buyerGiftSharedPayersSQL, want: []string{"(account_id=?"}},
-		{name: "buyer gift of a payment", class: "periodic", src: "affiliate_buyer_gifts.go",
+		{name: "buyer gift for dedupe", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
-SELECT sp.account_id, sp.created_at_utc, g.credits - g.taken_credits - g.collected_credits, g.granted_at_utc, g.status = 'granted'
-  FROM prepaid_stripe_payments sp JOIN affiliate_buyer_gifts g ON g.account_id = sp.account_id
- WHERE sp.payment_intent_id = ?`, want: []string{"(payment_intent_id=?)", "(account_id=?)"}},
+SELECT credits - taken_credits - collected_credits, granted_at_utc, status = 'granted' FROM affiliate_buyer_gifts WHERE account_id = ?`, want: []string{"(account_id=?)"}},
 		{name: "promo credit after the buyer gift", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
 SELECT COALESCE(SUM(amount_credits), 0) FROM promo_credit_events
  WHERE account_id = ?1 AND id > (SELECT id FROM promo_credit_events WHERE idempotency_key = 'ref_first_deposit:' || ?1)`, want: []string{"idx_pce_account"}},
-		{name: "buyer gift block duplicate", class: "periodic", src: "affiliate_buyer_gifts.go",
-			sql: `
-UPDATE affiliate_buyer_gifts SET status = 'blocked', taken_credits = taken_credits + ?, updated_at_utc = ? WHERE account_id = ?`, want: []string{"(account_id=?)"}},
 		{name: "buyer gifts of a shared payer", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
 SELECT COUNT(*) FROM affiliate_buyer_gifts g JOIN affiliate_attributions aa ON aa.referred_account_id = g.account_id

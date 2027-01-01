@@ -200,8 +200,8 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   15,000,000). Older referrals keep `first_deposit_bonus_cap_credits`. An
   Unlimited payment is no top-up and brings no gift. A top-up with a promo code
   gets no gift, and only the first card top-up counts. An account that shares a
-  card, Alipay or WeChat Pay account, or verified wallet with one that already
-  got the gift MUST NOT get it. A sender that several people can share (deposits
+  card, Alipay or WeChat Pay account, verified wallet, or GitHub or Google sign-in
+  with one that already got the gift MUST NOT get it. A sender that several people can share (deposits
   to a personal address), or a payment that names no payer, brings at most 5
   gifts in 30 days to the buyers of one affiliate. Like card fingerprints, the
   Alipay and WeChat Pay account references behind this check stay when an account
@@ -216,11 +216,11 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   returned.
 - A top-up whose card or wallet is not known yet is tried again for 7 days and
   then brings no gift.
-- When a card, Alipay or WeChat Pay account becomes known only after its payment,
-  a gift that it would have ruled out is taken back: the earliest gift stays, and
-  a later one loses its unspent credit. Spent credit is not charged, and other
-  promo credit MUST NOT be touched. A gift stays when the payer paid for one of
-  the two accounts only after the gift was given.
+- Accounts that share a card, Alipay or WeChat Pay account, verified wallet, or
+  GitHub or Google sign-in count as one person, who gets one gift. When this shows
+  only after a gift was given, at any time, the earliest gift stays and the later
+  ones lose their unspent credit. Spent credit is not charged, and other promo
+  credit MUST NOT be touched.
 - `GET /v1/affiliate/gifts` tells a buyer what it got and can still get: `gift`
   (`credits`, `taken_credits`, `used_credits`, `granted_at_utc`) and `offer`
   (`max_credits`, optional `crypto_bps` and `card_bps`), each null when there is

@@ -380,27 +380,48 @@ func TestBuyerGiftLateCardOrWalletReclaimsDuplicate(t *testing.T) {
 	bgPromo(t, s, "u4", 0, uMn(now, 13))
 }
 
-// A payer shared only after the gifts were given takes nothing back.
-func TestBuyerGiftLaterSharedPayerKeepsGifts(t *testing.T) {
-	s, ctx, now := bgSetup(t)
-	auAttr(t, s, "ref", "u2", now)
-	for _, a := range []string{"u1", "u2"} {
-		ok(t, e2(s.BindStripeCustomer(ctx, a, "cus_"+a, now)))
-		seedAdditionalPrepaidDeposit(t, s, a, "n_"+a, 100_000_000, now)
-		bgPromo(t, s, a, 10_000_000, uMn(now, 1))
+// Accounts that share a card, wallet or sign-in are one person with one gift, no
+// matter when it shows.
+func TestBuyerGiftOnePersonOneGift(t *testing.T) {
+	for name, link := range map[string]func(s *Store, ctx context.Context, a string, at time.Time) error{
+		"card of a later payment": func(s *Store, ctx context.Context, a string, at time.Time) error {
+			return e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: "pi_" + a,
+				AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 9_000_000, PaymentMethodID: "pm_" + a, CardFingerprint: "fp_both"}, at))
+		},
+		"alipay of a later payment": func(s *Store, ctx context.Context, a string, at time.Time) error {
+			if err := e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: "pi_" + a,
+				AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 9_000_000}, at)); err != nil {
+				return err
+			}
+			return s.RecordStripePayerWallet(ctx, "pi_"+a, "alipay:both", at)
+		},
+		"github": func(s *Store, ctx context.Context, a string, at time.Time) error {
+			return s.SyncAccountGitHub(ctx, a, 77, at)
+		},
+		"google": func(s *Store, ctx context.Context, a string, at time.Time) error {
+			return s.SyncAccountGoogle(ctx, a, "g77", at)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, ctx, now := bgSetup(t)
+			auAttr(t, s, "ref", "u2", now)
+			auAttr(t, s, "ref", "u3", now)
+			for i, a := range []string{"u1", "u2"} {
+				ok(t, e2(s.BindStripeCustomer(ctx, a, "cus_"+a, now)))
+				seedAdditionalPrepaidDeposit(t, s, a, "n_"+a, 100_000_000, uMn(now, i))
+				bgPromo(t, s, a, 10_000_000, uMn(now, i+1))
+			}
+			ok(t, link(s, ctx, "u2", uMn(now, 100)))
+			ok(t, link(s, ctx, "u1", uMn(now, 200)))
+			bgPromo(t, s, "u1", 10_000_000, uMn(now, 201))
+			bgPromo(t, s, "u2", 0, uMn(now, 201))
+			// A third account of the same person gets nothing.
+			ok(t, e2(s.BindStripeCustomer(ctx, "u3", "cus_u3", now)))
+			ok(t, link(s, ctx, "u3", uMn(now, 300)))
+			seedAdditionalPrepaidDeposit(t, s, "u3", "n_u3", 100_000_000, uMn(now, 301))
+			bgPromo(t, s, "u3", 0, uMn(now, 302))
+		})
 	}
-	pay := func(a, pi, fp string, at time.Time) {
-		ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + pi + fp, EventType: "payment_intent.succeeded", PaymentIntentID: pi,
-			AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 9_000_000, PaymentMethodID: "pm_" + pi, CardFingerprint: fp}, at)))
-	}
-	pay("u2", "pi_u2", "", uMn(now, 10))
-	pay("u1", "pi_u1", "", uMn(now, 20))
-	ok(t, s.RecordStripePayerWallet(ctx, "pi_u2", "alipay:both", uMn(now, 11)))
-	ok(t, s.RecordStripePayerWallet(ctx, "pi_u1", "alipay:both", uMn(now, 21)))
-	ok(t, s.FinishStripeCardLookup(ctx, "pi_u2", "fp_both", true, uMn(now, 22)))
-	ok(t, s.FinishStripeCardLookup(ctx, "pi_u1", "fp_both", true, uMn(now, 22)))
-	bgPromo(t, s, "u1", 10_000_000, uMn(now, 23))
-	bgPromo(t, s, "u2", 10_000_000, uMn(now, 23))
 }
 
 // Only what is left of the gift itself is taken back. The card comes with the

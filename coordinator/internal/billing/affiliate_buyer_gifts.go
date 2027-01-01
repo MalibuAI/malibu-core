@@ -37,8 +37,7 @@ CREATE TABLE IF NOT EXISTS affiliate_buyer_gifts (
     CHECK(taken_credits + collected_credits <= credits AND returned_credits <= credits)
 );
 CREATE INDEX IF NOT EXISTS idx_affiliate_buyer_gifts_payer ON affiliate_buyer_gifts(payer_ref, granted_at_utc) WHERE payer_ref <> '';
--- Alipay and WeChat Pay accounts that paid for an account. updated_at_utc is the
--- time of the first payment.
+-- Alipay and WeChat Pay accounts that paid for an account.
 CREATE TABLE IF NOT EXISTS account_payer_wallets (
     account_id TEXT NOT NULL,
     wallet_key TEXT NOT NULL,
@@ -183,6 +182,8 @@ const buyerGiftPayerOthersCTE = `
         UNION SELECT w.account_id FROM mine CROSS JOIN account_payer_wallets w ON w.wallet_key = mine.k
         UNION SELECT w.account_id FROM mine CROSS JOIN account_payout_wallets w ON lower(w.wallet_address) = mine.k
         UNION SELECT w.account_id FROM mine CROSS JOIN account_wallet_links w ON lower(w.wallet_key) = mine.k
+        UNION SELECT b.account_id FROM account_github_links a CROSS JOIN account_github_links b ON b.github_user_id = a.github_user_id WHERE a.account_id = ?1 AND a.github_user_id > 0
+        UNION SELECT b.account_id FROM account_google_links a CROSS JOIN account_google_links b ON b.google_user_id = a.google_user_id WHERE a.account_id = ?1 AND a.google_user_id <> ''
         UNION SELECT pp.account_id FROM mine CROSS JOIN prepaid_payments pp ON lower(pp.payer) = mine.k
                WHERE pp.nonce NOT LIKE 'tx:base_hd:%' AND pp.nonce NOT LIKE 'tx:tron_trc20:%')`
 
@@ -191,30 +192,18 @@ SELECT EXISTS(` + buyerGiftPayerOthersCTE + `
     SELECT 1 FROM others CROSS JOIN affiliate_buyer_gifts g ON g.account_id = others.account_id
      WHERE others.account_id <> ?1)`
 
-// buyerGiftLinkedCTE lists the other accounts that payer ?2 paid for and since when.
-const buyerGiftLinkedCTE = `
-    WITH links(account_id, since) AS (
-        SELECT f.account_id, MIN(f.updated_at_utc, COALESCE((SELECT MIN(sp.created_at_utc) FROM prepaid_stripe_payments sp
-                WHERE sp.account_id = f.account_id AND sp.card_fingerprint = f.card_fingerprint), f.updated_at_utc))
-          FROM account_card_fingerprints f WHERE f.card_fingerprint = ?2
-        UNION ALL SELECT f.account_id, f.created_at_utc FROM unlimited_trial_fingerprints f WHERE f.card_fingerprint = ?2 AND f.card_fingerprint <> ''
-        UNION ALL SELECT w.account_id, w.updated_at_utc FROM account_payer_wallets w WHERE w.wallet_key = ?2),
-    others(account_id, since) AS (SELECT account_id, MIN(since) FROM links WHERE account_id <> ?1 GROUP BY account_id)`
-
-// ?3 is when the gift of account ?1 was given.
 const buyerGiftPayerReusedEarlierSQL = `
-SELECT EXISTS(` + buyerGiftLinkedCTE + `
+SELECT EXISTS(` + buyerGiftPayerOthersCTE + `
     SELECT 1 FROM others CROSS JOIN affiliate_buyer_gifts g ON g.account_id = others.account_id
-     WHERE others.since <= ?3
+     WHERE others.account_id <> ?1
        AND (g.granted_at_utc < ?3 OR (g.granted_at_utc = ?3 AND g.account_id < ?1)))`
 
-// ?4 is when payer ?2 paid for account ?1.
 const buyerGiftPayerReusedLaterSQL = `
-` + buyerGiftLinkedCTE + `
-SELECT g.account_id, g.credits - g.taken_credits - g.collected_credits
+` + buyerGiftPayerOthersCTE + `
+SELECT DISTINCT g.account_id, g.credits - g.taken_credits - g.collected_credits
   FROM others CROSS JOIN affiliate_buyer_gifts g ON g.account_id = others.account_id
- WHERE g.status = 'granted'
-   AND others.since <= g.granted_at_utc AND ?4 <= g.granted_at_utc
+ WHERE others.account_id <> ?1
+   AND g.status = 'granted'
    AND (g.granted_at_utc > ?3 OR (g.granted_at_utc = ?3 AND g.account_id > ?1))
  ORDER BY g.account_id`
 
@@ -257,9 +246,10 @@ func buyerGiftPayerKeysQ(ctx context.Context, q allowanceDB, accountID string) (
 	return string(list), len(known) > 0, nil
 }
 
-// buyerGiftPayerQ checks who paid. A card, Alipay or WeChat Pay account or wallet
-// brings the gift to one account only. The sender of a deposit to a personal
-// address can be an exchange that many buyers use, so those are only limited.
+// buyerGiftPayerQ checks who paid. A card, Alipay or WeChat Pay account, wallet, or
+// GitHub or Google sign-in brings the gift to one account only. The sender of a
+// deposit to a personal address can be an exchange that many buyers use, so those
+// are only limited.
 func buyerGiftPayerQ(ctx context.Context, q allowanceDB, accountID, referrerID string, now time.Time) (buyerGiftPayer, error) {
 	var out buyerGiftPayer
 	list, hasCard, err := buyerGiftPayerKeysQ(ctx, q, accountID)
@@ -344,7 +334,7 @@ SELECT COALESCE(SUM(amount_credits), 0) FROM promo_credit_events
 	return max(min(kept, bal.Available()-later), 0), nil
 }
 
-func reclaimOneBuyerGiftTx(ctx context.Context, conn *sql.Conn, accountID string, kept int64, stamp string) error {
+func reclaimOneBuyerGiftTx(ctx context.Context, conn *sql.Conn, accountID string, kept int64) error {
 	take, err := unspentBuyerGiftTx(ctx, conn, accountID, kept)
 	if err != nil {
 		return err
@@ -354,43 +344,36 @@ func reclaimOneBuyerGiftTx(ctx context.Context, conn *sql.Conn, accountID string
 			return fmt.Errorf("buyer gift: reclaim duplicate promo: %w", err)
 		}
 	}
-	if _, err := conn.ExecContext(ctx, `
-UPDATE affiliate_buyer_gifts SET status = 'blocked', taken_credits = taken_credits + ?, updated_at_utc = ? WHERE account_id = ?`, take, stamp, accountID); err != nil {
-		return fmt.Errorf("buyer gift: block duplicate: %w", err)
-	}
-	return nil
+	return blockBuyerGiftTx(ctx, conn, accountID, take)
 }
 
-// reclaimDuplicateBuyerGiftsTx runs when the payer of a payment becomes known after
-// the payment. It takes the unspent credit of a gift back that would have been
-// refused had the payer been known. A gift stays when the payer paid for one of
-// the two accounts only after it was given.
-func reclaimDuplicateBuyerGiftsTx(ctx context.Context, conn *sql.Conn, paymentIntentID, payerKey string, now time.Time) error {
-	if payerKey = strings.TrimSpace(payerKey); !cardFingerprintPattern.MatchString(payerKey) {
-		return nil
-	}
-	var accountID, paidAt, granted string
+// reclaimDuplicateBuyerGiftsTx runs whenever a card, wallet or sign-in of an account
+// becomes known. Accounts that share one are one person, who keeps the earliest gift
+// only. The unspent credit of the others is taken back.
+func reclaimDuplicateBuyerGiftsTx(ctx context.Context, conn *sql.Conn, accountID string) error {
+	var granted string
 	var kept int64
 	var active bool
 	err := conn.QueryRowContext(ctx, `
-SELECT sp.account_id, sp.created_at_utc, g.credits - g.taken_credits - g.collected_credits, g.granted_at_utc, g.status = 'granted'
-  FROM prepaid_stripe_payments sp JOIN affiliate_buyer_gifts g ON g.account_id = sp.account_id
- WHERE sp.payment_intent_id = ?`, paymentIntentID).Scan(&accountID, &paidAt, &kept, &granted, &active)
+SELECT credits - taken_credits - collected_credits, granted_at_utc, status = 'granted' FROM affiliate_buyer_gifts WHERE account_id = ?`, accountID).Scan(&kept, &granted, &active)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("buyer gift: load for dedupe: %w", err)
 	}
-	stamp := now.UTC().Format(unlimTSFmt)
-	if active && paidAt <= granted {
-		if reused, err := hasRow(ctx, conn, "buyer gift payer reused earlier", buyerGiftPayerReusedEarlierSQL, accountID, payerKey, granted); err != nil {
+	list, _, err := buyerGiftPayerKeysQ(ctx, conn, accountID)
+	if err != nil {
+		return err
+	}
+	if active {
+		if reused, err := hasRow(ctx, conn, "buyer gift payer reused earlier", buyerGiftPayerReusedEarlierSQL, accountID, list, granted); err != nil {
 			return err
 		} else if reused {
-			return reclaimOneBuyerGiftTx(ctx, conn, accountID, kept, stamp)
+			return reclaimOneBuyerGiftTx(ctx, conn, accountID, kept)
 		}
 	}
-	rows, err := conn.QueryContext(ctx, buyerGiftPayerReusedLaterSQL, accountID, payerKey, granted, paidAt)
+	rows, err := conn.QueryContext(ctx, buyerGiftPayerReusedLaterSQL, accountID, list, granted)
 	if err != nil {
 		return fmt.Errorf("buyer gift: list later duplicates: %w", err)
 	}
@@ -411,7 +394,7 @@ SELECT sp.account_id, sp.created_at_utc, g.credits - g.taken_credits - g.collect
 		return fmt.Errorf("buyer gift: iterate later duplicates: %w", err)
 	}
 	for _, d := range dupes {
-		if err := reclaimOneBuyerGiftTx(ctx, conn, d.account, d.kept, stamp); err != nil {
+		if err := reclaimOneBuyerGiftTx(ctx, conn, d.account, d.kept); err != nil {
 			return err
 		}
 	}
@@ -425,23 +408,19 @@ func (s *Store) RecordStripePayerWallet(ctx context.Context, paymentIntentID, wa
 		return nil
 	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		var accountID, paidAt string
-		if err := conn.QueryRowContext(ctx, `SELECT account_id, created_at_utc FROM prepaid_stripe_payments WHERE payment_intent_id = ?`, paymentIntentID).Scan(&accountID, &paidAt); err != nil {
+		var accountID string
+		if err := conn.QueryRowContext(ctx, `SELECT account_id FROM prepaid_stripe_payments WHERE payment_intent_id = ?`, paymentIntentID).Scan(&accountID); err != nil {
 			return fmt.Errorf("buyer gift: payer wallet payment: %w", err)
 		}
 		res, err := conn.ExecContext(ctx, `
-INSERT INTO account_payer_wallets (account_id, wallet_key, updated_at_utc) VALUES (?, ?, ?)
-ON CONFLICT(account_id, wallet_key) DO UPDATE SET updated_at_utc = excluded.updated_at_utc WHERE excluded.updated_at_utc < updated_at_utc`, accountID, walletKey, paidAt)
+INSERT OR IGNORE INTO account_payer_wallets (account_id, wallet_key, updated_at_utc) VALUES (?, ?, ?)`, accountID, walletKey, now.UTC().Format(unlimTSFmt))
 		if err != nil {
 			return fmt.Errorf("buyer gift: record payer wallet: %w", err)
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
 		}
-		if err := reconcileAccountSelfReferralsTx(ctx, conn, accountID); err != nil {
-			return err
-		}
-		return reclaimDuplicateBuyerGiftsTx(ctx, conn, paymentIntentID, walletKey, now)
+		return reconcileAccountSelfReferralsTx(ctx, conn, accountID)
 	})
 }
 

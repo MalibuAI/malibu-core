@@ -445,7 +445,7 @@ ON CONFLICT(account_id) DO UPDATE SET
 		accountID, githubUserID, stamp); err != nil {
 		return fmt.Errorf("affiliate: sync github link: %w", err)
 	}
-	return nil
+	return reclaimDuplicateBuyerGiftsTx(ctx, conn, accountID)
 }
 
 // SyncAccountGitHub links a gateway buyer account to its verified GitHub user ID
@@ -1335,7 +1335,7 @@ SELECT referrer_account_id, referred_account_id
 			}
 		}
 	}
-	return nil
+	return reclaimDuplicateBuyerGiftsTx(ctx, conn, accountID)
 }
 
 // accrueAffiliateCommissionTx is kept for isolated affiliate unit tests;

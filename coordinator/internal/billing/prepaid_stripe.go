@@ -531,9 +531,6 @@ SELECT account_id FROM prepaid_payments WHERE tx_hash = ? LIMIT 1`, txHashKey).S
 				if err := recordStripePaymentCardTx(ctx, conn, in.PaymentIntentID, in.CardFingerprint); err != nil {
 					return err
 				}
-				if err := reclaimDuplicateBuyerGiftsTx(ctx, conn, in.PaymentIntentID, in.CardFingerprint, now); err != nil {
-					return err
-				}
 			} else if in.PaymentMethodID != "" {
 				if err := notePaymentCardLookupTx(ctx, conn, in.PaymentIntentID, in.PaymentMethodID); err != nil {
 					return err

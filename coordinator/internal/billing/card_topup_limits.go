@@ -560,9 +560,6 @@ func (s *Store) FinishStripeCardLookup(ctx context.Context, paymentIntentID, fin
 			if err := recordStripePaymentCardTx(ctx, conn, paymentIntentID, fingerprint); err != nil {
 				return err
 			}
-			if err := reclaimDuplicateBuyerGiftsTx(ctx, conn, paymentIntentID, fingerprint, now); err != nil {
-				return err
-			}
 			final = true
 		}
 		var tries int

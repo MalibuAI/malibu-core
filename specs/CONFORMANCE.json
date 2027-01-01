@@ -17200,7 +17200,7 @@
         "coordinator/internal/billing/affiliate_payg_terms_test.go:TestAffiliatePaygMarginCap",
         "coordinator/internal/billing/affiliate_buyer_gifts_test.go:TestBuyerGiftOnceUpToCap",
         "coordinator/internal/billing/affiliate_buyer_gifts_test.go:TestBuyerGiftLateCardOrWalletReclaimsDuplicate",
-        "coordinator/internal/billing/affiliate_buyer_gifts_test.go:TestBuyerGiftLaterSharedPayerKeepsGifts",
+        "coordinator/internal/billing/affiliate_buyer_gifts_test.go:TestBuyerGiftOnePersonOneGift",
         "coordinator/internal/billing/affiliate_buyer_gifts_test.go:TestBuyerGiftReclaimKeepsOtherPromoCredit",
         "coordinator/internal/billing/affiliate_buyer_gifts_test.go:TestAffiliateSharedPromoCodeKeepsReferral",
         "coordinator/internal/billing/affiliate_returns_test.go:TestBuyerGiftOnePerPayer",

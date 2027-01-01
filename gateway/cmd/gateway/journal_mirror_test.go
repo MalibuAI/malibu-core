@@ -701,6 +701,63 @@ func TestJournalMirrorCap(t *testing.T) {
 	converge(t, f)
 }
 
+// The start-of-pass projection counts only listed sizes. A chunk can carry
+// more than the listing said (records appended after the listing, or a
+// long-poll on the newest segment), so each chunk is checked against the
+// cap as well. Here the listing lags the journal by nearly all new bytes: the
+// projection fits, and only the per-chunk check keeps the mirror under Cap.
+func TestJournalMirrorChunkPastListingRespectsCap(t *testing.T) {
+	p := newMirrorPrimary(t, 1<<20)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	for i := 0; i < 10; i++ {
+		p.effect(journal.EffectSettle)
+	}
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	var total int
+	for _, b := range mirrorSegments(t, mirror) {
+		total += len(b)
+	}
+	old, err := p.journal().ReplicationListing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(old) != 1 {
+		t.Fatalf("want one segment, got %d", len(old))
+	}
+	f.Cap = int64(total) + 100
+	for i := 0; i < 10; i++ {
+		p.effect(journal.EffectSettle)
+	}
+	// The listing reports one byte more than the mirror holds: the
+	// projection (total+1) fits under the cap; the chunk then serves every
+	// new record (well over 100 bytes).
+	p.setWrap(func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == replica.JournalSegmentsPath {
+				segs := []replica.JournalSegment{{Name: old[0].Name, Size: old[0].Size + 1}}
+				_ = json.NewEncoder(w).Encode(replica.JournalListing{Segments: segs})
+				return
+			}
+			h.ServeHTTP(w, r)
+		})
+	})
+	if _, err := f.Pass(context.Background()); !errors.Is(err, replica.ErrJournalMirrorFull) {
+		t.Fatalf("pass: %v, want ErrJournalMirrorFull", err)
+	}
+	var after int
+	for _, b := range mirrorSegments(t, mirror) {
+		after += len(b)
+	}
+	if after > int(f.Cap) || after != total {
+		t.Fatalf("mirror holds %d bytes, had %d, cap %d", after, total, f.Cap)
+	}
+	if st := f.Status(); st.LastError != "full" {
+		t.Fatalf("status %+v", st)
+	}
+}
+
 // T-9s: names from a hostile listing are refused whole; nothing is written
 // inside or outside the mirror.
 func TestJournalMirrorRejectsHostileListings(t *testing.T) {

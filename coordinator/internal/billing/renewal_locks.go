@@ -264,6 +264,12 @@ SELECT ?1, ?2, 'operator', ?3, ?4, ?5, ?6, ?7
  WHERE EXISTS (SELECT 1 FROM subscription_bans WHERE id = ?7 AND account_id = ?1 AND released_at_utc = '')
    AND NOT EXISTS (SELECT 1 FROM plan_renewal_locks WHERE released_at_utc = '' AND source = 'operator' AND account_id = ?1 AND plan = ?2 AND mode = ?3)`
 
+// ValidRenewalLockNote reports whether note is acceptable for a renewal lock or
+// subscription ban: trimmed, 1 to 500 characters, and without control characters.
+func ValidRenewalLockNote(note string) bool {
+	return validAccountFreezeNote(strings.TrimSpace(note))
+}
+
 // LockPlanRenewal records that the plan is not renewed. It is a no-op
 // (changed=false) when the same source already locked it in this mode. An
 // operator lock recorded while the account is banned belongs to that ban. It
@@ -275,6 +281,43 @@ func (s *Store) LockPlanRenewal(ctx context.Context, accountID, plan, source, mo
 		return false, ErrPlanInvalidInput
 	}
 	return s.changeRenewalLock(ctx, insertRenewalLockSQL, accountID, plan, source, mode, subID, note, now.UTC().Format(time.RFC3339Nano))
+}
+
+// LockPassAutomaticNonRenewal atomically records an automatic period_end lock
+// for subID only when the Pass subscription belongs to accountID, is live, is
+// not already set to cancel at period end, and has no active operator lock on
+// the Pass plan. shouldStop reports whether that condition held and the caller
+// should turn renewal off in Stripe (including retrying an automatic lock that
+// was already inserted earlier).
+func (s *Store) LockPassAutomaticNonRenewal(ctx context.Context, accountID, subID, note string, now time.Time) (shouldStop bool, err error) {
+	accountID, subID, note = strings.TrimSpace(accountID), strings.TrimSpace(subID), strings.TrimSpace(note)
+	if accountID == "" || subID == "" || !validAccountFreezeNote(note) {
+		return false, ErrPlanInvalidInput
+	}
+	at := now.UTC().Format(time.RFC3339Nano)
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		eligible, err := hasRow(ctx, conn, "pass automatic non-renewal", `
+SELECT EXISTS(
+  SELECT 1 FROM pass_subscriptions p
+   WHERE p.account_id = ?1 AND p.stripe_subscription_id = ?2
+     AND p.status IN (`+passLiveStatusSQL+`)
+     AND p.cancel_at_period_end = 0
+     AND NOT EXISTS (
+       SELECT 1 FROM plan_renewal_locks o
+        WHERE o.account_id = ?1 AND o.plan = 'pass'
+          AND o.source = 'operator' AND o.released_at_utc = ''
+     )
+)`, accountID, subID)
+		if err != nil || !eligible {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, insertRenewalLockSQL, accountID, RenewalLockPlanPass, RenewalLockSourceAutomatic, RenewalLockModePeriodEnd, subID, note, at); err != nil {
+			return fmt.Errorf("renewal lock: pass automatic: %w", err)
+		}
+		shouldStop = true
+		return nil
+	})
+	return shouldStop, err
 }
 
 // LockPlanRenewalForBan records an operator lock for banID only while that

@@ -466,7 +466,9 @@ func (s *Service) CancelPass(ctx context.Context, accountID string) error {
 
 // SetPassCancelAtPeriodEnd sets cancel_at_period_end on a Pass Stripe
 // subscription and mirrors the updated status into the ledger (best-effort,
-// idempotent). It never revokes the subscription or alters credits.
+// idempotent). When cancel is true it serializes with stopPass and re-checks
+// that a renewal lock or ban is still active before calling Stripe. It never
+// revokes the subscription or alters credits.
 func (s *Service) SetPassCancelAtPeriodEnd(ctx context.Context, subID string, cancel bool) error {
 	ps, _, ok := s.passCard()
 	if !ok {
@@ -475,6 +477,23 @@ func (s *Service) SetPassCancelAtPeriodEnd(ctx context.Context, subID string, ca
 	subID = strings.TrimSpace(subID)
 	if subID == "" {
 		return ErrPassNoSubscription
+	}
+	if cancel {
+		sub, found, err := ps.GetPassSubscriptionByID(ctx, subID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrPassNoSubscription
+		}
+		v, _ := s.passStopLocks.LoadOrStore(sub.AccountID, &sync.Mutex{})
+		mu := v.(*sync.Mutex)
+		mu.Lock()
+		defer mu.Unlock()
+		err = ps.PlanRenewalAllowed(ctx, sub.AccountID, billing.RenewalLockPlanPass, subID)
+		if _, _, refused := billing.PlanRefusal(err); !refused {
+			return err
+		}
 	}
 	st, err := s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, subID, cancel)
 	if err != nil {

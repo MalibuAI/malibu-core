@@ -368,9 +368,9 @@ const passNonRenewNote = "automatic: deep usage pacing"
 
 // triggerPassNonRenewBestEffort turns off the renewal of a Pass that reached
 // the deep pacing tier. The lock makes the gateway email the customer; it is
-// written first, so a Stripe failure is finished by the next trigger or
-// subscription event. A Pass the customer already cancelled gets no lock and
-// no email: Malibu did not decide that.
+// written atomically first only while the Pass is live, belongs to accountID,
+// is not already set to cancel at period end, and has no active operator lock.
+// A Stripe failure is finished by the next trigger or subscription event.
 func triggerPassNonRenewBestEffort(ctx context.Context, store *billing.Store, card PassCard, logger zerolog.Logger, accountID, subID string, should bool, now time.Time) bool {
 	if !should || subID == "" || card == nil || store == nil {
 		return false
@@ -378,12 +378,12 @@ func triggerPassNonRenewBestEffort(ctx context.Context, store *billing.Store, ca
 	if ap := store.PassPlanConfig().AbusePacing; !ap.Enabled || !ap.AutoNonRenewOnDeep {
 		return false
 	}
-	sub, found, err := store.GetPassSubscriptionByID(ctx, subID)
-	if err == nil && found && !sub.CancelAtPeriodEnd {
-		_, err = store.LockPlanRenewal(ctx, accountID, billing.RenewalLockPlanPass, billing.RenewalLockSourceAutomatic, billing.RenewalLockModePeriodEnd, subID, passNonRenewNote, now)
-	}
+	shouldStop, err := store.LockPassAutomaticNonRenewal(ctx, accountID, subID, passNonRenewNote, now)
 	if err != nil {
 		logger.Warn().Err(err).Str("account_id", accountID).Str("subscription_id", subID).Msg("pass non_renew lock failed")
+		return false
+	}
+	if !shouldStop {
 		return false
 	}
 	if err := card.SetPassCancelAtPeriodEnd(ctx, subID, true); err != nil {
@@ -492,7 +492,7 @@ func (h *PassAdminHandler) servePace(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	applied := triggerPassNonRenewBestEffort(r.Context(), h.deps.Store, h.deps.PassCard, h.deps.Logger, req.AccountID, subID, toDeep, h.now())
+	applied := triggerPassNonRenewBestEffort(r.Context(), h.deps.Store, h.deps.PassCard, h.deps.Logger, req.AccountID, subID, toDeep || tier == billing.PassAbusePaceDeep, h.now())
 	h.deps.Logger.Info().Str("account_id", req.AccountID).Str("subscription_id", subID).Str("tier", tier).Bool("non_renew_applied", applied).Msg("pass abuse_pace_tier updated by operator")
 	writeJSON(w, http.StatusOK, map[string]any{"account_id": req.AccountID, "subscription_id": subID, "tier": tier, "transitioned_to_deep": toDeep, "non_renew_applied": applied})
 }

@@ -1,7 +1,9 @@
 package plansapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -63,13 +65,44 @@ func NewPlanNonRenewalHandler(deps AdminDeps) *PlanNonRenewalHandler {
 }
 
 // planStopRequest is the body of every POST here. A field that the route does
-// not take is refused.
+// not take is refused. Optional fields use json.RawMessage so an explicit JSON
+// null is rejected instead of being treated as omitted.
 type planStopRequest struct {
-	AccountID string  `json:"account_id"`
-	Note      string  `json:"note"`
-	Plan      *string `json:"plan"`
-	Mode      *string `json:"mode"`
-	Ban       *bool   `json:"ban"`
+	AccountID string          `json:"account_id"`
+	Note      string          `json:"note"`
+	Plan      json.RawMessage `json:"plan"`
+	Mode      json.RawMessage `json:"mode"`
+	Ban       json.RawMessage `json:"ban"`
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func decodeOptionalString(raw json.RawMessage) (val string, present, ok bool) {
+	if len(raw) == 0 {
+		return "", false, true
+	}
+	if isJSONNull(raw) {
+		return "", true, false
+	}
+	if err := json.Unmarshal(raw, &val); err != nil {
+		return "", true, false
+	}
+	return val, true, true
+}
+
+func decodeOptionalBool(raw json.RawMessage) (val, present, ok bool) {
+	if len(raw) == 0 {
+		return false, false, true
+	}
+	if isJSONNull(raw) {
+		return false, true, false
+	}
+	if err := json.Unmarshal(raw, &val); err != nil {
+		return false, true, false
+	}
+	return val, true, true
 }
 
 func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -116,17 +149,24 @@ func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 	onePlan := path == AdminPlanNonRenewalPath || path == AdminPlanNonRenewalClearPath
-	if onePlan != (req.Plan != nil) || (onePlan && !billing.ValidRenewalLockPlan(*req.Plan)) {
+	plan, hasPlan, planOK := decodeOptionalString(req.Plan)
+	if !planOK || onePlan != hasPlan || (onePlan && !billing.ValidRenewalLockPlan(plan)) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_plan", `plan must be "unlimited" or "pass" for a non-renewal, and left out for a ban`)
 		return
 	}
 	needsMode := path == AdminAccountSubscriptionBanPath
-	if needsMode != (req.Mode != nil) || (needsMode && *req.Mode != billing.RenewalLockModePeriodEnd && *req.Mode != billing.RenewalLockModeNow) {
+	mode, hasMode, modeOK := decodeOptionalString(req.Mode)
+	if !modeOK || needsMode != hasMode || (needsMode && mode != billing.RenewalLockModePeriodEnd && mode != billing.RenewalLockModeNow) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_mode", `mode must be "period_end" or "now" for a ban, and left out otherwise`)
 		return
 	}
-	if req.Ban != nil && path != AdminPlanNonRenewalPath {
+	banVal, hasBan, banOK := decodeOptionalBool(req.Ban)
+	if !banOK || (hasBan && path != AdminPlanNonRenewalPath) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_ban", "ban applies only to a non-renewal")
+		return
+	}
+	if !billing.ValidRenewalLockNote(req.Note) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_note", "note is required: 1 to 500 characters without control characters")
 		return
 	}
 	var changed bool
@@ -134,14 +174,14 @@ func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	switch path {
 	case AdminPlanNonRenewalPath:
 		ban := nonRenewalBansByDefault
-		if req.Ban != nil {
-			ban = *req.Ban
+		if hasBan {
+			ban = banVal
 		}
-		changed, err = h.deps.RenewalLocker.LockPlanRenewal(r.Context(), req.AccountID, *req.Plan, req.Note, ban)
+		changed, err = h.deps.RenewalLocker.LockPlanRenewal(r.Context(), req.AccountID, plan, req.Note, ban)
 	case AdminPlanNonRenewalClearPath:
-		changed, err = h.deps.Store.UnlockPlanRenewal(r.Context(), req.AccountID, *req.Plan, req.Note, h.deps.Now())
+		changed, err = h.deps.Store.UnlockPlanRenewal(r.Context(), req.AccountID, plan, req.Note, h.deps.Now())
 	case AdminAccountSubscriptionBanPath:
-		changed, err = h.deps.RenewalLocker.BanSubscriptions(r.Context(), req.AccountID, *req.Mode, req.Note)
+		changed, err = h.deps.RenewalLocker.BanSubscriptions(r.Context(), req.AccountID, mode, req.Note)
 	default:
 		changed, err = h.deps.Store.UnbanSubscriptions(r.Context(), req.AccountID, req.Note, h.deps.Now())
 	}
@@ -150,6 +190,9 @@ func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	case err == nil:
 	case errors.Is(err, billing.ErrPlanInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_note", "note is required: 1 to 500 characters without control characters")
+		return
+	case errors.Is(err, prepaid.ErrRenewalLockStoreUnavailable):
+		h.unavailable(w, err, req.AccountID)
 		return
 	case errors.Is(err, prepaid.ErrRenewalLockNoPlan):
 		writeError(w, http.StatusNotFound, "invalid_request_error", "plan_not_found", "The account has no running plan of this kind")

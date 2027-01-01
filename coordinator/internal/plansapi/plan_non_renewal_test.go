@@ -76,10 +76,21 @@ func TestPlanNonRenewalAdminRoutes(t *testing.T) {
 		{"no note", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"pass"}`, 400},
 		{"clear without note", deps, http.MethodPost, clearPath, "op-secret", `{"account_id":"acct_x","plan":"pass"}`, 400},
 		{"unknown field", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"pass","note":"x","extra":1}`, 400},
+		{"ban null", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"pass","note":"x","ban":null}`, 400},
+		{"mode null on set", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"pass","note":"x","mode":null}`, 400},
+		{"plan null on set", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":null,"note":"x"}`, 400},
+		{"mode on set", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"pass","note":"x","mode":"now"}`, 400},
+		{"ban on clear", deps, http.MethodPost, clearPath, "op-secret", `{"account_id":"acct_x","plan":"pass","note":"x","ban":false}`, 400},
+		{"mode on clear", deps, http.MethodPost, clearPath, "op-secret", `{"account_id":"acct_x","plan":"pass","note":"x","mode":"period_end"}`, 400},
+		{"empty body", deps, http.MethodPost, set, "op-secret", ``, 400},
+		{"trailing json", deps, http.MethodPost, set, "op-secret", good + `{}`, 400},
+		{"bad note beats no plan", failing(prepaid.ErrRenewalLockNoPlan), http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"unlimited","note":"bad\nnote","ban":false}`, 400},
+		{"empty note beats revocation off", failing(billing.ErrUnlimitedRevocationDisabled), http.MethodPost, AdminAccountSubscriptionBanPath, "op-secret", `{"account_id":"acct_x","mode":"now","note":"   "}`, 400},
 		{"too large", deps, http.MethodPost, set, "op-secret", `{"note":"` + strings.Repeat("x", 20<<10) + `"}`, 413},
 		{"get bad account", deps, http.MethodGet, set + "?account_id=", "op-secret", "", 400},
 		{"no plan", failing(prepaid.ErrRenewalLockNoPlan), http.MethodPost, set, "op-secret", good, 404},
 		{"stripe", failing(prepaid.ErrStripeUpstream), http.MethodPost, set, "op-secret", good, 502},
+		{"store unavailable", failing(prepaid.ErrRenewalLockStoreUnavailable), http.MethodPost, set, "op-secret", good, 503},
 		{"no stripe service", noLocker, http.MethodPost, set, "op-secret", good, 503},
 	} {
 		if rec := do(tc.deps, tc.method, tc.target, tc.key, tc.body); rec.Code != tc.want {
@@ -142,6 +153,11 @@ func TestSubscriptionBanAdminRoutes(t *testing.T) {
 		{"no mode", locker, http.MethodPost, ban, k, goodUnban, 400},
 		{"bad mode", locker, http.MethodPost, ban, k, `{"account_id":"acct_x","mode":"later","note":"x"}`, 400},
 		{"plan on a ban", locker, http.MethodPost, ban, k, `{"account_id":"acct_x","mode":"now","plan":"pass","note":"x"}`, 400},
+		{"plan null on a ban", locker, http.MethodPost, ban, k, `{"account_id":"acct_x","mode":"now","plan":null,"note":"x"}`, 400},
+		{"ban null on a ban", locker, http.MethodPost, ban, k, `{"account_id":"acct_x","mode":"now","ban":null,"note":"x"}`, 400},
+		{"mode null on a ban", locker, http.MethodPost, ban, k, `{"account_id":"acct_x","mode":null,"note":"x"}`, 400},
+		{"plan on unban", locker, http.MethodPost, unban, k, `{"account_id":"acct_x","plan":"pass","note":"x"}`, 400},
+		{"ban on unban", locker, http.MethodPost, unban, k, `{"account_id":"acct_x","ban":false,"note":"x"}`, 400},
 		{"no note", locker, http.MethodPost, ban, k, `{"account_id":"acct_x","mode":"now"}`, 400},
 		{"mode on an unban", locker, http.MethodPost, unban, k, goodBan, 400},
 		{"revocation off", stubRenewalLocker{err: billing.ErrUnlimitedRevocationDisabled}, http.MethodPost, ban, k, goodBan, 503},
@@ -294,8 +310,53 @@ func TestPassAutomaticNonRenewalNotice(t *testing.T) {
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil || strings.Contains(rec.Body.String(), passNonRenewNote) {
 			t.Fatalf("notices %d %s", rec.Code, rec.Body)
 		}
-		if want := !cancelledFirst; (len(out.Notices) == 1) != want || (want && (out.Notices[0].Tier != "pass" || out.Notices[0].PeriodEndUTC != end.Format(time.RFC3339))) {
+		if want := !cancelledFirst; (len(out.Notices) == 1) != want || (want && (out.Notices[0].Tier != "pass" || out.Notices[0].Mode != billing.RenewalLockModePeriodEnd || out.Notices[0].Source != billing.RenewalLockSourceAutomatic || out.Notices[0].PeriodEndUTC != end.Format(time.RFC3339))) {
 			t.Fatalf("cancelledFirst=%v notices %+v", cancelledFirst, out.Notices)
 		}
+	}
+}
+
+func TestLockPassAutomaticNonRenewalGuards(t *testing.T) {
+	ctx, now := context.Background(), time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	end := now.Add(30 * 24 * time.Hour)
+	store := openTestBillingStore(t)
+	cfg := store.PassPlanConfig()
+	cfg.SalesEnabled, cfg.RevocationEnabled = true, true
+	store.SetPassPlanConfig(cfg)
+	if _, _, err := store.CheckAndMintPassInvoice(ctx, billing.PassInvoiceInput{
+		InvoiceID: "in_g", SubscriptionID: "sub_g", AccountID: "acct_g", CustomerID: "cus_g", Tier: billing.PassTierStandard,
+		PaymentIntentID: "pi_g", AmountCents: cfg.Tiers.Pass.PriceCents, PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+		Card: billing.PassCardTelemetry{Fingerprint: "fp_g"},
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	// Wrong account or missing subscription returns false without locking.
+	for _, tc := range []struct{ acct, sub string }{{"acct_other", "sub_g"}, {"acct_g", "sub_missing"}} {
+		if ok, err := store.LockPassAutomaticNonRenewal(ctx, tc.acct, tc.sub, passNonRenewNote, now); err != nil || ok {
+			t.Fatalf("guard %+v: ok=%v err=%v", tc, ok, err)
+		}
+	}
+	// Active operator lock blocks automatic lock creation (so unban won't leave an automatic lock behind).
+	if _, err := store.LockPlanRenewal(ctx, "acct_g", billing.RenewalLockPlanPass, billing.RenewalLockSourceOperator, billing.RenewalLockModePeriodEnd, "sub_g", "op", now); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.LockPassAutomaticNonRenewal(ctx, "acct_g", "sub_g", passNonRenewNote, now); err != nil || ok {
+		t.Fatalf("operator lock should block automatic: ok=%v err=%v", ok, err)
+	}
+	if _, err := store.UnlockPlanRenewal(ctx, "acct_g", billing.RenewalLockPlanPass, "cleared", now); err != nil {
+		t.Fatal(err)
+	}
+	// Eligible live Pass gets an automatic lock, and retries return shouldStop=true.
+	for range 2 {
+		if ok, err := store.LockPassAutomaticNonRenewal(ctx, "acct_g", "sub_g", passNonRenewNote, now); err != nil || !ok {
+			t.Fatalf("expected eligible lock: ok=%v err=%v", ok, err)
+		}
+	}
+	// Once cancel_at_period_end is true, automatic lock reports shouldStop=false.
+	if _, err := store.SetPassSubscriptionStatus(ctx, "sub_g", "active", true, now.UnixMilli(), end.UnixMilli(), 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := store.LockPassAutomaticNonRenewal(ctx, "acct_g", "sub_g", passNonRenewNote, now); err != nil || ok {
+		t.Fatalf("cancelled pass should skip: ok=%v err=%v", ok, err)
 	}
 }

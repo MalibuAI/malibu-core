@@ -14,6 +14,9 @@ import (
 // ErrRenewalLockNoPlan: the account has no running plan to stop renewing.
 var ErrRenewalLockNoPlan = errors.New("prepaid: no running plan to lock")
 
+// ErrRenewalLockStoreUnavailable: the backing store does not support renewal locks.
+var ErrRenewalLockStoreUnavailable = errors.New("prepaid: renewal lock store unavailable")
+
 const (
 	// renewalLockEventOp names an operator's non-renewal in the subscription
 	// event log, next to the Console's "cancel" and "resume".
@@ -59,9 +62,9 @@ var _ renewalLockStore = (*billing.Store)(nil)
 func (s *Service) LockPlanRenewal(ctx context.Context, accountID, plan, note string, ban bool) (changed bool, err error) {
 	ls, ok := s.store.(renewalLockStore)
 	if !ok {
-		return false, ErrUnlimitedCardUnavailable
+		return false, ErrRenewalLockStoreUnavailable
 	}
-	if !billing.ValidRenewalLockPlan(plan) {
+	if !billing.ValidRenewalLockPlan(plan) || !billing.ValidRenewalLockNote(note) {
 		return false, billing.ErrPlanInvalidInput
 	}
 	if ban {
@@ -83,7 +86,11 @@ func (s *Service) LockPlanRenewal(ctx context.Context, accountID, plan, note str
 		return false, err
 	}
 	changed, err = s.lockAndStopPlan(ctx, ls, accountID, plan, billing.RenewalLockModePeriodEnd, note)
-	s.closeRefusedCheckouts(context.WithoutCancel(ctx), accountID, plan)
+	if err == nil || errors.Is(err, ErrStripeUpstream) {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), planStopCap)
+		defer cancel()
+		s.closeRefusedCheckouts(closeCtx, accountID, plan)
+	}
 	return changed, err
 }
 
@@ -108,9 +115,9 @@ func (s *Service) closeRefusedCheckouts(ctx context.Context, accountID, plan str
 func (s *Service) BanSubscriptions(ctx context.Context, accountID, mode, note string) (changed bool, err error) {
 	ls, ok := s.store.(renewalLockStore)
 	if !ok {
-		return false, ErrUnlimitedCardUnavailable
+		return false, ErrRenewalLockStoreUnavailable
 	}
-	if (mode != billing.RenewalLockModePeriodEnd && mode != billing.RenewalLockModeNow) || strings.TrimSpace(note) == "" {
+	if (mode != billing.RenewalLockModePeriodEnd && mode != billing.RenewalLockModeNow) || !billing.ValidRenewalLockNote(note) {
 		return false, billing.ErrPlanInvalidInput
 	}
 	plans := []string{billing.RenewalLockPlanUnlimited, billing.RenewalLockPlanPass}
@@ -136,16 +143,18 @@ func (s *Service) BanSubscriptions(ctx context.Context, accountID, mode, note st
 		// One transaction. If only its reply was lost, retryPlanStops finds the plans.
 		return false, err
 	}
-	// The caller leaving must not stop the work between the ban and Stripe.
-	ctx = context.WithoutCancel(ctx)
+	// The caller leaving must not stop the work between the ban and Stripe,
+	// while a finite cap prevents a degraded upstream from holding locks forever.
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*planStopCap)
+	defer cancel()
 	for _, plan := range plans {
 		// Again, for a plan that started while the ban was written, gated on
 		// this exact ban still being active so a concurrent unban leaves no
 		// orphan lock.
-		c, pErr := s.lockAndStopPlanForBan(ctx, ls, accountID, plan, mode, note, banID)
+		c, pErr := s.lockAndStopPlanForBan(stopCtx, ls, accountID, plan, mode, note, banID)
 		changed, err = changed || c, errors.Join(err, pErr)
 	}
-	s.closeRefusedCheckouts(ctx, accountID, "")
+	s.closeRefusedCheckouts(stopCtx, accountID, "")
 	return changed, err
 }
 

@@ -592,9 +592,17 @@ func (s *Service) cancelUnlimitedRenewal(ctx context.Context, accountID, op stri
 	} else if unpaid {
 		return s.cancelUnlimitedNow(ctx, us, st, accountID, op, true, stillStopped)
 	}
-	st, err = s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, sub.StripeSubscriptionID, true)
-	if err != nil {
-		return fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err)
+	if stillStopped != nil {
+		ok, err := stillStopped(ctx, sub.StripeSubscriptionID)
+		if err != nil || !ok {
+			return err
+		}
+	}
+	if !st.CancelAtPeriodEnd {
+		st, err = s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, sub.StripeSubscriptionID, true)
+		if err != nil {
+			return fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err)
+		}
 	}
 	if !stripeSubscriptionLive(st.Status) {
 		return s.cancelUnlimitedNow(ctx, us, st, accountID, op, true, stillStopped)

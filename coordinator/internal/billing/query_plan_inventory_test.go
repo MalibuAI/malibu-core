@@ -20,6 +20,7 @@ import (
 // until it is listed.
 
 var planSmallTables = map[string]string{
+	"subscription_ban_signals":  "cards and sign-in hashes of active bans only",
 	"ledger_settlement_windows": "one row per settlement cadence window (weekly)",
 	"allowance_process_leases":  "one row per coordinator process epoch",
 }
@@ -190,6 +191,44 @@ UPDATE prepaid_holds SET status = 'closed', closed_at_utc = ?
 			want: []string{"INTEGER PRIMARY KEY"}},
 		{name: "prk retention delete", class: "periodic", src: "routed_retention.go",
 			srcText: "`DELETE FROM prepaid_request_keys AS prk WHERE prk.rowid = ?2 AND `+prkRetentionEligibleSQL"},
+		{name: "routed holds retention walk", class: "periodic", src: "routed_retention.go",
+			sql:  `SELECT rowid, julianday(created_at) >= julianday(?) FROM routed_holds WHERE rowid > ? AND rowid <= ? ORDER BY rowid LIMIT ?`,
+			want: []string{"INTEGER PRIMARY KEY"}},
+		{name: "routed holds retention max rowid", class: "periodic", src: "routed_retention.go",
+			sql: `SELECT MAX(rowid) FROM routed_holds`},
+		{name: "prk retention max rowid", class: "periodic", src: "routed_retention.go",
+			sql: `SELECT MAX(rowid) FROM prepaid_request_keys`},
+		// The re-check reads the charge through one of its UNIQUE ids
+		// (hold_id or request_id) and the request's key row through its
+		// primary key.
+		{name: "routed holds retention delete", class: "periodic", src: "routed_retention.go",
+			srcText: "`DELETE FROM routed_holds AS rh WHERE rh.rowid = ?2 AND `+routedHoldRetentionEligibleSQL+`\nRETURNING hold_id, member_discount_bps`",
+			want:    []string{"INTEGER PRIMARY KEY (rowid=?)", "SEARCH rc USING INDEX sqlite_autoindex_routed_billing_charges_", "sqlite_autoindex_prepaid_request_keys_1 (account_id=? AND request_id=?)"}},
+		{name: "routed holds retention keep discount", class: "periodic", sql: routedHoldRetentionKeepDiscountSQL,
+			want: []string{"sqlite_autoindex_routed_billing_charges_1 (hold_id=?)"}},
+		// --- hot path: routed admission guards that outlive a deleted hold ---
+		{name: "routed charge by hold_id", class: "hot", sql: routedChargeOwnerByHoldIDSQL,
+			want: []string{"sqlite_autoindex_routed_billing_charges_1 (hold_id=?)"}},
+		{name: "routed charge by request_id", class: "hot", sql: routedChargeOwnerByRequestIDSQL,
+			want: []string{"sqlite_autoindex_routed_billing_charges_2 (request_id=?)"}},
+		{name: "media admit routed request_id taken", class: "hot", src: "media_billing.go",
+			sql:  `SELECT EXISTS(SELECT 1 FROM routed_holds WHERE request_id = ?1) OR EXISTS(SELECT 1 FROM routed_billing_charges WHERE request_id = ?1)`,
+			want: []string{"sqlite_autoindex_routed_holds_2 (request_id=?)", "sqlite_autoindex_routed_billing_charges_2 (request_id=?)"}},
+		// The partner split's member-discount joins (partners_channel.go, an
+		// admin aggregate assembled at run time, copied here): per charge, the
+		// kept discount and the hold must be primary-key lookups. The
+		// account_id predicate only bounds the outer table of this copy.
+		{name: "partner split member discount joins", class: "periodic", src: "code",
+			sql: `SELECT COALESCE(rbc.member_discount_bps, rcmd.member_discount_bps, rh.member_discount_bps, 0)
+  FROM routed_billing_charges rbc
+  LEFT JOIN routed_charge_member_discounts rcmd ON rcmd.hold_id = rbc.hold_id
+  LEFT JOIN routed_holds rh ON rh.hold_id = rbc.hold_id
+ WHERE rbc.account_id = ?`,
+			want: []string{"idx_routed_charges_account", "sqlite_autoindex_routed_charge_member_discounts_1 (hold_id=?)", "sqlite_autoindex_routed_holds_1 (hold_id=?)"}},
+		// Account closure's seller lookup (account_closure.go, assembled at run
+		// time): through the hold and through the charge of a deleted hold.
+		{name: "account closure routed sellers", class: "periodic", src: "code", sql: closureRoutedSellersSQL,
+			want: []string{"idx_routed_charges_account", "sqlite_autoindex_routed_hold_sellers_1 (hold_id=?)"}},
 		{name: "wholesale fold scan", class: "periodic", sql: wholesaleFoldScanChunkSQL, want: []string{"idx_request_log_ts_utc"}},
 		{name: "wholesale fold young check", class: "periodic", sql: wholesaleFoldYoungCheckSQL},
 		{name: "wholesale fold delete", class: "periodic", sql: wholesaleFoldDeleteGroupSQL},
@@ -218,8 +257,10 @@ SELECT id, account_scope, request_id, attempt_n, provider_id,
 			sql: `
 DELETE FROM settlement_route_snapshot_journal
  WHERE id = ? AND route_snapshot_digest = ? AND mirrored_at_utc IS NOT NULL`, want: []string{"INTEGER PRIMARY KEY"}},
-		// --- periodic: repeated plan stops (renewal_locks.go); s and u are derived UNION subqueries of active bans and locks ---
-		{name: "unfinished plan stops", src: "code", class: "periodic", sql: unfinishedPlanStopsSQL, allowScan: []string{"s", "u"},
+		// --- periodic: non-renewal email poll (renewal_locks.go) ---
+		{name: "plan non-renewal notices", src: "code", class: "periodic", sql: planNonRenewalNoticesSQL, want: []string{"l USING INDEX idx_plan_renewal_locks_active"}},
+		// --- periodic: repeated plan stops (renewal_locks.go); s (active bans and locks) and stops (the list built from them) are derived tables ---
+		{name: "unfinished plan stops", src: "code", class: "periodic", sql: unfinishedPlanStopsSQL, allowScan: []string{"s", "stops"},
 			want: []string{"l USING INDEX idx_plan_renewal_locks_active", "idx_unlimited_subscriptions_account (account_id=?)", "idx_pass_subscriptions_account (account_id=?", "idx_plan_renewal_locks_operator (account_id=? AND plan=? AND mode=?)"}},
 		// --- periodic: evidence retention and ledger rollup ---
 		{name: "retention candidates", class: "periodic", src: "evidence_retention.go",
@@ -317,6 +358,9 @@ DELETE FROM prepaid_key_spend_alerts
 		{name: "pass waitlist unchecked", src: "code", class: "periodic", sql: passUncheckedSQL, want: []string{"INTEGER PRIMARY KEY (rowid>?)"}},
 		{name: "pass waitlist waits", src: "code", class: "hot", sql: passWaitsSQL, want: []string{"(account_id=? AND tier=?)", "idx_pass_subscriptions_account"}},
 		{name: "pass waitlist renewing seats", src: "code", class: "hot", sql: passLapsedSeatsSQL, want: []string{"idx_pass_subscriptions_tier_status"}},
+		{name: "pass leaderboard", src: "code", class: "periodic", sql: passBoardSQL, want: []string{"idx_pass_waitlist_friends_time", "(referred_account_id=?)"}},
+		{name: "pass leaderboard standing", src: "code", class: "hot", sql: passBoardMayRankSQL, want: []string{"idx_account_freezes_active", "idx_subscription_bans_active"}},
+		{name: "pass leaderboard recent", src: "code", class: "periodic", sql: passBoardRecentSQL, want: []string{"idx_pass_waitlist_friends_time"}},
 		// --- periodic: pool-proven rollup and pool sweeps ---
 		{name: "pool proven capture", src: "code", class: "periodic", sql: poolProvenCaptureSQL(), want: []string{"INTEGER PRIMARY KEY"}},
 		{name: "pool proven evaluate", src: "code", class: "periodic", sql: poolProvenEvaluateSQL()},
@@ -500,11 +544,13 @@ var planSrcValues = map[string]string{
 	"unlimitedTrialInvoiceMatchSQL":   unlimitedTrialInvoiceMatchSQL,
 	`sqliteTimeBefore("ts_utc")`:      sqliteTimeBefore("ts_utc"),
 	"prkRetentionEligibleSQL":         prkRetentionEligibleSQL,
+	"routedHoldRetentionEligibleSQL":  routedHoldRetentionEligibleSQL,
 	"ph":                              "?, ?",
 	"requestAttemptMatchPredicateSQL": requestAttemptMatchPredicateSQL,
 }
 
 var planCoordinatorDeleteAllow = map[string]string{
+	"subscription_ban_signals":            "small: cards and sign-in hashes of active bans only",
 	"genesis_paid_credits_ph_changes":     "trigger body; trims by seq, the INTEGER PRIMARY KEY",
 	"allowance_day_totals_meta":           "single version row",
 	"prepaid_ledger_totals_meta":          "single version row",

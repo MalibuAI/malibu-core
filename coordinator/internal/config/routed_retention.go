@@ -4,9 +4,10 @@ import "fmt"
 
 // RoutedRetentionConfig is billing.routed_retention: the paced background job
 // that deletes prepaid_request_keys rows (per-request key-budget attribution)
-// nothing reads any more, and then returns free pages to the filesystem with bounded
-// incremental vacuum steps (Epic #355). The money record (routed charges,
-// supplier attributions, payments, deposits, overdrafts) is never deleted.
+// nothing reads any more and closed, charged routed_holds rows, and then
+// returns free pages to the filesystem with bounded incremental vacuum steps
+// (Epic #355). The money record (routed charges, supplier attributions, hold
+// seller records, payments, deposits, overdrafts) is never deleted.
 // SIGHUP-reloadable.
 type RoutedRetentionConfig struct {
 	// Enabled arms the job. Default true; false is the kill switch (the next
@@ -44,6 +45,18 @@ type RoutedRetentionConfig struct {
 	// VacuumBudgetSeconds bounds one pass's vacuum step. Default 60, in
 	// [1, 600].
 	VacuumBudgetSeconds int `yaml:"vacuum_budget_seconds"`
+	// HoldsEnabled arms the routed_holds part of the job (SPEC-005 §2.1d).
+	// Default false: the first deleted hold records billing compat contract
+	// 21, after which older builds refuse to start, so an operator turns it
+	// on (SIGHUP is enough) once a rollback past this release is no longer
+	// wanted. Enabled false stops both parts.
+	HoldsEnabled bool `yaml:"holds_enabled"`
+	// HoldsRetentionDays is how long a closed routed hold stays after it was
+	// admitted and after it closed. Only a hold whose charge exists and
+	// whose request has no prepaid_request_keys row goes. Default 60, in
+	// [46, 3650], and above RetentionDays while HoldsEnabled is true, so a
+	// hold always outlives its request's key row.
+	HoldsRetentionDays int `yaml:"holds_retention_days"`
 }
 
 // DefaultRoutedRetentionConfig is on, 45 days, a pass every 15 minutes.
@@ -58,16 +71,32 @@ func DefaultRoutedRetentionConfig() RoutedRetentionConfig {
 		VacuumMaxPagesPerPass: 2048,
 		VacuumKeepFreePages:   25600,
 		VacuumBudgetSeconds:   60,
+		HoldsEnabled:          false,
+		HoldsRetentionDays:    60,
 	}
 }
 
 // MinRoutedRetentionDays is the floor of billing.routed_retention.retention_days.
 const MinRoutedRetentionDays = 35
 
+// MinRoutedHoldsRetentionDays is the floor of
+// billing.routed_retention.holds_retention_days: above the default 45-day
+// prepaid_request_keys retention, and above every activity window that joins
+// routed_holds (activityapi.MaxWindow 30 days plus a day of cursor age,
+// explorer.activity_max_window_days at most 31; a test in activityapi pins
+// it).
+const MinRoutedHoldsRetentionDays = 46
+
 func (c Config) validateRoutedRetention() error {
 	r := c.Billing.RoutedRetention
 	if r.RetentionDays < MinRoutedRetentionDays || r.RetentionDays > 3650 {
 		return fmt.Errorf("billing.routed_retention.retention_days must be in [%d, 3650]", MinRoutedRetentionDays)
+	}
+	if r.HoldsRetentionDays < MinRoutedHoldsRetentionDays || r.HoldsRetentionDays > 3650 {
+		return fmt.Errorf("billing.routed_retention.holds_retention_days must be in [%d, 3650]", MinRoutedHoldsRetentionDays)
+	}
+	if r.HoldsEnabled && r.HoldsRetentionDays <= r.RetentionDays {
+		return fmt.Errorf("billing.routed_retention.holds_retention_days must be greater than retention_days")
 	}
 	if r.IntervalSeconds < 60 || r.IntervalSeconds > 86400 {
 		return fmt.Errorf("billing.routed_retention.interval_seconds must be in [60, 86400]")

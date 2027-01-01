@@ -85,11 +85,20 @@ const (
 	releaseBanSQL = `UPDATE subscription_bans SET released_at_utc = ?2, release_note = ?3 WHERE account_id = ?1 AND released_at_utc = ''`
 )
 
+// subscriptionsBannedQ reports a ban of this account itself.
+func subscriptionsBannedQ(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
+	return hasRow(ctx, q, "subscription ban", subscriptionBanSQL, accountID)
+}
+
 // subscriptionsAllowedQ is the one check of every path that starts, resumes or
 // extends a plan: nil, ErrSubscriptionsUnavailable, or a lookup error on which
-// callers must not sell. A new kind of match goes here.
+// callers must not sell. An account that shares a card or a sign-in with a
+// banned one is refused too (subscription_ban_matches.go).
 func subscriptionsAllowedQ(ctx context.Context, q allowanceDB, accountID string) error {
-	banned, err := hasRow(ctx, q, "subscription ban", subscriptionBanSQL, accountID)
+	banned, err := subscriptionsBannedQ(ctx, q, accountID)
+	if err == nil && !banned {
+		banned, err = subscriptionBanMatchedQ(ctx, q, accountID)
+	}
 	if err != nil {
 		return err
 	}
@@ -144,7 +153,7 @@ ON CONFLICT DO NOTHING`, accountID, note, at); err != nil {
 				return err
 			}
 		}
-		return nil
+		return refreshBanCardsTx(ctx, conn, accountID, at)
 	})
 	return banID, rows > 0 && err == nil, err
 }
@@ -167,8 +176,14 @@ func (s *Store) UnbanSubscriptions(ctx context.Context, accountID, note string, 
 			return fmt.Errorf("subscription ban: release: %w", err)
 		}
 		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
 		changed = n > 0
-		return err
+		// What identified the owner is not needed any more. A card on the Radar
+		// list goes after it is taken off that list.
+		return txExec(ctx, conn, "forget released ban", `
+DELETE FROM subscription_ban_signals WHERE radar_list_id = '' AND ban_id IN (SELECT id FROM subscription_bans WHERE account_id = ? AND released_at_utc <> '')`, accountID)
 	})
 	return changed, err
 }

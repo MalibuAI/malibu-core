@@ -711,13 +711,16 @@ export async function runMalibuConnectCli(args: readonly string[], io: ConnectIO
   // state before Malibu was connected (never to a copy that already holds
   // Malibu settings or the key), and keeps the edited file as
   // *.before-disconnect.
-  const base = (path: string): string | undefined => {
+  const rawBase = (path: string): string | undefined => {
     const current = readText(path);
     const entry = prior.get(path);
     if (!entry || current === undefined || sha256(current) !== entry.writtenSha256) return current;
     if (!entry.existed) return undefined;
     return entry.backup !== undefined ? readText(entry.backup) : current;
   };
+  // Windows editors and PowerShell 5.1 can save UTF-8 with a byte order mark,
+  // which breaks JSON.parse and the line-based Codex and Hermes edits.
+  const base = (path: string): string | undefined => rawBase(path)?.replace(/^\uFEFF/, "");
 
   let plan: Plan;
   try {

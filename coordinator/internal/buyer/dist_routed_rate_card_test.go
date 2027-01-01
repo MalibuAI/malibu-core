@@ -48,6 +48,7 @@ var routedOnlyRows = map[string]bool{
 	"gpt-6-luna":                                   true,
 	"gpt-6.1-sol":                                  true,
 	"gpt-6.2-astra":                                true,
+	"gpt-6.3-astra":                                true,
 	"gpt-6.2-sol":                                  true,
 	"moonshotai/kimi-k3":                           true,
 	"moonshotai/kimi-k3.1-pro":                     true,

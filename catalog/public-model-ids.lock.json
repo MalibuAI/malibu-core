@@ -40,6 +40,7 @@
     "gpt-6.1-sol": "gpt-6.1-sol",
     "gpt-6.2-astra": "gpt-6.2-astra",
     "gpt-6.2-sol": "gpt-6.2-sol",
+    "gpt-6.3-astra": "gpt-6.3-astra",
     "gpt-oss-120b": "openai/gpt-oss-120b",
     "gpt-oss-20b": "openai/gpt-oss-20b",
     "grok-4.7": "x-ai/grok-4.7",

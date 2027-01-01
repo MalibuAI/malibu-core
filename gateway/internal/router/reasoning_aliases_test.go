@@ -370,14 +370,36 @@ func TestReasoningModelSuffixAliasesEndToEnd(t *testing.T) {
 	if msgAdaptiveUp["model"] != "anthropic/claude-opus-5.5" || msgAdaptiveUp["reasoning_effort"] != "high" {
 		t.Fatalf("/v1/messages adaptive upstream unexpected: %#v", msgAdaptiveUp)
 	}
-	// Explicit output_config.effort paired with adaptive still conflicts with mismatched alias suffix.
-	msgAdaptiveConflictReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-opus-5.5-high","max_tokens":128,"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`))
+	// Explicit output_config.effort paired with adaptive lets the alias suffix win:
+	// Claude Code always sends thinking.type=adaptive with output_config.effort=high.
+	msgAdaptiveConflictReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-opus-5.5-high","max_tokens":128,"thinking":{"type":"adaptive","display":"omitted"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`))
 	msgAdaptiveConflictReq.Header.Set("Authorization", "Bearer "+key)
 	msgAdaptiveConflictReq.Header.Set("Content-Type", "application/json")
 	msgAdaptiveConflictRec := httptest.NewRecorder()
 	h.ServeHTTP(msgAdaptiveConflictRec, msgAdaptiveConflictReq)
-	if msgAdaptiveConflictRec.Code != http.StatusBadRequest || !strings.Contains(msgAdaptiveConflictRec.Body.String(), "invalid_request") {
-		t.Fatalf("/v1/messages adaptive+output_config conflict returned %d want 400 invalid_request: %s", msgAdaptiveConflictRec.Code, msgAdaptiveConflictRec.Body.String())
+	if msgAdaptiveConflictRec.Code != http.StatusOK || !strings.Contains(msgAdaptiveConflictRec.Body.String(), `"type":"thinking"`) {
+		t.Fatalf("/v1/messages adaptive+output_config alias override failed: %d %s", msgAdaptiveConflictRec.Code, msgAdaptiveConflictRec.Body.String())
+	}
+	mu.Lock()
+	msgAdaptiveConflictUp := upstreamReqs[len(upstreamReqs)-1]
+	mu.Unlock()
+	if msgAdaptiveConflictUp["model"] != "anthropic/claude-opus-5.5" || msgAdaptiveConflictUp["reasoning_effort"] != "high" {
+		t.Fatalf("/v1/messages adaptive+output_config alias upstream unexpected: %#v", msgAdaptiveConflictUp)
+	}
+	// Claude Code shape: model alias suffix wins over its fixed adaptive+high request.
+	msgClaudeCodeReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"deepseek-v4.1-flash-uncensored-medium","max_tokens":128,"thinking":{"type":"adaptive","display":"omitted"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`))
+	msgClaudeCodeReq.Header.Set("Authorization", "Bearer "+key)
+	msgClaudeCodeReq.Header.Set("Content-Type", "application/json")
+	msgClaudeCodeRec := httptest.NewRecorder()
+	h.ServeHTTP(msgClaudeCodeRec, msgClaudeCodeReq)
+	if msgClaudeCodeRec.Code != http.StatusOK || !strings.Contains(msgClaudeCodeRec.Body.String(), `"type":"thinking"`) {
+		t.Fatalf("/v1/messages Claude Code alias override failed: %d %s", msgClaudeCodeRec.Code, msgClaudeCodeRec.Body.String())
+	}
+	mu.Lock()
+	msgClaudeCodeUp := upstreamReqs[len(upstreamReqs)-1]
+	mu.Unlock()
+	if msgClaudeCodeUp["model"] != "deepseek/deepseek-v4.1-flash-uncensored" || msgClaudeCodeUp["reasoning_effort"] != "medium" {
+		t.Fatalf("/v1/messages Claude Code alias upstream unexpected: %#v", msgClaudeCodeUp)
 	}
 
 	// 7. models[] fallback array carries distinct per-candidate alias efforts on failover.

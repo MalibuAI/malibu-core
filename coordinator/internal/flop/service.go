@@ -13,7 +13,7 @@ import (
 
 const (
 	defaultRefreshInterval = 60 * time.Second
-	defaultRefreshTimeout  = 15 * time.Second
+	defaultRefreshTimeout  = 30 * time.Second
 )
 
 // Config configures the FLOP Pioneer leaderboard poller, scorer, and store.

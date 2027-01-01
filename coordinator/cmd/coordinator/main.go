@@ -556,6 +556,10 @@ func runCoordinator() (exitCode int) {
 	billingStore.SetMediaRateCard(cfg.Billing.MediaRateCard)
 	billingStore.SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
 	billingStore.SetPassPlanConfig(cfg.PassPlan)
+	if err := billingStore.SetSubscriptionBanMatching(context.Background(), cfg.Prepaid.SubscriptionBanMatchingEnabled, time.Now()); err != nil {
+		fmt.Fprintf(os.Stderr, "subscription ban matching init: %v\n", err)
+		os.Exit(1)
+	}
 	billingStore.SetMemberTiersConfig(cfg.MemberTiers)
 	billingStore.SetFreeAccessConfig(cfg.FreeAccess)
 	if err := storeSellerLedgerPolicy(billingStore, cfg.SellerLedger, logger, "startup"); err != nil {
@@ -2001,8 +2005,9 @@ func runCoordinator() (exitCode int) {
 			Str("reason", report.Error).
 			Msg("nightly ledger rollup finished")
 	})
-	// Epic #355: paced retention of closed prepaid_request_keys rows plus the
-	// shared, bounded incremental vacuum of the coordinator database.
+	// Epic #355: paced retention of closed prepaid_request_keys rows and
+	// closed, charged routed_holds rows plus the shared, bounded incremental
+	// vacuum of the coordinator database.
 	routedRetention := billing.NewRoutedRetention(billingStore)
 	routedRetention.SetOptions(billing.RoutedRetentionOptionsFromConfig(cfg.Billing.RoutedRetention))
 	routedRetentionJob.Store(routedRetention)
@@ -2032,6 +2037,14 @@ func runCoordinator() (exitCode int) {
 			Int64("wal_wait_ms", report.WALWaitMS).
 			Str("vacuum_skipped", report.VacuumSkipped).
 			Str("vacuum_error", report.VacuumError).
+			Str("holds_cutoff", report.HoldsCutoffUTC).
+			Int64("holds_deleted_rows", report.HoldsDeletedRows).
+			Int64("holds_kept_rows", report.HoldsKeptRows).
+			Int64("holds_scanned_rows", report.HoldsScannedRows).
+			Bool("holds_caught_up", report.HoldsCaughtUp).
+			Int64("holds_recheck_deleted_rows", report.HoldsRecheckDeletedRows).
+			Str("holds_skipped", report.HoldsSkipped).
+			Bool("cursors_reset", report.CursorsReset).
 			Int64("duration_ms", report.DurationMS).
 			Msg("routed retention pass finished")
 	})
@@ -5426,6 +5439,9 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		billingStores[0].SetMediaRateCard(cfg.Billing.MediaRateCard)
 		billingStores[0].SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
 		billingStores[0].SetPassPlanConfig(cfg.PassPlan)
+		if err := billingStores[0].SetSubscriptionBanMatching(context.Background(), cfg.Prepaid.SubscriptionBanMatchingEnabled, time.Now()); err != nil {
+			logger.Error().Err(err).Msg("SIGHUP: subscription ban matching not applied; the previous setting stays in force")
+		}
 		billingStores[0].SetMemberTiersConfig(cfg.MemberTiers)
 		billingStores[0].SetFreeAccessConfig(cfg.FreeAccess)
 		if err := seedSellerPartnerTracks(billingStores[0], cfg.SellerLedger, logger); err != nil {

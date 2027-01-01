@@ -235,3 +235,42 @@ func TestPlanRefusalCoversGrants(t *testing.T) {
 		}
 	}
 }
+
+// A ban and the locks of its plans are written together or not at all.
+func TestBanWithLocks(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	unlimited, pass := PlanLock{"unlimited", RenewalLockModeNow, "sub_u"}, PlanLock{"pass", RenewalLockModePeriodEnd, "sub_p"}
+	state := func(bans, locks int) {
+		t.Helper()
+		st, err := store.RenewalLockStatusFor(ctx, "a", now)
+		if err != nil || len(st.Bans) != bans || len(st.Locks) != locks {
+			t.Fatalf("status %+v %v", st, err)
+		}
+		for _, l := range st.Locks {
+			if l.BanID != st.Bans[0].ID {
+				t.Fatalf("lock %+v is not tied to the ban", l)
+			}
+		}
+	}
+	if changed, err := store.BanSubscriptions(ctx, "a", "terms", now, unlimited, PlanLock{"pass", "later", "sub_p"}); err == nil || changed {
+		t.Fatalf("invalid mode: %v %v", changed, err)
+	}
+	state(0, 0)
+	for _, step := range []struct {
+		locks   []PlanLock
+		changed bool
+		want    int
+	}{
+		{[]PlanLock{unlimited}, true, 1},
+		{[]PlanLock{unlimited}, false, 1},
+		{[]PlanLock{unlimited, pass}, true, 2},
+		{nil, false, 2},
+	} {
+		if changed, err := store.BanSubscriptions(ctx, "a", "terms", now, step.locks...); err != nil || changed != step.changed {
+			t.Fatalf("%+v: %v %v", step, changed, err)
+		}
+		state(1, step.want)
+	}
+}

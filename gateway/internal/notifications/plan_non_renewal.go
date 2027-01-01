@@ -23,6 +23,10 @@ const (
 // plan that runs to PeriodEndUTC.
 const planEndedMode = "now"
 
+// planLockedByOperator is the Source of a plan that the customer cannot buy
+// again. After an "automatic" non-renewal they can.
+const planLockedByOperator = "operator"
+
 // PlanNonRenewalNotice is one plan that Malibu does not renew or has ended,
 // from the coordinator's non-renewal-notices endpoint.
 type PlanNonRenewalNotice struct {
@@ -34,6 +38,7 @@ type PlanNonRenewalNotice struct {
 	EndedAtUTC   string `json:"ended_at_utc"` // only when Malibu ended the plan at once
 	LockedAtUTC  string `json:"locked_at_utc"`
 	Banned       bool   `json:"subscriptions_banned"` // the account can start no plan
+	Source       string `json:"source"`               // "" from an older coordinator
 }
 
 // PlanNonRenewalFetcher loads a page of notices with ID > afterID.
@@ -103,7 +108,7 @@ func NewPlanNonRenewalRunner(cfg config.NotificationsConfig, store PaymentEmailS
 		if err != nil || (!ended && !when.After(r.now())) {
 			return "", "", "", "", false
 		}
-		subject, htmlBody, textBody, ok := RenderPlanNonRenewal(ev.Tier, when, ended, n.Banned)
+		subject, htmlBody, textBody, ok := RenderPlanNonRenewal(ev.Tier, when, ended, n.Banned, n.Source == planLockedByOperator)
 		return storage.EmailTemplatePlanNonRenewal, subject, htmlBody, textBody, ok
 	}
 	return r, nil
@@ -159,12 +164,13 @@ Malibu, about your plan. Reply to this email if you have a question.
 
 // RenderPlanNonRenewal returns the subject, HTML and plain-text bodies of the
 // notice for a plan (unlimited, pass or pass_plus) that ends at when, or that
-// Malibu ended at when. banned adds to the first one that the account can start
-// no new subscription; the second one always says so, and is not made without a
-// ban.
-func RenderPlanNonRenewal(tier string, when time.Time, ended, banned bool) (subject, htmlBody, textBody string, ok bool) {
+// Malibu ended at when. Both say that the account can start no new subscription
+// (banned), or else that it cannot buy this plan again (noRebuy). The second one
+// is made only for one of the two; without a ban the coordinator lists only
+// plans whose last payment did not go through.
+func RenderPlanNonRenewal(tier string, when time.Time, ended, banned, noRebuy bool) (subject, htmlBody, textBody string, ok bool) {
 	plan := map[string]string{"unlimited": "Unlimited Plan", "pass": "Malibu Pass", "pass_plus": "Malibu Pass Plus"}[tier]
-	if plan == "" || (ended && !banned) {
+	if plan == "" || (ended && !banned && !noRebuy) {
 		return "", "", "", false
 	}
 	name, date := "Your Malibu "+strings.TrimPrefix(plan, "Malibu "), when.UTC().Format("January 2, 2006, 15:04 UTC")
@@ -174,11 +180,17 @@ func RenderPlanNonRenewal(tier string, when time.Time, ended, banned bool) (subj
 	after := "After that date you can still use Malibu with pay as you go."
 	if banned {
 		after = "New subscriptions are not available for your account. " + after
+	} else if noRebuy {
+		after = "You cannot buy this plan again. " + after
 	}
 	if ended {
 		subject = name + " has ended"
 		headline = "We ended your " + plan + " on " + date + "."
 		body = "You will not be charged for it again, and new subscriptions are not available for your account."
+		if !banned {
+			headline = "Your " + plan + " ended on " + date + "."
+			body = "We have decided not to renew this plan. Its last payment did not go through, so it ended right away. You will not be charged for it again, and you cannot buy this plan again."
+		}
 		after = "You can still use Malibu with pay as you go. To ask us to review this decision, reply to this email."
 	}
 	fill := func(tmpl string, esc func(string) string) string {

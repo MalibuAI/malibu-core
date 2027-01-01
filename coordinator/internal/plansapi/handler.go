@@ -83,6 +83,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	route := strings.TrimPrefix(r.URL.Path, PlansPrefix)
+	if !h.noteSignIns(w, r, route) {
+		return
+	}
 	switch route {
 	case "catalog":
 		if r.Method != http.MethodGet {
@@ -135,6 +138,42 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}
+}
+
+// noteSignIns records sign-ins before purchase/read checks (SPEC-005 §2.1k).
+// Purchase/extension routes fail closed with 503 when matching is on and the
+// header cannot be checked; reads only log, and cancel/other routes skip it.
+func (h *Handler) noteSignIns(w http.ResponseWriter, r *http.Request, route string) bool {
+	failClosed := false
+	switch route {
+	case "subscribe", "unlimited/checkout", "unlimited/resume", "unlimited/seats", "unlimited/activate", "pass/checkout":
+		failClosed = true
+	case "me", "pass/status", "pass/reputation":
+	default:
+		return true
+	}
+	vals := r.Header.Values(prepaid.SignInHashesHeader)
+	if len(vals) == 0 {
+		return true
+	}
+	// Join multiple headers so no hash is dropped and empty/bad values fail
+	// ParseSignInHashes only while matching is enabled.
+	raw := strings.Join(vals, ",")
+	if len(vals) == 1 && raw == "" {
+		return true
+	}
+	accountID, ok := parseAccountIDHeader(w, r)
+	if !ok {
+		return false
+	}
+	if err := h.deps.Store.NoteSubscriptionSignIns(r.Context(), accountID, raw, h.deps.Now()); err != nil {
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("sign-ins of a plan request not checked")
+		if failClosed {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Plans service unavailable")
+			return false
+		}
+	}
+	return true
 }
 
 func parseAccountIDHeader(w http.ResponseWriter, r *http.Request) (string, bool) {

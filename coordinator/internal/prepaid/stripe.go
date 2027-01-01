@@ -461,6 +461,11 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		return
 	}
 	if planPeriod {
+		if err := s.noteSignIns(r.Context(), r, accountID); err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("sign-ins of a plan payment not checked; refused")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Plans service unavailable")
+			return
+		}
 		seats, price, ok := s.quoteUnlimitedPeriod(r.Context(), w, accountID, req.Seats)
 		if !ok {
 			return

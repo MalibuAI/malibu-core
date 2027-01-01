@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -167,6 +169,170 @@ func TestCanceledAtMs(t *testing.T) {
 	for _, tc := range []struct{ canceled, ended, want int64 }{{0, 0, 0}, {5, 0, 5000}, {5, 9, 9000}} {
 		if got := (stripeSubscription{CanceledAt: tc.canceled, EndedAt: tc.ended}).canceledAtMs(); got != tc.want {
 			t.Fatalf("%+v: %d", tc, got)
+		}
+	}
+}
+
+// A stopped plan that Stripe ends at the end of its period did not end early:
+// the time renewal was turned off, after the lock, is not the time it ended.
+func TestPlanThatRanOutIsNotReportedEnded(t *testing.T) {
+	store, db := openTestBillingStoreDB(t)
+	svc, fake, now := newUnlimitedTestServiceOn(t, store)
+	ctx := context.Background()
+	const acct = "acct_e"
+	cfg := enablePassForTest(store)
+	start, end := *now, now.Add(30*24*time.Hour)
+	fake.addSub("sub_u", acct, "monthly", "active", 1, start, end)
+	fake.addInvoice("in_u", "sub_u", acct, "pi_u", "subscription_create", "fp_u", billing.UnlimitedMonthlyCentsPerSeat, 1, start, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_u", "invoice.paid", map[string]any{"id": "in_u"}); rec.Code != http.StatusOK {
+		t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+	}
+	fake.addSub("sub_p", acct, "", "active", 1, start, end)
+	fake.mu.Lock()
+	fake.subs["sub_p"]["metadata"] = map[string]any{"account_id": acct, malibuProductMetadataKey: stripePassProduct, "pass_tier": "pass"}
+	fake.mu.Unlock()
+	if _, _, err := store.CheckAndMintPassInvoice(ctx, billing.PassInvoiceInput{
+		InvoiceID: "in_p", SubscriptionID: "sub_p", AccountID: acct, CustomerID: "cus_" + acct, Tier: billing.PassTierStandard,
+		PaymentIntentID: "pi_p", AmountCents: cfg.Tiers.Pass.PriceCents, PeriodStartMs: start.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+		Card: billing.PassCardTelemetry{Fingerprint: "fp_p"},
+	}, *now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.BanSubscriptions(ctx, acct, billing.RenewalLockModePeriodEnd, "terms"); err != nil {
+		t.Fatal(err)
+	}
+	asked := now.Add(time.Minute)
+	list := func(want int) {
+		t.Helper()
+		if got, err := store.ListPlanNonRenewalNotices(ctx, 0, 100, *now); err != nil || len(got) != want {
+			t.Fatalf("notices %+v %v, want %d", got, err, want)
+		}
+	}
+	list(2)
+	*now = end.Add(time.Minute)
+	for _, sub := range []string{"sub_u", "sub_p"} {
+		fake.mu.Lock()
+		s := fake.subs[sub]
+		s["status"], s["cancel_at_period_end"], s["canceled_at"], s["ended_at"] = "canceled", true, asked.Unix(), end.Unix()
+		fake.mu.Unlock()
+		if rec := postStripeEvent(t, svc, *now, "evt_end_"+sub, "customer.subscription.deleted", map[string]any{"id": sub, "metadata": s["metadata"]}); rec.Code != http.StatusOK {
+			t.Fatalf("%s ended: %d %s", sub, rec.Code, rec.Body)
+		}
+	}
+	for _, table := range []string{"unlimited_subscriptions", "pass_subscriptions"} {
+		var status string
+		var ended int64
+		if err := db.QueryRow(`SELECT status, canceled_at_ms FROM `+table).Scan(&status, &ended); err != nil || status != "canceled" || ended != end.UnixMilli() {
+			t.Fatalf("%s: %s, ended %d, want %d, %v", table, status, ended, end.UnixMilli(), err)
+		}
+	}
+	list(0)
+}
+
+// A lock closes the open pages of its plan only, a ban those of every plan, and
+// neither touches a top-up.
+func TestCloseSubscriptionCheckouts(t *testing.T) {
+	for plan, want := range map[string]string{"unlimited": "cs_u", "pass": "cs_p", "": "cs_u,cs_p"} {
+		var expired []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if id, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/v1/checkout/sessions/"), "/expire"); ok {
+				expired = append(expired, id)
+				_, _ = w.Write([]byte(`{"id":"` + id + `","status":"expired"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"object":"list","data":[
+				{"id":"cs_u","status":"open","metadata":{"account_id":"acct_c","malibu_product":"` + stripeUnlimitedProduct + `"}},
+				{"id":"cs_p","status":"open","metadata":{"account_id":"acct_c","malibu_product":"` + stripePassProduct + `"}},
+				{"id":"cs_top","status":"open","metadata":{"account_id":"acct_c"}}]}`))
+		}))
+		svc, store, _, now := newUnlimitedTestService(t)
+		svc.stripeClient = newStripeAPIClient(srv.URL, "sk_test_123456")
+		if _, err := store.BindStripeCustomer(context.Background(), "acct_c", "cus_c", *now); err != nil {
+			t.Fatal(err)
+		}
+		svc.closeRefusedCheckouts(context.Background(), "acct_c", plan)
+		srv.Close()
+		if got := strings.Join(expired, ","); got != want {
+			t.Fatalf("plan %q closed %q, want %q", plan, got, want)
+		}
+	}
+}
+
+// When the list of unfinished stops cannot be read, the next tick reads it.
+func TestPlanStopRetryAfterFailedLookup(t *testing.T) {
+	store, db := openTestBillingStoreDB(t)
+	svc, _, _ := newUnlimitedTestServiceOn(t, store)
+	run := func() time.Time {
+		svc.startPlanStopRetry(context.Background())
+		svc.background.Wait()
+		return svc.planStopsRetryAt
+	}
+	if run().IsZero() {
+		t.Fatal("a finished pass must wait before the next one")
+	}
+	svc.planStopsRetryAt = time.Time{}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if at := run(); !at.IsZero() {
+		t.Fatalf("next pass at %s, want the next tick", at)
+	}
+}
+
+// A Pass whose paid period is over while Stripe retries the renewal payment is
+// ended by the call itself, not by a later pass.
+func TestStopEndsUnpaidPassAfterItsPeriod(t *testing.T) {
+	stops := map[string]func(svc *Service, acct string) (bool, error){
+		"lock": func(svc *Service, acct string) (bool, error) {
+			return svc.LockPlanRenewal(context.Background(), acct, "pass", "terms", false)
+		},
+		"ban at period end": func(svc *Service, acct string) (bool, error) {
+			return svc.BanSubscriptions(context.Background(), acct, billing.RenewalLockModePeriodEnd, "terms")
+		},
+		"ban now": func(svc *Service, acct string) (bool, error) {
+			return svc.BanSubscriptions(context.Background(), acct, billing.RenewalLockModeNow, "terms")
+		},
+	}
+	for name, stop := range stops {
+		for _, status := range []string{"past_due", "active"} { // active: the renewal is not charged yet
+			t.Run(name+", "+status, func(t *testing.T) {
+				svc, store, fake, now := newUnlimitedTestService(t)
+				cfg := enablePassForTest(store)
+				ctx := context.Background()
+				const acct = "acct_p"
+				start, end := *now, now.Add(30*24*time.Hour)
+				if _, _, err := store.CheckAndMintPassInvoice(ctx, billing.PassInvoiceInput{
+					InvoiceID: "in_p", SubscriptionID: "sub_p", AccountID: acct, CustomerID: "cus_" + acct, Tier: billing.PassTierStandard,
+					PaymentIntentID: "pi_p", AmountCents: cfg.Tiers.Pass.PriceCents, PeriodStartMs: start.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+					Card: billing.PassCardTelemetry{Fingerprint: "fp_p"},
+				}, *now); err != nil {
+					t.Fatal(err)
+				}
+				// Stripe moves to the next period before it is paid.
+				next := end.Add(30 * 24 * time.Hour)
+				fake.addSub("sub_p", acct, "", status, 1, end, next)
+				fake.addDraftRenewal("in_p2", "sub_p", acct, cfg.Tiers.Pass.PriceCents, end, next)
+				fake.mu.Lock()
+				fake.subs["sub_p"]["latest_invoice"] = "in_p2"
+				fake.subs["sub_p"]["metadata"] = map[string]any{"account_id": acct, "malibu_product": "pass", "pass_tier": "pass"}
+				fake.mu.Unlock()
+				*now = end.Add(24 * time.Hour)
+				postStripeEvent(t, svc, *now, "evt_pd", "customer.subscription.updated", map[string]any{"id": "sub_p"})
+
+				if changed, err := stop(svc, acct); err != nil || !changed {
+					t.Fatalf("stop %v %v", changed, err)
+				}
+				if fake.subs["sub_p"]["status"] != "canceled" {
+					t.Fatalf("Stripe can still charge: %v", fake.subs["sub_p"]["status"])
+				}
+				if left, err := store.UnfinishedPlanStops(ctx, 10, *now); err != nil || len(left) != 0 {
+					t.Fatalf("unfinished %+v %v", left, err)
+				}
+				got, err := store.ListPlanNonRenewalNotices(ctx, 0, 100, *now)
+				if err != nil || (len(got) == 1) != (name != "lock" || status == "past_due") || (len(got) == 1 && got[0].EndedAtUTC != now.Format(time.RFC3339)) {
+					t.Fatalf("notices %+v %v", got, err)
+				}
+			})
 		}
 	}
 }

@@ -156,6 +156,8 @@ var knownDemandModelSpellings = []string{
 	"moonshotai/kimi-k3.1-pro",
 	"openai/gpt-6.2-astra",
 	"gpt-6.2-astra",
+	"openai/gpt-6.3-astra",
+	"gpt-6.3-astra",
 	"z-ai/glm-5.2",
 	"z-ai/glm-5.3",
 	"z-ai/glm-5.3-flashx",

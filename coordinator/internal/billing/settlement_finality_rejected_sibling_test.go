@@ -339,6 +339,15 @@ VALUES (?, ?, 1, '{}', '')`, otherHash, siblingID); err != nil {
 				t.Fatal(err)
 			}
 		}},
+		{"routed_charge_without_hold", func(t *testing.T, store *Store, _, siblingID string) {
+			// Routed hold retention may delete the hold; its charge stays.
+			seedPrepaidAccount(t, store, "acct-sibling-routed", 10_000_000)
+			at := time.Now().UTC()
+			holdRetentionClose(t, store, holdRetentionAdmit(t, store, "acct-sibling-routed", siblingID, "", at), at.Add(time.Millisecond))
+			if _, err := store.db.Exec(`DELETE FROM routed_holds WHERE request_id = ?`, siblingID); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input, store, accountID, externalID, siblingID, now := siblingSetup(t, 429)

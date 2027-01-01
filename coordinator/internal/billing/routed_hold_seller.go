@@ -180,19 +180,28 @@ func (s *Store) BindRoutedHoldSeller(ctx context.Context, in RoutedHoldSellerInp
 		if err != nil {
 			return err
 		}
-		if !found {
-			return ErrRoutedHoldNotFound
-		}
 		bound, hasBound, err := scanRoutedHoldSellerTx(ctx, conn, req.HoldID)
 		if err != nil {
 			return err
 		}
 		if hasBound {
+			// The record outlives its hold (routed hold retention deletes
+			// closed holds, never their seller record), so a repeat answers
+			// the same either way.
 			if reason := routedSellerDiff(bound, req); reason != "" {
 				return &RoutedSellerMismatchError{HoldID: req.HoldID, Reason: reason, Bound: bound, Requested: req}
 			}
 			out = bound
 			return nil
+		}
+		if !found {
+			// A charged hold that retention deleted is still charged.
+			if _, charged, err := routedChargeOwnerTx(ctx, conn, routedChargeOwnerByHoldIDSQL, req.HoldID); err != nil {
+				return err
+			} else if charged {
+				return fmt.Errorf("%w: hold %q is already charged", ErrRoutedHoldConflict, req.HoldID)
+			}
+			return ErrRoutedHoldNotFound
 		}
 		if hold.Status != "active" {
 			return fmt.Errorf("%w: hold %q is %q", ErrRoutedHoldConflict, req.HoldID, hold.Status)

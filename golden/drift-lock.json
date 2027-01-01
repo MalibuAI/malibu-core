@@ -57,7 +57,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "b419e0686679d65995f2ae5287195c7035cc020022ac7555da20679b819ff260",
+      "spec_sha256": "a7c5c9503ce2ae7a2a65e22a424c41f6e5cdc9e4134e7ca0f090db054a123569",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "dc08a155b4578d40736a06961ddd77c7ad2f4bfe95908efd23f436bc5db39f9d",
       "modeled_files": [
@@ -131,7 +131,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "e92f2e4bc59ddb5e96171e7042184e5c7edc363c7ea5b9ec6976bae9e9bbfe71",
+      "spec_sha256": "531555da29dec6132cd1613ff0424a6dab46954b145a8baed6e014419e4962d4",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -156,9 +156,11 @@
         "coordinator/internal/billing/account_card_block.go",
         "coordinator/internal/billing/renewal_locks.go",
         "coordinator/internal/billing/subscription_bans.go",
+        "coordinator/internal/billing/subscription_ban_matches.go",
         "coordinator/internal/prepaid/renewal_lock.go",
         "coordinator/internal/plansapi/plan_non_renewal.go",
         "coordinator/internal/billing/pass_nonstop.go",
+        "coordinator/internal/billing/pass_leaderboard.go",
         "coordinator/internal/billing/pass_waitlist.go",
         "coordinator/internal/billing/pass_sale.go",
         "coordinator/internal/plansapi/pass_nonstop.go",
@@ -306,7 +308,7 @@
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "2c642e3fb504993b1bf01cf86b5e7facfdb142d8930c76e6acfcf7cad49b67ca",
+      "spec_sha256": "f1ac4d4c6fb37ffb9769e3b3fb3adb777de43121d48fd309c9ef58ec2f9ea27e",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [
@@ -332,16 +334,18 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "b4be25a2a32f488a72b0f88b7c4e3d8a1baf47fd0550c6027ac9373fb98eadd6",
+      "spec_sha256": "12f08e96f51cfea35a405d84fac35eed12e2670224532beb2f718dedf4b7fc12",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "606a45a1ce9b527d6de189da85df4bddfe7bf6641f10821750a65af3dba8643e",
       "modeled_files": [
         "coordinator/internal/billing/plans.go",
         "coordinator/internal/billing/renewal_locks.go",
         "coordinator/internal/billing/subscription_bans.go",
+        "coordinator/internal/billing/subscription_ban_matches.go",
         "coordinator/internal/prepaid/renewal_lock.go",
         "coordinator/internal/plansapi/plan_non_renewal.go",
         "coordinator/internal/billing/pass_nonstop.go",
+        "coordinator/internal/billing/pass_leaderboard.go",
         "coordinator/internal/billing/pass_waitlist.go",
         "coordinator/internal/billing/pass_sale.go",
         "coordinator/internal/plansapi/pass_nonstop.go",

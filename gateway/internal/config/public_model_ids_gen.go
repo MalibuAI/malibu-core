@@ -76,6 +76,7 @@ var catalogKeyToPublicID = map[string]string{
 	"gpt-6.1-sol":                                              "gpt-6.1-sol",
 	"gpt-6.2-astra":                                            "gpt-6.2-astra",
 	"gpt-6.2-sol":                                              "gpt-6.2-sol",
+	"gpt-6.3-astra":                                            "gpt-6.3-astra",
 	"hygaard/sage-s2.1-flash-oq4e-mtp":                         "sage-s2.1-flash",
 	"liquidai/lfm3-1.7b":                                       "lfm3-1.7b",
 	"meta-llama/llama-3.1-8b-instruct":                         "llama-3.1-8b-instruct",

@@ -18,7 +18,7 @@ func TestRenderPlanNonRenewal(t *testing.T) {
 		"pass":      {"Your Malibu Pass will not renew", "Your Malibu Pass ends on January 28, 2027, 15:04 UTC and will not renew."},
 		"pass_plus": {"Your Malibu Pass Plus will not renew", "Your Malibu Pass Plus ends on January 28, 2027, 15:04 UTC and will not renew."},
 	} {
-		subject, h, txt, ok := RenderPlanNonRenewal(tier, end, false, false)
+		subject, h, txt, ok := RenderPlanNonRenewal(tier, end, false, false, false)
 		if !ok || subject != want[0] {
 			t.Fatalf("%s: %v %q", tier, ok, subject)
 		}
@@ -28,11 +28,11 @@ func TestRenderPlanNonRenewal(t *testing.T) {
 			}
 		}
 	}
-	if _, _, _, ok := RenderPlanNonRenewal("other", end, false, false); ok {
+	if _, _, _, ok := RenderPlanNonRenewal("other", end, false, false, false); ok {
 		t.Fatal("unknown plan rendered")
 	}
-	if _, _, _, ok := RenderPlanNonRenewal("pass", end, true, false); ok {
-		t.Fatal("told an account without a ban that it can start no subscription")
+	if _, _, _, ok := RenderPlanNonRenewal("pass", end, true, false, false); ok {
+		t.Fatal("an ended plan that can be bought again has no text")
 	}
 }
 
@@ -48,15 +48,19 @@ func TestPlanNonRenewalWording(t *testing.T) {
 		notRenewed := names[1] + " ends on January 28, 2027, 15:04 UTC and will not renew.\n\nWe have decided not to renew this plan. It keeps working until that date, and you will not be charged for it again. You do not need to do anything.\n\n"
 		const payg = "After that date you can still use Malibu with pay as you go."
 		ended := "We ended y" + strings.TrimPrefix(names[1], "Y") + " on January 28, 2027, 15:04 UTC.\n\nYou will not be charged for it again, and new subscriptions are not available for your account.\n\nYou can still use Malibu with pay as you go. To ask us to review this decision, reply to this email."
+		endedUnpaid := names[1] + " ended on January 28, 2027, 15:04 UTC.\n\nWe have decided not to renew this plan. Its last payment did not go through, so it ended right away. You will not be charged for it again, and you cannot buy this plan again.\n\nYou can still use Malibu with pay as you go. To ask us to review this decision, reply to this email."
 		for name, tc := range map[string]struct {
-			ended, banned bool
-			subject, text string
+			ended, banned, noRebuy bool
+			subject, text          string
 		}{
-			"no ban": {false, false, names[0] + " will not renew", notRenewed + payg},
-			"ban":    {false, true, names[0] + " will not renew", notRenewed + "New subscriptions are not available for your account. " + payg},
-			"ended":  {true, true, names[0] + " has ended", ended},
+			"automatic or older coordinator": {false, false, false, names[0] + " will not renew", notRenewed + payg},
+			"operator, no ban":               {false, false, true, names[0] + " will not renew", notRenewed + "You cannot buy this plan again. " + payg},
+			"operator, ban":                  {false, true, true, names[0] + " will not renew", notRenewed + "New subscriptions are not available for your account. " + payg},
+			"ban":                            {false, true, false, names[0] + " will not renew", notRenewed + "New subscriptions are not available for your account. " + payg},
+			"ended, ban":                     {true, true, true, names[0] + " has ended", ended},
+			"ended, no ban":                  {true, false, true, names[0] + " has ended", endedUnpaid},
 		} {
-			subject, h, txt, ok := RenderPlanNonRenewal(tier, at, tc.ended, tc.banned)
+			subject, h, txt, ok := RenderPlanNonRenewal(tier, at, tc.ended, tc.banned, tc.noRebuy)
 			if !ok || subject != tc.subject || txt != tc.text+link {
 				t.Fatalf("%s, %s: %q\n%s", tier, name, subject, txt)
 			}
@@ -83,6 +87,10 @@ func TestPlanNonRenewalRunner(t *testing.T) {
 	notices[4].Mode, notices[4].PeriodEndUTC, notices[4].EndedAtUTC = planEndedMode, "", "2026-12-31T00:10:00.5Z" // after the lock
 	notices[4].Banned = true
 	notices[5].Banned = true
+	notices[6].Source = "operator"
+	notices[7].Mode, notices[7].EndedAtUTC, notices[7].Source = planEndedMode, "2026-12-30T11:00:03Z", "operator"
+	notices[8].Mode, notices[8].EndedAtUTC = planEndedMode, "2026-12-30T11:00:03Z" // older coordinator
+	notices[9].Source = "automatic"
 	var cursors []int64
 	fetch := func(_ context.Context, afterID int64, limit int) ([]PlanNonRenewalNotice, error) {
 		if limit > 1 { // not the check right before a send
@@ -107,9 +115,9 @@ func TestPlanNonRenewalRunner(t *testing.T) {
 	}
 	// Notices that keep failing do not hold up the later ones: the next pass
 	// goes on after them, and the one after it starts at the first again.
-	for _, want := range []int64{6, 9, 0} {
+	for _, want := range []int64{6, 10, 0} {
 		cursors = nil
-		if want == 9 {
+		if want == 10 {
 			snd.err = nil
 		}
 		if _, err := r.RunOnce(context.Background()); err != nil || cursors[0] != want {
@@ -119,7 +127,7 @@ func TestPlanNonRenewalRunner(t *testing.T) {
 	st.rows = map[string]string{}
 	snd.err, snd.msgs, cursors = nil, nil, nil
 	res, err := r.RunOnce(context.Background())
-	if err != nil || res.Sent != 100 || res.SkippedIneligible != 3 || len(cursors) != 2 || cursors[1] != 100 {
+	if err != nil || res.Sent != 99 || res.SkippedIneligible != 4 || len(cursors) != 2 || cursors[1] != 100 {
 		t.Fatalf("run %+v cursors=%v err=%v", res, cursors, err)
 	}
 	m := snd.msgs[0]
@@ -133,10 +141,19 @@ func TestPlanNonRenewalRunner(t *testing.T) {
 	if strings.Contains(m.Text, noNewPlans) || !strings.Contains(snd.msgs[2].Text, noNewPlans) {
 		t.Fatalf("ban sentence:\n%s\n%s", m.Text, snd.msgs[2].Text)
 	}
+	const noRebuy = "You cannot buy this plan again. "
+	for i, want := range map[int]bool{0: false, 2: false, 3: true, 5: false} {
+		if strings.Contains(snd.msgs[i].Text, noRebuy) != want {
+			t.Fatalf("message %d:\n%s", i, snd.msgs[i].Text)
+		}
+	}
+	if got := snd.msgs[4]; got.Subject != "Your Malibu Pass has ended" || !strings.Contains(got.Text, "Its last payment did not go through") {
+		t.Fatalf("unpaid message %+v", got)
+	}
 	if st.rows["nonrenewal:103|"+storage.EmailTemplatePlanNonRenewal] != storage.EmailStatusSent {
 		t.Fatal("last notice of the second page not sent")
 	}
-	if res, err := r.RunOnce(context.Background()); err != nil || res.Sent != 0 || res.AlreadyClaimed != 100 {
+	if res, err := r.RunOnce(context.Background()); err != nil || res.Sent != 0 || res.AlreadyClaimed != 99 {
 		t.Fatalf("repeat %+v %v", res, err)
 	}
 }
@@ -150,6 +167,8 @@ func TestPlanNonRenewalNoticeCheckedBeforeSend(t *testing.T) {
 	ended := PlanNonRenewalNotice{ID: 7, AccountID: "acct_1", Tier: "pass", Mode: planEndedMode, EndedAtUTC: "2026-12-31T11:00:00Z", LockedAtUTC: "2026-12-31T11:00:00Z", Banned: true}
 	lifted := ended
 	lifted.Banned = false
+	sourceChanged := ended
+	sourceChanged.Source = "automatic"
 	other := ended
 	other.ID = 8
 	for name, tc := range map[string]struct {
@@ -159,6 +178,7 @@ func TestPlanNonRenewalNoticeCheckedBeforeSend(t *testing.T) {
 	}{
 		"unchanged":          {[]PlanNonRenewalNotice{ended}, nil, 1},
 		"ban lifted":         {[]PlanNonRenewalNotice{lifted}, nil, 0},
+		"source changed":     {[]PlanNonRenewalNotice{sourceChanged}, nil, 0},
 		"gone":               {nil, nil, 0},
 		"gone, others after": {[]PlanNonRenewalNotice{other}, nil, 0},
 		"cannot be read":     {nil, errors.New("unavailable"), 0},

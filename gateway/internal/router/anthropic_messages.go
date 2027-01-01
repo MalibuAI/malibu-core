@@ -84,9 +84,14 @@ type anthropicMessagesAdapter struct {
 	// reasoning_content is returned as thinking blocks (else dropped).
 	thinkingRequested       bool
 	adaptiveEffortDefaulted bool
-	thinkingOpen            bool
-	thinkingSignature       string
-	emittedContentBlock     bool
+	// thinkingAdaptive is true when the request sent thinking.type=adaptive,
+	// with or without output_config.effort. Claude Code always sends adaptive
+	// thinking plus an explicit effort, so a model-id alias suffix must still
+	// win over that effort instead of returning a conflict.
+	thinkingAdaptive    bool
+	thinkingOpen        bool
+	thinkingSignature   string
+	emittedContentBlock bool
 	// structuredThinkingAllowed: signatures and redacted/encrypted reasoning
 	// may be surfaced. Off by default (fleet/coordinator providers); set only
 	// by the routed lane when the serving upstream is a Claude model.
@@ -777,6 +782,7 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 		return nil, err
 	}
 	a.adaptiveEffortDefaulted = anthropicIsAdaptiveWithoutExplicitEffort(req.Thinking, raw)
+	a.thinkingAdaptive = anthropicThinkingIsAdaptive(req.Thinking)
 	if len(req.Tools) > 0 {
 		tools, err := anthropicToolsToChatTools(req.Tools)
 		if err != nil {
@@ -963,6 +969,19 @@ func anthropicApplyOutputConfig(raw map[string]json.RawMessage, chat map[string]
 		chat["response_format"] = selectedRF
 	}
 	return nil
+}
+
+func anthropicThinkingIsAdaptive(rawThinking json.RawMessage) bool {
+	if len(bytes.TrimSpace(rawThinking)) == 0 || anthropicRawIsNull(rawThinking) {
+		return false
+	}
+	var t struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(rawThinking, &t); err != nil {
+		return false
+	}
+	return t.Type == "adaptive"
 }
 
 func anthropicIsAdaptiveWithoutExplicitEffort(rawThinking json.RawMessage, raw map[string]json.RawMessage) bool {

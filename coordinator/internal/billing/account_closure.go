@@ -439,6 +439,10 @@ func (s *Store) EraseClosedAccount(ctx context.Context, accountID string, now ti
 			if err := markClosedProviderOwnerTx(ctx, conn, accountID); err != nil {
 				return err
 			}
+			// A subscription ban outlives the account.
+			if err := refreshBanCardsTx(ctx, conn, accountID, now.UTC().Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
 			if err := recordClosedSelfDealingTx(ctx, conn, accountID); err != nil {
 				return err
 			}
@@ -479,6 +483,27 @@ UPDATE account_closures SET owned_provider = 1
         UNION SELECT github_user_id FROM allowance_grants WHERE account_id = ?1))`, accountID)
 }
 
+// closureChargeSellersSQL finds the sellers paid from the account's routed
+// charges; closureRoutedSellersSQL adds those bound to its routed holds (open
+// or closed) and, through the charge, to a closed hold that routed hold
+// retention deleted (its seller record stays).
+const (
+	closureChargeSellersSQL = `
+SELECT DISTINCT se.seller_account_id
+  FROM routed_billing_charges rbc
+  JOIN seller_earnings se ON se.charge_id = rbc.charge_id
+ WHERE rbc.account_id = ?1`
+	closureRoutedSellersSQL = closureChargeSellersSQL + `
+UNION SELECT DISTINCT rhs.seller_account_id
+  FROM routed_holds rh
+  JOIN routed_hold_sellers rhs ON rhs.hold_id = rh.hold_id
+ WHERE rh.account_id = ?1 AND rhs.seller_account_id <> ''
+UNION SELECT DISTINCT rhs.seller_account_id
+  FROM routed_billing_charges rbc
+  JOIN routed_hold_sellers rhs ON rhs.hold_id = rbc.hold_id
+ WHERE rbc.account_id = ?1 AND rhs.seller_account_id <> ''`
+)
+
 // recordClosedSelfDealingTx records, before the links that show it go, which
 // sellers and partners the account belongs with. Their payouts compare the
 // links again each time, and would otherwise be allowed after the erasure. It
@@ -487,11 +512,7 @@ func recordClosedSelfDealingTx(ctx context.Context, conn *sql.Conn, accountID st
 	record := func(role, payee string) error {
 		return txExec(ctx, conn, "record self-dealing", `INSERT OR IGNORE INTO account_closure_self_dealing (role, payee_account_id, closed_account_id) VALUES (?, ?, ?)`, role, payee, accountID)
 	}
-	sellerQuery := `
-SELECT DISTINCT se.seller_account_id
-  FROM routed_billing_charges rbc
-  JOIN seller_earnings se ON se.charge_id = rbc.charge_id
- WHERE rbc.account_id = ?1`
+	sellerQuery := closureChargeSellersSQL
 	hasHolds, err := tableExistsTx(ctx, conn, "routed_holds")
 	if err != nil {
 		return err
@@ -501,11 +522,7 @@ SELECT DISTINCT se.seller_account_id
 		return err
 	}
 	if hasHolds && hasHoldSellers {
-		sellerQuery += `
-UNION SELECT DISTINCT rhs.seller_account_id
-  FROM routed_holds rh
-  JOIN routed_hold_sellers rhs ON rhs.hold_id = rh.hold_id
- WHERE rh.account_id = ?1 AND rhs.seller_account_id <> ''`
+		sellerQuery = closureRoutedSellersSQL
 	}
 	sellers, err := closurePayeesTx(ctx, conn, sellerQuery, accountID)
 	if err != nil {

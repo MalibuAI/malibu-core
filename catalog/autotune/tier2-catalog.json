@@ -1,7 +1,7 @@
 {
-  "catalog_id": "macprovider-tier2-model-catalog-2026-12-04-venice-uncensored-24b-v1",
-  "expires_at": "2027-01-01T00:00:00Z",
-  "issued_at": "2026-12-04T16:29:00Z",
+  "catalog_id": "macprovider-tier2-model-catalog-2027-01-01-renewal-v1",
+  "expires_at": "2028-01-01T00:00:00Z",
+  "issued_at": "2027-01-01T00:32:44Z",
   "models": [
     {
       "artifact_kind": "mlx_weight_file",
@@ -322,7 +322,7 @@
   "signature": {
     "alg": "Ed25519",
     "key_id": "catalog-key-2026q2",
-    "sig": "WeWQKogIzrtJew-uYc-scOGr_1-j6a9RXVoRrJXKqDg89-Z55L_EgpvggMwLRagZOZZpz5FkUxZFRzqkFo0cDQ"
+    "sig": "3F066rwpESFxjcbENQJK1B5VTuWRV3fzA2czmzicwtL6Icg4eXtxqX-JuxRz9X825iMPehvrk9q9vFAzFHgvCw"
   },
   "version": 1
 }

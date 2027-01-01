@@ -276,6 +276,30 @@ describe("malibu connect options", () => {
     assert.equal(read(join(h2, ".claude", "settings.json")), "{ // comment\n}");
   });
 
+  for (const [harness, file, body] of [
+    ["claude-code", ".claude/settings.json", '{ "theme": "dark" }\n'],
+    ["opencode", ".config/opencode/opencode.json", '{ "theme": "dark" }\n'],
+    ["codex", ".codex/config.toml", 'approval_policy = "never"\n'],
+    ["hermes", ".hermes/config.yaml", "model:\n  provider: other\n"],
+  ] as const) {
+    it(`${harness}: a config with a UTF-8 byte order mark gives the same result as one without, and is restored`, async () => {
+      const results: string[] = [];
+      for (const original of [body, `\uFEFF${body}`]) {
+        const { home, env } = setup();
+        const path = join(home, file);
+        put(path, original);
+        for (let run = 0; run < 2; run += 1) {
+          const { code, io } = await connect(env, [harness]);
+          assert.equal(code, 0, io.text());
+          results.push(read(path).replaceAll(JSON.stringify(home).slice(1, -1), "<home>").replaceAll(home, "<home>"));
+        }
+        assert.equal((await disconnect(env, harness)).code, 0);
+        assert.equal(read(path), original);
+      }
+      assert.equal(new Set(results).size, 1);
+    });
+  }
+
   it("refuses to clobber a hand-written [model_providers.malibu] in codex", async () => {
     const { home, env } = setup();
     const t = '[model_providers.malibu]\nname = "mine"\n';

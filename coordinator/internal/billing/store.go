@@ -46,6 +46,8 @@ type Store struct {
 	passNonstopDone atomic.Int64
 	// passLines holds the Pass waitlist's order for a few seconds.
 	passLines passLineCache
+	// passBoardCached holds the Pass waitlist's leaderboard for a few seconds.
+	passBoardCached passBoardCache
 	// freeAccessCfg is free_access config; nil means the defaults (off).
 	freeAccessCfg atomic.Pointer[config.FreeAccessConfig]
 	// freeAccessCapLoggedDay is the UTC day whose global free cap exhaustion
@@ -844,6 +846,9 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	}
 	// After every ledger and prepaid table exists in its final form.
 	if err := s.ensureCardFundedCreditTriggers(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureSubscriptionBanMatchTables(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureSelfDealingLookupIndexes(ctx); err != nil {

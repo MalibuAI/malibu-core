@@ -163,10 +163,10 @@ func TestPGStoreLiveMigrationUpgradeConcurrencyAndRollback(t *testing.T) {
 	if up, e := pg.RecordRoutedExecution(ctx, mkRec("rm2", "hm2", m2H, m2A, "prepaid", "bm2", 100_000, 15_000_000, wCh, wTx, t2), mkLedAt(m2H, "rm2", t2.Truncate(24*time.Hour)), 0, 0, t2); e != nil || !up.UpgradedFromTelemetry || up.MinerCommitSeq <= wSeq {
 		t.Fatalf("m2u=%+v/%v", up, e)
 	}
-	if pc, e := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xc2", "0xt2"), "", m2H, m2A, FundingBridgeTelemetry, "", 0, 15_000_000, "0xc2", "0xt2", now), nil, 0, 0, now); e != nil || !pc.DailyTelemetryCapped {
+	if pc, e := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xc8", "0xt8"), "", m2H, m2A, FundingBridgeTelemetry, "", 0, 15_000_000, "0xc8", "0xt8", now), nil, 0, 0, now); e != nil || !pc.DailyTelemetryCapped {
 		t.Fatalf("pc=%+v/%v", pc, e)
 	}
-	if d2, e := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xc3", "0xt3"), "", m2H, m2A, FundingBridgeTelemetry, "", 0, 15_000_000, "0xc3", "0xt3", t2), nil, 0, 0, t2); e != nil || d2.DailyTelemetryCapped {
+	if d2, e := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0xc9", "0xt9"), "", m2H, m2A, FundingBridgeTelemetry, "", 0, 15_000_000, "0xc9", "0xt9", t2), nil, 0, 0, t2); e != nil || d2.DailyTelemetryCapped {
 		t.Fatalf("d2=%+v/%v", d2, e)
 	}
 	if _, err := pg.RecordRoutedExecution(ctx, mkRec(DeterministicBridgeTelemetryID("0x2p", "0xt2p"), "", pH, mA, FundingBridgeTelemetry, "", 0, 40, "0x2p", "0xt2p", now), nil, 0, 0, now); err != nil {

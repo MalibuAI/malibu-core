@@ -225,17 +225,18 @@ type PassCardTelemetry struct {
 
 // PassInvoiceInput describes a paid Pass subscription invoice.
 type PassInvoiceInput struct {
-	InvoiceID       string
-	SubscriptionID  string
-	AccountID       string
-	CustomerID      string
-	Tier            string
-	PaymentIntentID string
-	AmountCents     int64
-	PeriodStartMs   int64
-	PeriodEndMs     int64
-	Card            PassCardTelemetry
-	InviteCodeHash  string
+	InvoiceID               string
+	SubscriptionID          string
+	AccountID               string
+	CustomerID              string
+	Tier                    string
+	PaymentIntentID         string
+	AmountCents             int64
+	PeriodStartMs           int64
+	PeriodEndMs             int64
+	Card                    PassCardTelemetry
+	InviteCodeHash          string
+	SubEndedBeforePeriodEnd bool
 }
 
 // PassSubscriptionRow represents a stored pass_subscriptions record.
@@ -278,8 +279,10 @@ type PassPlanCatalogEntry struct {
 	WaitlistEnabled bool   `json:"waitlist_enabled"`
 	// WaitlistLine means that the waitlist is a line in which inviting friends
 	// moves people up.
-	WaitlistLine bool                  `json:"waitlist_line"`
-	Tiers        []PassPlanCatalogTier `json:"tiers"`
+	WaitlistLine bool `json:"waitlist_line"`
+	// Leaderboard is set while the waitlist is a line, unless it is turned off.
+	Leaderboard *PassLeaderboard      `json:"leaderboard,omitempty"`
+	Tiers       []PassPlanCatalogTier `json:"tiers"`
 }
 
 // PassStatus is an authenticated account's Pass status and usage summary.
@@ -746,6 +749,9 @@ func (s *Store) PassPlanCatalogEntry(ctx context.Context, now time.Time) (PassPl
 			SoldOut:         seatsLeft == 0,
 			Sale:            sale,
 		})
+	}
+	if b := s.passBoard(ctx, utcNow(now)); b != nil {
+		entry.Leaderboard = &b.public
 	}
 	return entry, nil
 }
@@ -1310,7 +1316,28 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 			return ErrStripeCustomerMismatch
 		}
 		// Never resurrect a revoked or canceled subscription on delayed invoice.paid.
-		if isExisting && (existingStatus == "revoked" || existingStatus == "canceled") {
+		if isExisting && (existingStatus == "revoked" || existingStatus == "canceled" || in.SubEndedBeforePeriodEnd) {
+			if existingStatus != "revoked" {
+				if err := subscriptionStoppedQ(ctx, conn, in.AccountID, RenewalLockPlanPass, in.SubscriptionID); err != nil {
+					return err
+				}
+				if in.SubEndedBeforePeriodEnd {
+					banned, err := subscriptionsBannedQ(ctx, conn, in.AccountID)
+					if err != nil {
+						return err
+					}
+					if banned {
+						return ErrSubscriptionsUnavailable
+					}
+					locked, err := planLockedQ(ctx, conn, in.AccountID, RenewalLockPlanPass, in.SubscriptionID)
+					if err != nil {
+						return err
+					}
+					if locked {
+						return ErrPlanNotRenewed
+					}
+				}
+			}
 			return ErrPassSubscriptionExpired
 		}
 		// Enforce exact configured tier price on initial subscription creation only
@@ -1655,7 +1682,8 @@ SELECT stripe_subscription_id, account_id, refund_cents, banned_card
 		}
 		if _, err := conn.ExecContext(ctx, `
 UPDATE pass_subscriptions
-   SET status = 'revoked', cancel_at_period_end = 0, canceled_at_ms = ?, updated_at_utc = ?
+   SET canceled_at_ms = CASE WHEN status IN ('canceled','revoked') AND canceled_at_ms > 0 THEN canceled_at_ms ELSE ? END, -- a refund keeps the time the plan ended
+       status = 'revoked', cancel_at_period_end = 0, updated_at_utc = ?
  WHERE stripe_subscription_id = ?`, now.UnixMilli(), stamp, subID); err != nil {
 			return fmt.Errorf("pass: revoke update: %w", err)
 		}
@@ -1729,22 +1757,24 @@ SELECT payment_intent_id FROM pass_subscription_invoices
 	return pi, err
 }
 
-// LookupPassInvoiceByPaymentIntent returns the subscription/account for a payment intent.
-func (s *Store) LookupPassInvoiceByPaymentIntent(ctx context.Context, pi string) (accountID, subID string, found bool, err error) {
+// LookupPassInvoiceByPaymentIntent returns the subscription/account for a payment intent
+// and whether that invoice granted Pass access (preferring a granted row if multiple exist).
+func (s *Store) LookupPassInvoiceByPaymentIntent(ctx context.Context, pi string) (accountID, subID string, granted, found bool, err error) {
 	pi = unlimTrim(pi)
 	if pi == "" {
-		return "", "", false, nil
+		return "", "", false, false, nil
 	}
+	var grantedInt int
 	err = s.db.QueryRowContext(ctx, `
-SELECT account_id, stripe_subscription_id FROM pass_subscription_invoices
- WHERE payment_intent_id = ? LIMIT 1`, pi).Scan(&accountID, &subID)
+SELECT account_id, stripe_subscription_id, granted FROM pass_subscription_invoices
+ WHERE payment_intent_id = ? ORDER BY granted DESC, rowid DESC LIMIT 1`, pi).Scan(&accountID, &subID, &grantedInt)
 	if unlimNoRows(err) {
-		return "", "", false, nil
+		return "", "", false, false, nil
 	}
 	if err != nil {
-		return "", "", false, fmt.Errorf("pass: invoice by pi: %w", err)
+		return "", "", false, false, fmt.Errorf("pass: invoice by pi: %w", err)
 	}
-	return accountID, subID, true, nil
+	return accountID, subID, grantedInt == 1, true, nil
 }
 
 // UnlistedPassCards returns card fingerprints waiting to be added to the Radar

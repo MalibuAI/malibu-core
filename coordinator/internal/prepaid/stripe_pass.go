@@ -195,7 +195,7 @@ var (
 var _ PassCardStore = (*billing.Store)(nil)
 
 type PassCardStore interface {
-	PlanRenewalAllowed(ctx context.Context, accountID, plan, subID string) error
+	PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error)
 	PassPlanConfig() config.PassPlanConfig
 	PassCheckoutPrecheck(ctx context.Context, accountID, tier, inviteCodeHash string, now time.Time) (billing.PassCheckoutCheck, error)
 	GetPassSubscriptionByAccount(ctx context.Context, accountID string, now time.Time) (billing.PassSubscriptionRow, bool, error)
@@ -205,7 +205,7 @@ type PassCardStore interface {
 	SetPassSubscriptionStatus(ctx context.Context, subID, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, canceledAtMs int64, now time.Time) (releasedFPs []string, err error)
 	RevokePassSubscription(ctx context.Context, in billing.PassRevokeInput, now time.Time) (billing.PassRevokeResult, error)
 	LookupPassInvoicePaymentIntent(ctx context.Context, subID string) (string, error)
-	LookupPassInvoiceByPaymentIntent(ctx context.Context, pi string) (accountID, subID string, found bool, err error)
+	LookupPassInvoiceByPaymentIntent(ctx context.Context, pi string) (accountID, subID string, granted, found bool, err error)
 	FreezeAccountOnPassDispute(ctx context.Context, accountID, customerID string) error
 	ReservePassInviteCode(ctx context.Context, codeHash, accountID string, ttl time.Duration, now time.Time) error
 	ReleasePassInviteCode(ctx context.Context, codeHash, accountID string) error
@@ -466,7 +466,9 @@ func (s *Service) CancelPass(ctx context.Context, accountID string) error {
 
 // SetPassCancelAtPeriodEnd sets cancel_at_period_end on a Pass Stripe
 // subscription and mirrors the updated status into the ledger (best-effort,
-// idempotent). It never revokes the subscription or alters credits.
+// idempotent). When cancel is true it serializes with stopPass and re-checks
+// that a renewal lock or ban is still active before calling Stripe. It never
+// revokes the subscription or alters credits.
 func (s *Service) SetPassCancelAtPeriodEnd(ctx context.Context, subID string, cancel bool) error {
 	ps, _, ok := s.passCard()
 	if !ok {
@@ -475,6 +477,23 @@ func (s *Service) SetPassCancelAtPeriodEnd(ctx context.Context, subID string, ca
 	subID = strings.TrimSpace(subID)
 	if subID == "" {
 		return ErrPassNoSubscription
+	}
+	if cancel {
+		sub, found, err := ps.GetPassSubscriptionByID(ctx, subID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrPassNoSubscription
+		}
+		v, _ := s.passStopLocks.LoadOrStore(sub.AccountID, &sync.Mutex{})
+		mu := v.(*sync.Mutex)
+		mu.Lock()
+		defer mu.Unlock()
+		stopped, err := ps.PlanStopped(ctx, sub.AccountID, billing.RenewalLockPlanPass, subID)
+		if err != nil || !stopped {
+			return err
+		}
 	}
 	st, err := s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, subID, cancel)
 	if err != nil {
@@ -732,7 +751,41 @@ func (s *Service) handlePassInvoicePaid(ctx context.Context, eventID, invoiceID 
 	if rejectReason != "" {
 		return s.rejectPassInvoice(ctx, ps, eventID, rejectReason, in, st, !inv.chargeReversed(), true)
 	}
-	granted, replay, err := ps.CheckAndMintPassInvoice(ctx, in, now)
+	if err := s.noteSubscriptionCard(ctx, in.AccountID, in.Card.Fingerprint); err != nil {
+		return unlimitedFail(err)
+	}
+	v, _ := s.passStopLocks.LoadOrStore(accountID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	var (
+		granted, replay bool
+		mintErr         error
+	)
+	func() {
+		defer mu.Unlock()
+		stopped, rErr := ps.PlanStopped(ctx, accountID, billing.RenewalLockPlanPass, st.ID)
+		if rErr != nil {
+			mintErr = rErr
+			return
+		}
+		if stopped {
+			// Re-read Stripe under the account stop lock so a payment racing a stop
+			// that canceled the subscription before updating the ledger is refunded
+			// rather than granted and immediately wiped to canceled.
+			fresh, fErr := s.stripeClient.RetrieveSubscription(ctx, inv.Subscription)
+			if fErr != nil {
+				s.cfg.Logger.Warn().Err(fErr).Str("event_id", eventID).Str("subscription_id", inv.Subscription).Msg("pass webhook: re-retrieve subscription failed")
+				mintErr = fmt.Errorf("%w: retrieve pass subscription: %w", ErrStripeUpstream, fErr)
+				return
+			}
+			st = fresh
+			if !stripeSubscriptionLive(st.Status) && in.PeriodEndMs > 0 && st.canceledAtMs() > 0 && st.canceledAtMs() < in.PeriodEndMs {
+				in.SubEndedBeforePeriodEnd = true
+			}
+		}
+		granted, replay, mintErr = ps.CheckAndMintPassInvoice(ctx, in, now)
+	}()
+	err = mintErr
 	if err != nil {
 		_, _, refused := billing.PlanRefusal(err)
 		if refused || errors.Is(err, billing.ErrPassCardMissing) || errors.Is(err, billing.ErrPassCardInUse) ||
@@ -824,24 +877,39 @@ func (s *Service) handlePassSubscriptionEvent(ctx context.Context, eventID, subI
 		return unlimitedEventResult{}
 	}
 	// If the subscription is revoked in the ledger but still live at Stripe, force cancel.
+	alreadyRevoked := false
 	if row, found, lErr := ps.GetPassSubscriptionByID(ctx, st.ID); lErr != nil {
 		return unlimitedFail(lErr)
-	} else if found && row.Status == "revoked" && stripeSubscriptionLive(st.Status) {
-		if _, cErr := s.stripeClient.CancelSubscriptionNow(ctx, st.ID); cErr != nil {
-			var apiErr *stripeAPIError
-			if !errors.As(cErr, &apiErr) || apiErr.HTTPStatus != http.StatusNotFound {
-				return unlimitedFail(cErr)
+	} else if found && row.AccountID != accountID {
+		return unlimitedFail(billing.ErrStripeCustomerMismatch)
+	} else if found && row.Status == "revoked" {
+		alreadyRevoked = true
+		if stripeSubscriptionLive(st.Status) {
+			if _, cErr := s.stripeClient.CancelSubscriptionNow(ctx, st.ID); cErr != nil {
+				var apiErr *stripeAPIError
+				if !errors.As(cErr, &apiErr) || apiErr.HTTPStatus != http.StatusNotFound {
+					return unlimitedFail(cErr)
+				}
+			}
+			st.Status = "canceled"
+		}
+	}
+	v, _ := s.passStopLocks.LoadOrStore(accountID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	var releasedFPs []string
+	var syncErr error
+	func() {
+		defer mu.Unlock()
+		if !alreadyRevoked {
+			if st, syncErr = s.reapplyRenewalLock(ctx, ps, st, accountID, billing.RenewalLockPlanPass); syncErr != nil {
+				return
 			}
 		}
-		_ = s.voidOpenUnlimitedInvoices(ctx, st.ID)
-		st.Status = "canceled"
-	}
-	if st, _, err = s.reapplyRenewalLock(ctx, ps, st, accountID, billing.RenewalLockPlanPass); err != nil {
-		return unlimitedFail(err)
-	}
-	releasedFPs, err := ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), st.canceledAtMs(), s.now().UTC())
-	if err != nil {
-		return unlimitedFail(err)
+		releasedFPs, syncErr = ps.SetPassSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, stripeSecToMs(st.CurrentPeriodStart), stripeSecToMs(st.CurrentPeriodEnd), st.canceledAtMs(), s.now().UTC())
+	}()
+	if syncErr != nil {
+		return unlimitedFail(syncErr)
 	}
 	// Cleanly canceled/expired in good standing: remove all released cards from
 	// active Radar list ONLY (never banned list).
@@ -849,6 +917,15 @@ func (s *Service) handlePassSubscriptionEvent(ctx context.Context, eventID, subI
 	for _, fp := range releasedFPs {
 		if fp != "" {
 			s.removePassCardFromActiveRadarAsync(activeListID, fp)
+		}
+	}
+	// As for Unlimited: no service follows an ended subscription, so its open
+	// invoices are voided however it ended. A failure worth retrying makes
+	// Stripe deliver the event again.
+	if !stripeSubscriptionLive(st.Status) {
+		if err := s.voidOpenUnlimitedInvoices(ctx, st.ID); err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("pass webhook: void open invoices of ended subscription failed")
+			return unlimitedFail(err)
 		}
 	}
 	return unlimitedEventResult{handled: true, product: stripePassProduct}
@@ -859,12 +936,17 @@ func (s *Service) handlePassRefundOrDispute(ctx context.Context, eventID, eventT
 	if !ok {
 		return unlimitedEventResult{}
 	}
-	acctID, subID, found, err := ps.LookupPassInvoiceByPaymentIntent(ctx, pi)
+	acctID, subID, granted, found, err := ps.LookupPassInvoiceByPaymentIntent(ctx, pi)
 	if err != nil {
 		return unlimitedFail(err)
 	}
 	if !found {
 		return unlimitedEventResult{}
+	}
+	// A refund of a payment that never granted access (e.g., a rejected late
+	// payment) must not revoke a canceled subscription or overwrite its status.
+	if disputeID == "" && !granted {
+		return unlimitedEventResult{handled: true, product: stripePassProduct}
 	}
 	reason := "stripe_refund"
 	banCard := false

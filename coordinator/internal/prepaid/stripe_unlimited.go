@@ -64,6 +64,7 @@ var _ UnlimitedCardStore = (*billing.Store)(nil)
 
 type UnlimitedCardStore interface {
 	PlanRenewalAllowed(ctx context.Context, accountID, plan, subID string) error
+	PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error)
 	UnlimitedCheckoutPrecheck(ctx context.Context, accountID, mode string, seats int, now time.Time) (billing.UnlimitedCheckoutCheck, error)
 	GetUnlimitedCardSubscription(ctx context.Context, accountID string) (billing.UnlimitedCardSubscription, bool, error)
 	GetUnlimitedSubscriptionByID(ctx context.Context, sub string) (billing.UnlimitedCardSubscription, bool, error)
@@ -584,21 +585,35 @@ func (s *Service) cancelUnlimitedRenewal(ctx context.Context, accountID, op stri
 	if err != nil {
 		return fmt.Errorf("%w: retrieve subscription: %v", ErrStripeUpstream, err)
 	}
-	if unlimitedCancelNowStatus(st.Status) || !stripeSubscriptionLive(st.Status) {
-		return s.cancelUnlimitedNow(ctx, us, st, accountID, op)
+	if !stripeSubscriptionLive(st.Status) {
+		return s.cancelUnlimitedNow(ctx, us, st, accountID, op, true, stillStopped)
 	}
-	if unpaid, err := s.unlimitedCurrentPeriodUnpaid(ctx, st); err != nil {
+	if unpaid, err := s.renewalUnpaid(ctx, st); err != nil {
 		return err
 	} else if unpaid {
-		return s.cancelUnlimitedNow(ctx, us, st, accountID, op)
+		return s.cancelUnlimitedNow(ctx, us, st, accountID, op, true, stillStopped)
 	}
-	st, err = s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, sub.StripeSubscriptionID, true)
-	if err != nil {
-		return fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err)
+	if stillStopped != nil {
+		ok, err := stillStopped(ctx, sub.StripeSubscriptionID)
+		if err != nil || !ok {
+			return err
+		}
 	}
-	if unlimitedCancelNowStatus(st.Status) || !stripeSubscriptionLive(st.Status) {
-		// A renewal payment failed between the read and the write.
-		return s.cancelUnlimitedNow(ctx, us, st, accountID, op)
+	if !st.CancelAtPeriodEnd {
+		st, err = s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, sub.StripeSubscriptionID, true)
+		if err != nil {
+			return fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err)
+		}
+	}
+	if !stripeSubscriptionLive(st.Status) {
+		return s.cancelUnlimitedNow(ctx, us, st, accountID, op, true, stillStopped)
+	}
+	// A new period may have begun, or its payment failed, between the read and
+	// the write.
+	if unpaid, err := s.renewalUnpaid(ctx, st); err != nil {
+		return err
+	} else if unpaid {
+		return s.cancelUnlimitedNow(ctx, us, st, accountID, op, true, stillStopped)
 	}
 	now := s.now().UTC()
 	nowMs := now.UnixMilli()
@@ -620,11 +635,22 @@ func (s *Service) cancelUnlimitedRenewal(ctx context.Context, accountID, op stri
 // canceled subscription to the ledger. The ledger row stays live until the
 // invoices are voided, so a Console retry after a failure part way finds the
 // subscription again and finishes the voiding.
-func (s *Service) cancelUnlimitedNow(ctx context.Context, us UnlimitedCardStore, st stripeSubscription, accountID, op string) error {
+func (s *Service) cancelUnlimitedNow(ctx context.Context, us UnlimitedCardStore, st stripeSubscription, accountID, op string, recordFailed bool, stillStopped func(context.Context, string) (bool, error)) error {
+	if stillStopped != nil {
+		ok, err := stillStopped(ctx, st.ID)
+		if err != nil || !ok {
+			return err
+		}
+	}
 	// The caller leaving must not stop the work between the cancel and the
 	// voiding, within a bounded timeout so retries cannot stall indefinitely.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), planStopCap)
 	defer cancel()
+	if recordFailed {
+		if err := s.recordFailedPlanPayment(ctx, st); err != nil {
+			return err
+		}
+	}
 	st, err := s.endUnlimitedSubscriptionNow(ctx, st)
 	if err != nil {
 		return err
@@ -1266,6 +1292,17 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 			Int64("event_created_ms", eventCreatedMs).
 			Msg("unlimited subscription event synced")
 	}
+	// Verify ownership and whether the ledger already canceled this subscription
+	// before applying renewal locks so mismatched metadata cannot cancel another
+	// account's subscription and already-canceled rows go straight to force cancel.
+	alreadyCanceled := false
+	if row, found, rErr := us.GetUnlimitedSubscriptionByID(ctx, st.ID); rErr != nil {
+		return unlimitedFail(rErr)
+	} else if found && row.AccountID != accountID {
+		return unlimitedFail(billing.ErrStripeCustomerMismatch)
+	} else if found && row.Status == "canceled" {
+		alreadyCanceled = true
+	}
 	// Only events whose payload signals a cancel transition may stamp
 	// cancel_requested_at_ms from event.created; delayed or unrelated events
 	// re-read live Stripe state and must not backdate a later cancel request.
@@ -1273,7 +1310,28 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 	if isCancelTransition {
 		syncEventTimeMs = eventCreatedMs
 	}
-	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, syncEventTimeMs); err != nil {
+	// Serialize renewal-lock reapplication and ledger sync per account with
+	// Console cancel/resume and stopPlan.
+	v, _ := s.unlimitedRenewalLocks.LoadOrStore(accountID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	var lockErr, syncErr error
+	func() {
+		mu.Lock()
+		defer mu.Unlock()
+		// Before the ledger sync, so that a locked plan never shows there as running
+		// to the end of a period that is not paid.
+		if !alreadyCanceled {
+			if st, lockErr = s.reapplyRenewalLock(ctx, us, st, accountID, billing.RenewalLockPlanUnlimited); lockErr != nil {
+				return
+			}
+		}
+		syncErr = s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, syncEventTimeMs)
+	}()
+	if lockErr != nil {
+		s.cfg.Logger.Warn().Err(lockErr).Str("event_id", eventID).Str("subscription_id", subID).Msg("unlimited webhook: enforce renewal lock failed")
+		return unlimitedFail(lockErr)
+	}
+	if err := syncErr; err != nil {
 		if errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
 			// A second subscription while one is live never grants: end it if still live.
 			if !stripeSubscriptionLive(st.Status) {
@@ -1315,10 +1373,6 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 	}
 	if err := s.enforceUnlimitedCancel(ctx, us, st.ID, &st); err != nil {
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: enforce cancel failed")
-		return unlimitedFail(err)
-	}
-	if st, err = s.enforceUnlimitedRenewalLock(ctx, us, st, accountID); err != nil {
-		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", subID).Msg("unlimited webhook: enforce renewal lock failed")
 		return unlimitedFail(err)
 	}
 	// A subscription already set to cancel at period end whose payment then
@@ -1570,7 +1624,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 		return s.rejectUnlimitedInvoice(ctx, us, eventID, "charge refunded or disputed", in, st, cancel, false)
 	}
 	if isInitialSub {
-		refused, err := s.subscriptionCheckoutRefused(ctx, us, accountID, inv.ID)
+		refused, err := s.subscriptionCheckoutRefused(ctx, us, accountID, in.CardFingerprint, inv.ID)
 		if err != nil {
 			return unlimitedFail(err)
 		}
@@ -1837,7 +1891,8 @@ func (s *Service) handleUnlimitedInvoiceCreated(ctx context.Context, eventID, in
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Msg("unlimited webhook: renewal not charged early; card payments not allowed or unknown")
 		return done
 	}
-	if err := us.PlanRenewalAllowed(ctx, accountID, billing.RenewalLockPlanUnlimited, st.ID); err != nil {
+	// An account that is only matched with a ban still renews.
+	if stopped, err := us.PlanStopped(ctx, accountID, billing.RenewalLockPlanUnlimited, st.ID); err != nil || stopped {
 		// Turning renewal off has not finished in Stripe yet: leave it the time
 		// until Stripe charges the invoice itself.
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Msg("unlimited webhook: renewal not charged early; the plan is not renewed or its lock is unknown")

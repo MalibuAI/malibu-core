@@ -35,6 +35,15 @@ func TestValidatePrepaid(t *testing.T) {
 	}
 }
 
+func TestSubscriptionBanMatchingDefaultsOff(t *testing.T) {
+	for raw, want := range map[string]bool{"": false, "prepaid: {}": false, "prepaid: {subscription_ban_matching_enabled: true}": true} {
+		cfg := Default()
+		if err := yaml.Unmarshal([]byte(raw), &cfg); err != nil || cfg.Prepaid.SubscriptionBanMatchingEnabled != want {
+			t.Fatalf("%q: %v %v", raw, cfg.Prepaid.SubscriptionBanMatchingEnabled, err)
+		}
+	}
+}
+
 func TestValidatePrepaidTron(t *testing.T) {
 	twoRPCs := []TronRPCEndpoint{
 		{URL: "https://api.trongrid.io", APIKey: "k1", APIKeyHeader: "TRON-PRO-API-KEY"},

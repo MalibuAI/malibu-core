@@ -7928,7 +7928,7 @@ var gatewayEmittedErrorCodes = []string{
 	"invalid_trust_header", "invalid_sort_header", "enclave_cache_route_unsupported", "upstream_response_too_large", "zdr_stateful_unsupported", "conflicting_header_alias",
 	"account_blocked", "account_inactive", "account_concurrency_exceeded", "account_create_failed",
 	"account_lookup_failed", "account_request_rate_exceeded", "admin_state_write_failed",
-	"api_key_issuance_failed", "api_key_lookup_failed", "api_key_not_found",
+	"api_key_issuance_failed", "api_key_lookup_failed", "api_key_lookup_unavailable", "api_key_not_found",
 	"api_key_revoke_failed", "api_key_revoked", "api_key_rotation_failed",
 	"notification_settings_unavailable", "invalid_notification_settings",
 	"balance_alerts_unavailable", "alert_test_rate_limited", "invalid_webhook_url", "invalid_threshold", "webhook_not_configured",

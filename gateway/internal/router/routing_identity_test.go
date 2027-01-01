@@ -19,6 +19,14 @@ type routingIdentityFakeStore struct {
 	err error
 }
 
+func (s routingIdentityFakeStore) GetAPIKeyResellerMeta(ctx context.Context, keyID string) (storage.ResellerKeyMeta, error) {
+	ms, ok := s.Store.(resellerKeyMetaStore)
+	if !ok {
+		return storage.ResellerKeyMeta{}, errResellerMetaUnavailable
+	}
+	return ms.GetAPIKeyResellerMeta(ctx, keyID)
+}
+
 func (s routingIdentityFakeStore) RoutingGitHubIdentities(context.Context, string) ([]int64, error) {
 	return s.ids, s.err
 }

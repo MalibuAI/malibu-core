@@ -1902,6 +1902,14 @@ type relayBlindAuditFailStore struct {
 	Store
 }
 
+func (s relayBlindAuditFailStore) GetAPIKeyResellerMeta(ctx context.Context, keyID string) (storage.ResellerKeyMeta, error) {
+	ms, ok := s.Store.(resellerKeyMetaStore)
+	if !ok {
+		return storage.ResellerKeyMeta{}, errResellerMetaUnavailable
+	}
+	return ms.GetAPIKeyResellerMeta(ctx, keyID)
+}
+
 func (s relayBlindAuditFailStore) InsertAuditEvent(ctx context.Context, event storage.AuditEvent) error {
 	if event.Type == "relay_blind_downgrade_rejected" || event.Type == "relay_blind_required_rejected" {
 		return errors.New("audit insert failed")

@@ -3529,7 +3529,7 @@ var gatewayRetryableByCode = map[string]bool{
 	// Public GET /v1/speed: the Unlimited covered model is briefly unknown.
 	"speed_unavailable": true,
 	// Planned replication handover fence (SPEC-006 v0.9.166).
-	"replication_fenced": true,
+	"replication_fenced": true, "api_key_lookup_unavailable": true,
 	// SPEC-056 seller API: store, vault or identity briefly unavailable, and
 	// the per-minute probe and SIWE challenge budgets.
 	"seller_auth_unavailable": true, "seller_auth_failed": true, "seller_probe_rate_limited": true,

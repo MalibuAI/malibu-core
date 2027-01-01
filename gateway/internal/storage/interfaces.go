@@ -302,6 +302,25 @@ type AppAttestStore interface {
 	PruneAppAttest(ctx context.Context, now time.Time) error
 }
 
+// SupportDiagnosticsAccount holds the minimal account metadata included in
+// single-account support diagnostics snapshots.
+type SupportDiagnosticsAccount struct {
+	Status     string
+	QuotaClass string
+	CreatedAt  time.Time
+}
+
+// SupportAccountDiagnosticsData holds an indexed single-account diagnostics
+// snapshot for support tickets without scanning fleet-wide explorer lists.
+type SupportAccountDiagnosticsData struct {
+	Account              SupportDiagnosticsAccount
+	TokensToday          int64
+	Tokens24h            int64
+	ActiveReservedTokens int64
+	APIKeys              []ExplorerAPIKey
+	RecentRequests       []ExplorerUsageEvent
+}
+
 // SupportTicketStore persists unified support chat and ticket threads.
 type SupportTicketStore interface {
 	CreateSupportTicket(ctx context.Context, ticket SupportTicket, firstMsg SupportTicketMessage, maxOpenPerAccount int, visitor SupportVisitorLimits) error

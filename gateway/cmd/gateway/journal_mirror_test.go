@@ -2184,13 +2184,34 @@ func TestJournalMirrorMarkOnlyOnSuccessfulSyncFinalPromote(t *testing.T) {
 		ok         bool
 	}{
 		{"dry_run", `{"dry_run":true,"sync_final":true}`, true},
-		{"failed", `{"dry_run":false,"sync_final":true,"min_generation":18446744073709551615}`, false},
+		// Fails inside the database commit, after the final sync and the
+		// final journal pull.
+		{"failed_commit", `{"dry_run":false,"sync_final":true}`, false},
 		{"no_sync_final", `{"dry_run":false,"sync_final":false}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newPromoteHarness(t)
 			if _, err := h.ctrl.journal.f.Pass(context.Background()); err != nil {
 				t.Fatal(err)
+			}
+			var pulled atomic.Bool
+			if tc.name == "failed_commit" {
+				// The final journal pull runs between the final sync and the
+				// commit: it removes the copy's replica marker, so the
+				// commit's preflight refuses the database.
+				inner := h.p.wrap.Load().(func(http.Handler) http.Handler)
+				marker := h.ctrl.dbs["gateway"] + replica.MarkerSuffix
+				h.p.setWrap(func(next http.Handler) http.Handler {
+					wrapped := inner(next)
+					return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.URL.Path == "/peer/v1/journal/segments" && pulled.CompareAndSwap(false, true) {
+							if err := os.Remove(marker); err != nil {
+								t.Errorf("setup: %v", err)
+							}
+						}
+						wrapped.ServeHTTP(w, r)
+					})
+				})
 			}
 			if tc.name == "no_sync_final" {
 				var eb bytes.Buffer
@@ -2201,6 +2222,9 @@ func TestJournalMirrorMarkOnlyOnSuccessfulSyncFinalPromote(t *testing.T) {
 			code := post(t, h, tc.body)
 			if (code == http.StatusOK) != tc.ok {
 				t.Fatalf("setup: promote answered %d", code)
+			}
+			if tc.name == "failed_commit" && (!pulled.Load() || code == http.StatusBadRequest) {
+				t.Fatalf("setup: the promote failed before the commit (%d, pulled=%v)", code, pulled.Load())
 			}
 			if c := closed(t, h); c != "" {
 				t.Fatalf("mark %q written by a %s promote", c, tc.name)
@@ -2238,5 +2262,78 @@ func TestJournalMirrorPromoteDuringRetryWait(t *testing.T) {
 	h.promote(t)
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("promote took %v", d)
+	}
+}
+
+// A dry run never drops a planned-promote mark, and a promote retried
+// after this process stopped the follower still drops it.
+func TestJournalMirrorClearMarkDryRunAndClosedFollower(t *testing.T) {
+	h := newPromoteHarness(t)
+	if _, err := h.ctrl.journal.f.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.ctrl.journal.f.MarkPlannedPromote(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/replication/promote", bytes.NewBufferString(`{"dry_run":true,"sync_final":false}`))
+	req.Header.Set("Authorization", "Bearer op-token")
+	h.ctrl.handler().ServeHTTP(httptest.NewRecorder(), req)
+	if src, _, _ := replica.ReadJournalMirrorSource(h.mirror); src.Closed != replica.JournalClosedPlannedPromote {
+		t.Fatalf("a dry run dropped the mark: %+v", src)
+	}
+	_ = h.ctrl.journal.f.Close()
+	if err := h.ctrl.journal.f.ClearPlannedPromote(); err != nil {
+		t.Fatal(err)
+	}
+	if src, _, _ := replica.ReadJournalMirrorSource(h.mirror); src.Closed != "" || len(src.ClosedSegments) != 0 {
+		t.Fatalf("mark kept by a stopped follower: %+v", src)
+	}
+}
+
+// The archives count follows an operator removing archives.
+func TestJournalMirrorArchivesCountRefreshes(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	p.effect(journal.EffectSettle)
+	for i := 0; i < 3; i++ {
+		if err := os.MkdirAll(fmt.Sprintf("%s.%d", mirror, 100+i), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	if n := f.Status().Archives; n != 3 {
+		t.Fatalf("archives %d, want 3", n)
+	}
+	for i := 0; i < 3; i++ {
+		if err := os.Remove(fmt.Sprintf("%s.%d", mirror, 100+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.effect(journal.EffectSettle)
+	converge(t, f)
+	if n := f.Status().Archives; n != 0 {
+		t.Fatalf("archives %d after removal, want 0", n)
+	}
+}
+
+// A planned-promote mark naming thousands of segments still reads back.
+func TestJournalMirrorLargeMarkReadsBack(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	src := replica.JournalMirrorSource{Version: 1, DatabaseID: "aaaaaaaaaaaa", Generation: 1, LastGeneration: 1, Closed: replica.JournalClosedPlannedPromote}
+	for i := 0; i < 4096; i++ {
+		src.ClosedSegments = append(src.ClosedSegments, fmt.Sprintf("effects-%013d-%d.jsonl", 1800000000000+i, 12345))
+	}
+	b, _ := json.Marshal(src)
+	if err := os.WriteFile(filepath.Join(dir, replica.JournalMirrorSourceFile), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := replica.ReadJournalMirrorSource(dir)
+	if err != nil || !ok || len(got.ClosedSegments) != 4096 {
+		t.Fatalf("read back: ok=%v err=%v n=%d", ok, err, len(got.ClosedSegments))
 	}
 }

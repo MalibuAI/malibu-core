@@ -166,7 +166,8 @@ const JournalClosedPlannedPromote = "planned_promote"
 // ReadJournalMirrorSource reads dir's source.json; ok is false when it is
 // missing.
 func ReadJournalMirrorSource(dir string) (JournalMirrorSource, bool, error) {
-	raw, err := openAndReadRegular(filepath.Join(dir, JournalMirrorSourceFile), 64<<10, 0o600)
+	// 1 MiB: closed_segments can name every listed segment.
+	raw, err := openAndReadRegular(filepath.Join(dir, JournalMirrorSourceFile), 1<<20, 0o600)
 	if errors.Is(err, os.ErrNotExist) {
 		return JournalMirrorSource{}, false, nil
 	}
@@ -808,6 +809,9 @@ func lastNewlineEnd(r io.ReaderAt, size int64) (int64, error) {
 // checkManifestLocked reads the primary's manifest: whether it serves its
 // journal, and the identity of the database the mirror follows.
 func (f *JournalFollower) checkManifestLocked(ctx context.Context) error {
+	if n, err := countJournalArchives(f.Dir); err == nil {
+		f.setStatus(func(st *JournalFollowerStatus) { st.Archives = n })
+	}
 	m, err := FetchDatabasesManifest(ctx, f.Client, f.BaseURL)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -1004,7 +1008,14 @@ func (f *JournalFollower) ClearPlannedPromote() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
-		return nil
+		// Stopped by an earlier, partial promotion of this process: no pass
+		// runs again, so the record is rewritten in place.
+		src, ok, err := ReadJournalMirrorSource(f.Dir)
+		if err != nil || !ok || (src.Closed == "" && len(src.ClosedSegments) == 0) {
+			return err
+		}
+		src.Closed, src.ClosedSegments = "", nil
+		return writeFileAtomic(filepath.Join(f.Dir, JournalMirrorSourceFile), encodeJournalSource(src))
 	}
 	if !f.opened {
 		if err := f.openLocked(); err != nil {

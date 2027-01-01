@@ -755,6 +755,9 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 		followers = append(followers, f)
 		ctrl.followers[name] = f
 	}
+	if ctrl.journal = newStandbyJournal(o, dbs[mainDatabase], client); ctrl.journal != nil {
+		status.journal = ctrl.journal.f
+	}
 	if o.Auto {
 		if err := ctrl.resumePartialPromote(); err != nil {
 			slog.Error("replication standby: read databases", "error", err)
@@ -795,7 +798,18 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 		}()
 		slog.Info("replication standby: status listener up", "address", o.StandbyListen, "control_enabled", keys.any())
 	}
-	slog.Info("replication standby: following", "peer", o.PeerURL, "peer_key", id.Fingerprint(), "interval", o.Interval.String(), "databases", wantDBs, "certs_enabled", o.CaddyDataDir != "")
+	if ctrl.journal != nil {
+		// Its own goroutine and cadence: the journal never waits for the
+		// database passes, nor they for it. Stopped, with its mirror lock
+		// released, before this function returns.
+		journalCtx, journalCancel := context.WithCancel(ctx)
+		go ctrl.runJournalMirror(journalCtx)
+		defer func() {
+			journalCancel()
+			<-ctrl.journal.done
+		}()
+	}
+	slog.Info("replication standby: following", "peer", o.PeerURL, "peer_key", id.Fingerprint(), "interval", o.Interval.String(), "databases", wantDBs, "certs_enabled", o.CaddyDataDir != "", "journal_mirror", ctrl.journal != nil)
 	lastVerified := make(map[string]time.Time, len(followers))
 	stopped := make(map[string]bool, len(followers))
 	loggedRetired := make(map[string]bool, len(followers))
@@ -976,6 +990,9 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 			}
 			lastVerified[f.Name] = time.Now()
 			status.recordDBPass(f.Name, st.Verified, dur, false, "")
+			if st.Verified {
+				status.recordDBVerifiedPassStart(f.Name, passStart)
+			}
 			slog.Info("replication pass", "db", f.Name, "pages", st.PageCount, "pages_written", st.PagesWritten,
 				"delta", st.Delta, "truncated", st.Truncated, "verified", st.Verified, "duration_ms", st.Duration.Milliseconds(),
 				"previous_verified_ago", prev)

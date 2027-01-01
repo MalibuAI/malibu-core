@@ -1,0 +1,1184 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	mrand "math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/instance"
+	"github.com/augstar/macprovider-gateway/internal/replica"
+	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
+)
+
+// mirrorPrimary is a primary's peer listener over TLS serving a REAL
+// settlement journal through PR1's handler and adapter. The handler can be
+// swapped (restart) or wrapped (faults).
+type mirrorPrimary struct {
+	t       *testing.T
+	dir     string
+	mu      sync.Mutex
+	j       *journal.Journal
+	clock   time.Time
+	seq     int
+	gen     atomic.Value // string: the main database's generation
+	noJnl   atomic.Bool  // serve without the journal (routes absent)
+	wrap    atomic.Value // func(http.Handler) http.Handler
+	srv     *httptest.Server
+	client  *http.Client
+	keys    []journal.Key // effects written
+	segSize int64
+	pruned  int // segments Prune removed
+	sealed  int
+}
+
+var mirrorPrimaries atomic.Int64
+
+func newMirrorPrimary(t *testing.T, segSize int64) *mirrorPrimary {
+	t.Helper()
+	// Each primary's clock starts an hour after the last one's, so two
+	// primaries never write segments of the same name.
+	start := time.Unix(1_800_000_000, 0).Add(time.Duration(mirrorPrimaries.Add(1)) * time.Hour)
+	p := &mirrorPrimary{t: t, dir: filepath.Join(t.TempDir(), "settlement-journal"), clock: start, segSize: segSize}
+	p.gen.Store("aaaaaaaaaaaa/1")
+	p.open()
+	id, err := replica.NewPeerIdentity(bytes.Repeat([]byte{0x33}, replica.SeedBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.srv = httptest.NewUnstartedServer(http.HandlerFunc(p.serve))
+	p.srv.TLS = id.ServerTLS()
+	p.srv.StartTLS()
+	t.Cleanup(func() {
+		p.srv.Close()
+		p.mu.Lock()
+		if p.j != nil {
+			_ = p.j.Close()
+		}
+		p.mu.Unlock()
+	})
+	p.client = id.Client(10 * time.Second)
+	return p
+}
+
+func (p *mirrorPrimary) now() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.clock = p.clock.Add(7 * time.Millisecond)
+	return p.clock
+}
+
+func (p *mirrorPrimary) open() {
+	p.t.Helper()
+	j, err := journal.Open(journal.Options{Dir: p.dir, Fsync: true, SegmentMaxBytes: p.segSize, Now: p.now})
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	p.mu.Lock()
+	p.j = j
+	p.mu.Unlock()
+}
+
+func (p *mirrorPrimary) journal() *journal.Journal {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.j
+}
+
+// restart closes the journal and opens it again (a primary restart).
+func (p *mirrorPrimary) restart() {
+	p.t.Helper()
+	if err := p.journal().Close(); err != nil {
+		p.t.Fatal(err)
+	}
+	p.mu.Lock()
+	p.clock = p.clock.Add(time.Second)
+	p.mu.Unlock()
+	p.open()
+}
+
+func (p *mirrorPrimary) serve(w http.ResponseWriter, r *http.Request) {
+	opt := replica.HandlerOptions{
+		StatusFunc: func() replica.PeerStatus {
+			return replica.PeerStatus{Generations: map[string]string{mainDatabase: p.gen.Load().(string)}}
+		},
+	}
+	if !p.noJnl.Load() {
+		opt.Journal = journalReplicationSource{j: p.journal()}
+	}
+	var h http.Handler = replica.Handler(map[string]*replica.Source{}, opt)
+	if fn, ok := p.wrap.Load().(func(http.Handler) http.Handler); ok && fn != nil {
+		h = fn(h)
+	}
+	h.ServeHTTP(w, r)
+}
+
+func (p *mirrorPrimary) setWrap(fn func(http.Handler) http.Handler) { p.wrap.Store(fn) }
+
+func (p *mirrorPrimary) effect(kind string) journal.Key {
+	p.t.Helper()
+	p.seq++
+	rec := journal.Record{
+		AccountID: "acct_m", RequestID: fmt.Sprintf("req-%05d", p.seq), Effect: kind,
+		WindowDate: "2027-01-01", PromptTokens: 3, CompletionTokens: 4, TotalTokens: 7, MaxTotalTokens: 9,
+		TokenSource: "provider_reported", Outcome: "ok",
+	}
+	if err := p.journal().WriteEffect(rec); err != nil {
+		p.t.Fatal(err)
+	}
+	k := rec.Key()
+	p.keys = append(p.keys, k)
+	return k
+}
+
+func (p *mirrorPrimary) seal(k journal.Key) {
+	p.t.Helper()
+	if err := p.journal().WriteSeal(k, journal.SealSettled); err != nil {
+		p.t.Fatal(err)
+	}
+	p.sealed++
+}
+
+func (p *mirrorPrimary) prune() {
+	p.t.Helper()
+	n, err := p.journal().Prune(time.Now().Add(time.Hour))
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	p.pruned += n
+}
+
+func (p *mirrorPrimary) follower(dir string) *replica.JournalFollower {
+	return &replica.JournalFollower{
+		Dir: dir, BaseURL: p.srv.URL, Client: p.client, Database: mainDatabase,
+		Wait: -1, VerifyInterval: time.Nanosecond, UnsealedInterval: time.Nanosecond, ManifestInterval: time.Nanosecond,
+	}
+}
+
+// served returns the primary's served bytes of every listed segment, and
+// fails unless every segment's served end is its file size (no record
+// waits for an fsync), so the primary's files are exactly what it serves.
+func (p *mirrorPrimary) served() map[string][]byte {
+	p.t.Helper()
+	segs, err := p.journal().ReplicationListing()
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	out := map[string][]byte{}
+	for _, s := range segs {
+		raw, err := os.ReadFile(filepath.Join(p.dir, s.Name))
+		if err != nil {
+			p.t.Fatal(err)
+		}
+		if int64(len(raw)) != s.Size {
+			p.t.Fatalf("segment %s: served %d of %d bytes; the comparison needs everything durable", s.Name, s.Size, len(raw))
+		}
+		out[s.Name] = raw
+	}
+	return out
+}
+
+func mirrorSegments(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string][]byte{}
+	for _, e := range entries {
+		if !journal.ValidSegmentName(e.Name()) {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[e.Name()] = raw
+	}
+	return out
+}
+
+func mirrorSegmentsIfAny(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return mirrorSegments(t, dir)
+}
+
+func unsealedKeys(t *testing.T, dir string) []string {
+	t.Helper()
+	res, err := journal.ScanDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Malformed != 0 {
+		t.Fatalf("%s: %d malformed lines", dir, res.Malformed)
+	}
+	out := make([]string, 0, len(res.Unsealed))
+	for _, r := range res.Unsealed {
+		out = append(out, r.RequestID+"|"+r.Effect)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// converge runs passes until the mirror has everything and no deletion is
+// left.
+func converge(t *testing.T, f *replica.JournalFollower) {
+	t.Helper()
+	for i := 0; i < 50; i++ {
+		res, err := f.Pass(context.Background())
+		if err == nil && res.CaughtUp {
+			return
+		}
+	}
+	t.Fatalf("mirror never caught up: %+v", f.Status())
+}
+
+// assertMirrorEqual is the decisive check: same segment names, the same
+// bytes as the primary serves, and the same unsealed effects (the money
+// view) in journal.ScanDir of both directories.
+func assertMirrorEqual(t *testing.T, p *mirrorPrimary, mirror string) {
+	t.Helper()
+	want := p.served()
+	got := mirrorSegments(t, mirror)
+	wantNames, gotNames := sortedKeys(want), sortedKeys(got)
+	if strings.Join(wantNames, ",") != strings.Join(gotNames, ",") {
+		t.Fatalf("segment names differ:\nprimary %v\nmirror  %v", wantNames, gotNames)
+	}
+	for name, b := range want {
+		if !bytes.Equal(got[name], b) {
+			t.Fatalf("segment %s differs: mirror %d bytes, primary %d", name, len(got[name]), len(b))
+		}
+	}
+	wu, gu := unsealedKeys(t, p.dir), unsealedKeys(t, mirror)
+	if strings.Join(wu, ",") != strings.Join(gu, ",") {
+		t.Fatalf("unsealed effects differ:\nprimary %v\nmirror  %v", wu, gu)
+	}
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// T-6: random append/seal/rotate/prune/restart sequences on a real journal,
+// with the follower pulling (and restarting) in between. At quiescence the
+// mirror equals what the primary serves, segment by segment, and has the
+// same unsealed effects.
+func TestJournalMirrorPropertyConverges(t *testing.T) {
+	seeds := 10
+	if testing.Short() {
+		seeds = 2
+	}
+	var pruned, sealed, deleted int
+	defer func() {
+		// The sequences must exercise what the rules are about.
+		if !t.Failed() && (pruned == 0 || sealed == 0 || deleted == 0) {
+			t.Fatalf("sequences too weak: pruned %d sealed %d mirror deletions %d", pruned, sealed, deleted)
+		}
+	}()
+	for seed := 1; seed <= seeds; seed++ {
+		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
+			rng := mrand.New(mrand.NewPCG(uint64(seed), 99))
+			p := newMirrorPrimary(t, 1500)
+			mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+			f := p.follower(mirror)
+			defer func() { _ = f.Close() }()
+			kinds := []string{journal.EffectSettle, journal.EffectRoutedDispatch, journal.EffectRoutedClose, journal.EffectMediaAdmit}
+			var open []journal.Key
+			seen := map[string]bool{}
+			for op := 0; op < 80; op++ {
+				for name := range mirrorSegmentsIfAny(t, mirror) {
+					seen[name] = true
+				}
+				switch n := rng.IntN(20); {
+				case n < 8:
+					open = append(open, p.effect(kinds[rng.IntN(len(kinds))]))
+				case n < 13 && len(open) > 0:
+					i := rng.IntN(len(open))
+					p.seal(open[i])
+					open = append(open[:i], open[i+1:]...)
+				case n < 15:
+					p.prune()
+				case n < 16:
+					p.restart()
+				case n < 17:
+					_ = f.Close()
+					f = p.follower(mirror)
+				default:
+					for k := rng.IntN(3); k >= 0; k-- {
+						_, _ = f.Pass(context.Background())
+					}
+				}
+			}
+			// One fsynced effect makes every seal before it durable, so
+			// the primary's files are what it serves.
+			p.effect(journal.EffectSettle)
+			converge(t, f)
+			assertMirrorEqual(t, p, mirror)
+			final := mirrorSegments(t, mirror)
+			for name := range seen {
+				if _, ok := final[name]; !ok {
+					deleted++
+				}
+			}
+			pruned += p.pruned
+			sealed += p.sealed
+			st := f.Status()
+			if !st.Verified || st.VerifyFailures != 0 || st.LagBytes != 0 || st.Unsealed != len(unsealedKeys(t, p.dir)) {
+				t.Fatalf("status after convergence: %+v", st)
+			}
+		})
+	}
+}
+
+// T-7: a standby that crashed mid-append left a cut record and bytes that
+// never reached the disk (zeros). On restart the follower cuts every
+// segment back to its last '\n' and converges byte for byte. Prefix checks
+// are off, so only that cut can repair the mirror.
+func TestJournalMirrorCrashMidAppendTrimsAndConverges(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	for i := 0; i < 30; i++ {
+		k := p.effect(journal.EffectSettle)
+		if i%3 == 0 {
+			p.seal(k)
+		}
+	}
+	f := p.follower(mirror)
+	f.VerifyInterval = time.Hour
+	converge(t, f)
+	_ = f.Close()
+
+	rng := mrand.New(mrand.NewPCG(7, 7))
+	for name, b := range mirrorSegments(t, mirror) {
+		// Cut inside a record, then add what a lost write leaves behind.
+		cut := int64(rng.IntN(len(b)-2) + 1)
+		for b[cut-1] == '\n' {
+			cut--
+		}
+		if err := os.Truncate(filepath.Join(mirror, name), cut); err != nil {
+			t.Fatal(err)
+		}
+		fd, err := os.OpenFile(filepath.Join(mirror, name), os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fd.Write(make([]byte, 37))
+		_ = fd.Close()
+	}
+	for i := 0; i < 5; i++ {
+		p.effect(journal.EffectSettle)
+	}
+	f = p.follower(mirror)
+	f.VerifyInterval = time.Hour
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	assertMirrorEqual(t, p, mirror)
+}
+
+// T-8: a primary that does not serve its journal: supported=false, nothing
+// written, nothing deleted.
+func TestJournalMirrorUnsupportedPrimary(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(p *mirrorPrimary)
+	}{
+		{"no journal_enabled", func(p *mirrorPrimary) { p.noJnl.Store(true) }},
+		{"plain 404 on the routes", func(p *mirrorPrimary) {
+			p.setWrap(func(h http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasPrefix(r.URL.Path, replica.JournalSegmentsPath) {
+						http.NotFound(w, r)
+						return
+					}
+					h.ServeHTTP(w, r)
+				})
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newMirrorPrimary(t, 4096)
+			p.effect(journal.EffectSettle)
+			mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+			f := p.follower(mirror)
+			converge(t, f)
+			before := mirrorSegments(t, mirror)
+			_ = f.Close()
+			// The primary's journal moves on without its old segments...
+			p.prune()
+			p.restart()
+			p.effect(journal.EffectSettle)
+			tc.set(p)
+			f = p.follower(mirror)
+			defer func() { _ = f.Close() }()
+			for i := 0; i < 3; i++ {
+				if _, err := f.Pass(context.Background()); !errors.Is(err, replica.ErrJournalUnsupported) {
+					t.Fatalf("pass %d: %v, want ErrJournalUnsupported", i, err)
+				}
+			}
+			if st := f.Status(); st.Supported || st.LastError != "unsupported" {
+				t.Fatalf("status %+v", st)
+			}
+			// ...but the mirror is left exactly as it was.
+			after := mirrorSegments(t, mirror)
+			if len(after) != len(before) {
+				t.Fatalf("mirror segments %v, want %v", sortedKeys(after), sortedKeys(before))
+			}
+			for name, b := range before {
+				if !bytes.Equal(after[name], b) {
+					t.Fatalf("segment %s changed", name)
+				}
+			}
+		})
+	}
+}
+
+// T-8b: the prune race. A chunk 404 (segment-gone) never deletes a mirror
+// segment, and a segment the listing no longer has is deleted only once
+// every listed segment is caught up in that pass.
+func TestJournalMirrorPruneRace(t *testing.T) {
+	p := newMirrorPrimary(t, 1200)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	var keys []journal.Key
+	for i := 0; i < 24; i++ {
+		keys = append(keys, p.effect(journal.EffectSettle))
+	}
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	segs := sortedKeys(mirrorSegments(t, mirror))
+	if len(segs) < 3 {
+		t.Fatalf("want at least 3 segments, have %v", segs)
+	}
+	first := segs[0]
+	firstBytes := mirrorSegments(t, mirror)[first]
+
+	// Seal everything in the oldest segment plus a few later effects; Prune
+	// carries the later seals forward into the active segment and unlinks
+	// the oldest one.
+	for _, k := range keys[:12] {
+		p.seal(k)
+	}
+	p.effect(journal.EffectSettle)
+	p.prune()
+	listing, err := p.journal().ReplicationListing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := listing[len(listing)-1].Name
+	for _, s := range listing {
+		if s.Name == first {
+			t.Fatalf("setup: %s was not pruned", first)
+		}
+	}
+
+	// The active segment (holding the carried seals) answers segment-gone
+	// and so does a listed middle segment.
+	var gone atomic.Bool
+	gone.Store(true)
+	p.setWrap(func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if gone.Load() && strings.HasPrefix(r.URL.Path, replica.JournalSegmentsPath+"/") && !r.URL.Query().Has("verify_to") {
+				w.Header().Set(replica.StatusHeader, replica.JournalSegmentGone)
+				http.Error(w, "gone", http.StatusNotFound)
+				return
+			}
+			h.ServeHTTP(w, r)
+		})
+	})
+	// The mirror is also behind on a listed segment it holds: cut its copy
+	// after the first record. Its chunks answer segment-gone too.
+	var behind string
+	for _, s := range listing {
+		if _, ok := mirrorSegments(t, mirror)[s.Name]; ok && s.Name != active {
+			behind = s.Name
+			break
+		}
+	}
+	if behind == "" {
+		t.Fatal("setup: no listed segment held by the mirror")
+	}
+	held := mirrorSegments(t, mirror)[behind]
+	if err := os.Truncate(filepath.Join(mirror, behind), int64(bytes.IndexByte(held, '\n')+1)); err != nil {
+		t.Fatal(err)
+	}
+	// A standby restart picks the shorter copy up.
+	_ = f.Close()
+	f = p.follower(mirror)
+	behindBefore := mirrorSegments(t, mirror)[behind]
+	activeBefore := mirrorSegments(t, mirror)[active]
+	for i := 0; i < 3; i++ {
+		res, _ := f.Pass(context.Background())
+		if res.CaughtUp {
+			t.Fatal("caught up while chunks answer segment-gone")
+		}
+	}
+	now := mirrorSegments(t, mirror)
+	if !bytes.Equal(now[first], firstBytes) {
+		t.Fatalf("%s deleted or changed before the listed segments caught up", first)
+	}
+	if !bytes.Equal(now[active], activeBefore) {
+		t.Fatalf("listed segment %s changed on a chunk 404", active)
+	}
+	if b, ok := now[behind]; !ok || !bytes.Equal(b, behindBefore) {
+		t.Fatalf("listed segment %s deleted or changed on a chunk 404", behind)
+	}
+	// With the oldest segment still there, nothing looks unsealed that the
+	// primary has sealed: the mirror only lags.
+	gone.Store(false)
+	converge(t, f)
+	if _, ok := mirrorSegments(t, mirror)[first]; ok {
+		t.Fatalf("%s kept after the pass caught up", first)
+	}
+	assertMirrorEqual(t, p, mirror)
+}
+
+// T-9s: a new source database archives the mirror (renamed, never
+// deleted); a newer generation that shares no segment archives it too,
+// one that shares segments does not; an older generation writes nothing.
+func TestJournalMirrorSourceIdentity(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	parent := t.TempDir()
+	mirror := filepath.Join(parent, replica.JournalMirrorDirName)
+	p.effect(journal.EffectSettle)
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	src, ok, err := replica.ReadJournalMirrorSource(mirror)
+	if err != nil || !ok || src.DatabaseID != "aaaaaaaaaaaa" || src.Generation != 1 || src.LastGeneration != 1 {
+		t.Fatalf("source.json %+v ok=%v err=%v", src, ok, err)
+	}
+	if fi, err := os.Stat(filepath.Join(mirror, replica.JournalMirrorSourceFile)); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("source.json mode: %v %v", fi, err)
+	}
+	if fi, err := os.Stat(mirror); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("mirror dir mode: %v %v", fi, err)
+	}
+	old := mirrorSegments(t, mirror)
+
+	archives := func() []string {
+		m, _ := filepath.Glob(filepath.Join(parent, replica.JournalMirrorDirName+".*"))
+		return m
+	}
+
+	// Restart of the same primary: generation 2, same segments listed.
+	p.gen.Store("aaaaaaaaaaaa/2")
+	p.restart()
+	p.effect(journal.EffectSettle)
+	converge(t, f)
+	if a := archives(); len(a) != 0 {
+		t.Fatalf("restart archived the mirror: %v", a)
+	}
+	if src, _, _ := replica.ReadJournalMirrorSource(mirror); src.Generation != 1 || src.LastGeneration != 2 {
+		t.Fatalf("source.json after restart %+v", src)
+	}
+
+	// An older generation (an old primary still running) writes nothing.
+	p.gen.Store("aaaaaaaaaaaa/1")
+	p.effect(journal.EffectSettle)
+	sizeBefore := mirrorSegments(t, mirror)
+	for i := 0; i < 2; i++ {
+		if _, err := f.Pass(context.Background()); !errors.Is(err, replica.ErrJournalSourceStale) {
+			t.Fatalf("stale generation: %v", err)
+		}
+	}
+	if got := mirrorSegments(t, mirror); len(got) != len(sizeBefore) {
+		t.Fatal("stale source changed the mirror")
+	} else {
+		for n, b := range sizeBefore {
+			if !bytes.Equal(got[n], b) {
+				t.Fatalf("stale source wrote to %s", n)
+			}
+		}
+	}
+
+	// A new database id: the mirror is renamed with its bytes and a new one
+	// starts.
+	p.gen.Store("bbbbbbbbbbbb/5")
+	converge(t, f)
+	a := archives()
+	if len(a) != 1 {
+		t.Fatalf("archives %v, want one", a)
+	}
+	for name, b := range old {
+		got, err := os.ReadFile(filepath.Join(a[0], name))
+		if err != nil || len(got) < len(b) || !bytes.Equal(got[:len(b)], b) {
+			t.Fatalf("archive lost %s: %v", name, err)
+		}
+	}
+	if src, _, _ := replica.ReadJournalMirrorSource(mirror); src.DatabaseID != "bbbbbbbbbbbb" || src.Generation != 5 {
+		t.Fatalf("new source.json %+v", src)
+	}
+	assertMirrorEqual(t, p, mirror)
+
+	// A role flip: same database, newer generation, a journal that shares
+	// no segment with the mirror (the other gateway's journal).
+	other := newMirrorPrimary(t, 4096)
+	other.gen.Store("bbbbbbbbbbbb/9")
+	other.effect(journal.EffectRoutedDispatch)
+	f.BaseURL = other.srv.URL
+	f.Client = other.client
+	converge(t, f)
+	if a := archives(); len(a) != 2 {
+		t.Fatalf("role flip: archives %v, want two", a)
+	}
+	assertMirrorEqual(t, other, mirror)
+}
+
+// T-9s: past the cap nothing more is written and last_error is full.
+func TestJournalMirrorCap(t *testing.T) {
+	p := newMirrorPrimary(t, 1<<20)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	for i := 0; i < 10; i++ {
+		p.effect(journal.EffectSettle)
+	}
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	var total int
+	for _, b := range mirrorSegments(t, mirror) {
+		total += len(b)
+	}
+	f.Cap = int64(total) + 100
+	for i := 0; i < 10; i++ {
+		p.effect(journal.EffectSettle)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := f.Pass(context.Background()); !errors.Is(err, replica.ErrJournalMirrorFull) {
+			t.Fatalf("pass %d: %v, want ErrJournalMirrorFull", i, err)
+		}
+	}
+	var after int
+	for _, b := range mirrorSegments(t, mirror) {
+		after += len(b)
+	}
+	if after != total {
+		t.Fatalf("mirror grew past the cap: %d -> %d (cap %d)", total, after, f.Cap)
+	}
+	if st := f.Status(); st.LastError != "full" || st.LagBytes == 0 {
+		t.Fatalf("status %+v", st)
+	}
+	// Below the cap again, it follows on.
+	f.Cap = 1 << 30
+	converge(t, f)
+}
+
+// T-9s: names from a hostile listing are refused whole; nothing is written
+// inside or outside the mirror.
+func TestJournalMirrorRejectsHostileListings(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	p.effect(journal.EffectSettle)
+	parent := t.TempDir()
+	mirror := filepath.Join(parent, replica.JournalMirrorDirName)
+	bad := []string{
+		"../effects-1-1.jsonl", "effects-1-1.jsonl/../../x.jsonl", "/tmp/effects-1-1.jsonl",
+		"..", ".", "", "effects-1-1.jsonl\x00", "effects-1-1.JSONL", ".instance.lock",
+		replica.JournalMirrorSourceFile, "effects-1-1.jsonl%2f..", "..%2feffects-1-1.jsonl",
+		strings.Repeat("9", 200) + ".jsonl",
+	}
+	var name atomic.Value
+	p.setWrap(func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == replica.JournalSegmentsPath {
+				real, err := p.journal().ReplicationListing()
+				if err != nil {
+					t.Error(err)
+				}
+				segs := []replica.JournalSegment{{Name: name.Load().(string), Size: 64}}
+				for _, s := range real {
+					segs = append(segs, replica.JournalSegment{Name: s.Name, Size: s.Size})
+				}
+				_ = json.NewEncoder(w).Encode(replica.JournalListing{Segments: segs})
+				return
+			}
+			// Chunks of the hostile name get well-formed data, so only
+			// the follower's own name checks keep it out of the file system.
+			if tail, ok := strings.CutPrefix(r.URL.EscapedPath(), replica.JournalSegmentsPath+"/"); ok {
+				if n, err := url.PathUnescape(tail); err == nil && n == name.Load().(string) {
+					body := []byte(strings.Repeat("x", 63) + "\n")
+					sum := sha256.Sum256(body)
+					w.Header().Set(replica.JournalStartHeader, r.URL.Query().Get("from"))
+					w.Header().Set(replica.JournalEndHeader, fmt.Sprint(len(body)))
+					w.Header().Set(replica.JournalDurableHeader, fmt.Sprint(len(body)))
+					w.Header().Set(replica.JournalSHA256Header, hex.EncodeToString(sum[:]))
+					_, _ = w.Write(body)
+					return
+				}
+			}
+			h.ServeHTTP(w, r)
+		})
+	})
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	for _, n := range bad {
+		name.Store(n)
+		_, err := f.Pass(context.Background())
+		// Decisive: nothing was written, inside or outside the mirror.
+		entries, _ := os.ReadDir(parent)
+		if len(entries) != 1 || entries[0].Name() != replica.JournalMirrorDirName {
+			t.Fatalf("%q: files outside the mirror: %v", n, entries)
+		}
+		inner, _ := os.ReadDir(mirror)
+		for _, e := range inner {
+			if e.Name() != ".instance.lock" && e.Name() != replica.JournalMirrorSourceFile {
+				t.Fatalf("%q: unexpected mirror file %s", n, e.Name())
+			}
+		}
+		if err == nil {
+			t.Fatalf("listing with %q accepted", n)
+		}
+		if st := f.Status(); st.LastError != "bad_listing" {
+			t.Fatalf("%q: last_error %q", n, st.LastError)
+		}
+	}
+}
+
+// T-9s: chunk answers that do not match what was asked (start, length,
+// SHA-256, size) are refused and nothing is written.
+func TestJournalMirrorRejectsBadChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(h http.Header, body []byte) []byte
+	}{
+		{"start", func(h http.Header, b []byte) []byte { h.Set(replica.JournalStartHeader, "5"); return b }},
+		{"sha", func(h http.Header, b []byte) []byte {
+			h.Set(replica.JournalSHA256Header, strings.Repeat("00", 32))
+			return b
+		}},
+		{"body longer than end", func(h http.Header, b []byte) []byte { return append(b, []byte("{\"x\":1}\n")...) }},
+		{"durable below end", func(h http.Header, b []byte) []byte { h.Set(replica.JournalDurableHeader, "1"); return b }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newMirrorPrimary(t, 4096)
+			p.effect(journal.EffectSettle)
+			p.setWrap(func(h http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if !strings.HasPrefix(r.URL.Path, replica.JournalSegmentsPath+"/") {
+						h.ServeHTTP(w, r)
+						return
+					}
+					rec := httptest.NewRecorder()
+					h.ServeHTTP(rec, r)
+					body := tc.edit(rec.Header(), rec.Body.Bytes())
+					for k, v := range rec.Header() {
+						w.Header()[k] = v
+					}
+					w.Header().Del("Content-Length")
+					w.WriteHeader(rec.Code)
+					_, _ = w.Write(body)
+				})
+			})
+			mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+			f := p.follower(mirror)
+			defer func() { _ = f.Close() }()
+			if _, err := f.Pass(context.Background()); err == nil {
+				t.Fatal("bad chunk accepted")
+			}
+			for n, b := range mirrorSegments(t, mirror) {
+				if len(b) != 0 {
+					t.Fatalf("bad chunk wrote %d bytes to %s", len(b), n)
+				}
+			}
+		})
+	}
+}
+
+// The mirror lock keeps a second follower (or an adopter) out while one
+// runs, and Close releases it.
+func TestJournalMirrorLock(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	p.effect(journal.EffectSettle)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	f := p.follower(mirror)
+	converge(t, f)
+	g := p.follower(mirror)
+	if _, err := g.Pass(context.Background()); !errors.Is(err, instance.ErrHeld) {
+		t.Fatalf("second follower: %v, want ErrHeld", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Pass(context.Background()); !errors.Is(err, replica.ErrJournalFollowerClosed) {
+		t.Fatalf("pass after Close: %v", err)
+	}
+	lock, err := instance.TryLock(mirror)
+	if err != nil {
+		t.Fatalf("lock after Close: %v", err)
+	}
+	_ = lock.Unlock()
+}
+
+// A promote pauses the mirror, pulls what the primary served since the
+// last pass, and stops it for good: after the halt the primary appends
+// more and the mirror does not change; the lock is free for an adopter.
+func TestJournalMirrorPromoteFinalPullThenHalt(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		t.Run(fmt.Sprintf("loop_running=%v", running), func(t *testing.T) {
+			h := newPromoteHarness(t)
+			if !running {
+				if _, err := h.ctrl.journal.f.Pass(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				go h.ctrl.runJournalMirror(ctx)
+				h.waitMirror(t, h.p.keys[len(h.p.keys)-1])
+			}
+			last := h.p.effect(journal.EffectRoutedClose)
+			h.promote(t)
+			if !h.ctrl.halted.Load() {
+				t.Fatal("not halted after promote")
+			}
+			if !mirrorHas(t, h.mirror, last) {
+				t.Fatal("promote's final pull did not copy the last served record")
+			}
+			if running {
+				select {
+				case <-h.ctrl.journal.done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("journal loop still running after the halt")
+				}
+			}
+			before := mirrorSegments(t, h.mirror)
+			for i := 0; i < 5; i++ {
+				h.p.effect(journal.EffectSettle)
+			}
+			time.Sleep(2500 * time.Millisecond)
+			after := mirrorSegments(t, h.mirror)
+			if len(after) != len(before) {
+				t.Fatalf("mirror segments changed after the halt: %v -> %v", sortedKeys(before), sortedKeys(after))
+			}
+			for n, b := range before {
+				if !bytes.Equal(after[n], b) {
+					t.Fatalf("mirror segment %s written after the halt", n)
+				}
+			}
+			if _, err := h.ctrl.journal.f.Pass(context.Background()); !errors.Is(err, replica.ErrJournalFollowerClosed) {
+				t.Fatalf("pass after halt: %v", err)
+			}
+			lock, err := instance.TryLock(h.mirror)
+			if err != nil {
+				t.Fatalf("mirror lock still held after the halt: %v", err)
+			}
+			_ = lock.Unlock()
+			st := h.status(t)
+			if jr, _ := st["journal_replica"].(map[string]any); jr == nil || jr["enabled"] != false {
+				t.Fatalf("journal_replica after halt: %v", st["journal_replica"])
+			}
+		})
+	}
+}
+
+// A dry run and a failed pause leave the mirror following.
+func TestJournalMirrorDryRunKeepsFollowing(t *testing.T) {
+	h := newPromoteHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.ctrl.runJournalMirror(ctx)
+	h.waitMirror(t, h.p.keys[len(h.p.keys)-1])
+	req := httptest.NewRequest(http.MethodPost, "/admin/replication/promote", bytes.NewBufferString(`{"dry_run":true,"sync_final":true}`))
+	req.Header.Set("Authorization", "Bearer op-token")
+	rr := httptest.NewRecorder()
+	h.ctrl.handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("dry run %d %s", rr.Code, rr.Body.String())
+	}
+	k := h.p.effect(journal.EffectSettle)
+	h.waitMirror(t, k)
+}
+
+type promoteHarness struct {
+	p      *mirrorPrimary
+	ctrl   *standbyController
+	mirror string
+}
+
+// newPromoteHarness: a fenced primary whose peer listener serves its main
+// database and its journal, and a standby controller with the mirror on.
+func newPromoteHarness(t *testing.T) *promoteHarness {
+	t.Helper()
+	dir := t.TempDir()
+	primaryDB := filepath.Join(dir, "primary", "gateway.db")
+	standbyDB := filepath.Join(dir, "standby", "gateway.db")
+	for _, d := range []string{primaryDB, standbyDB} {
+		if err := os.MkdirAll(filepath.Dir(d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := sqlite.Open(context.Background(), primaryDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	src, err := startSource("gateway", primaryDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = src.Close() })
+	src.SetFenced(true)
+
+	p := newMirrorPrimary(t, 4096)
+	p.gen.Store(src.Identity().String())
+	p.setWrap(func(h http.Handler) http.Handler {
+		return replica.Handler(map[string]*replica.Source{"gateway": src}, replica.HandlerOptions{
+			Configured: []string{"gateway"},
+			Journal:    journalReplicationSource{j: p.journal()},
+			StatusFunc: func() replica.PeerStatus {
+				return replica.PeerStatus{Fenced: true, Generations: map[string]string{"gateway": src.Identity().String()}}
+			},
+		})
+	})
+	for i := 0; i < 5; i++ {
+		p.effect(journal.EffectSettle)
+	}
+	seed := bytes.Repeat([]byte{0x33}, replica.SeedBytes)
+	opts := replicationOptions{Role: roleStandby, PeerURL: p.srv.URL, Seed: seed, Interval: 30 * time.Second, JournalReplication: true}
+	dbs := map[string]string{"gateway": standbyDB}
+	status := newStandbyStatus([]string{"gateway"}, false, "test")
+	ctrl := newStandbyController(opts, dbs, "op-token", status)
+	ctrl.journal = newStandbyJournal(opts, standbyDB, p.client)
+	status.journal = ctrl.journal.f
+	t.Cleanup(func() { _ = ctrl.journal.f.Close() })
+	return &promoteHarness{p: p, ctrl: ctrl, mirror: replica.JournalMirrorDir(standbyDB)}
+}
+
+func (h *promoteHarness) promote(t *testing.T) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/admin/replication/promote", bytes.NewBufferString(`{"dry_run":false,"sync_final":true}`))
+	req.Header.Set("Authorization", "Bearer op-token")
+	rr := httptest.NewRecorder()
+	h.ctrl.handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("promote %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+func (h *promoteHarness) status(t *testing.T) map[string]any {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/admin/replication/status", nil)
+	req.Header.Set("Authorization", "Bearer op-token")
+	rr := httptest.NewRecorder()
+	h.ctrl.handler().ServeHTTP(rr, req)
+	var out map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func (h *promoteHarness) waitMirror(t *testing.T, k journal.Key) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !mirrorHas(t, h.mirror, k) {
+		if time.Now().After(deadline) {
+			t.Fatalf("mirror never received %s: %+v", k.RequestID, h.ctrl.journal.f.Status())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func mirrorHas(t *testing.T, dir string, k journal.Key) bool {
+	t.Helper()
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	for _, b := range mirrorSegments(t, dir) {
+		if bytes.Contains(b, []byte(`"request_id":"`+k.RequestID+`"`)) {
+			return true
+		}
+	}
+	return false
+}
+
+// rollStandbyCheck extracts check_standby_status's Python from
+// scripts/ops/gateway-roll.sh.
+func rollStandbyCheck(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "scripts", "ops", "gateway-roll.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?s)check_standby_status\(\) \{.*?<<'PY'\n(.*?)\nPY\n`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatal("check_standby_status python not found in gateway-roll.sh")
+	}
+	return string(m[1])
+}
+
+// T-8: the real standby loop with the journal mirror on, against a primary
+// without journal routes and one with them: the database copy is verified
+// exactly as before, journal_replica reports supported false/true, and
+// gateway-roll.sh's check_standby_status passes on the status JSON.
+func TestJournalMirrorStandbyStatusKeepsRollCheck(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	script := rollStandbyCheck(t)
+	for _, withJournal := range []bool{false, true} {
+		t.Run(fmt.Sprintf("primary_journal=%v", withJournal), func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			primaryDB := filepath.Join(dir, "primary", "gateway.db")
+			standbyDB := filepath.Join(dir, "standby", "gateway.db")
+			for _, d := range []string{primaryDB, standbyDB} {
+				if err := os.MkdirAll(filepath.Dir(d), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store, err := sqlite.Open(ctx, primaryDB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			addr := freePort(t)
+			primary, err := resolveReplicationOptions(envOf(map[string]string{envReplicationRole: "primary", envPeerKeySeed: testSeed, envPeerListen: addr, envJournalReplication: "on"}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sources := testSources(t, primaryDB)
+			var jsrc replica.JournalSource
+			if withJournal {
+				j, err := journal.Open(journal.Options{Dir: filepath.Join(dir, "primary", "settlement-journal"), Fsync: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer j.Close()
+				if err := j.WriteEffect(journal.Record{AccountID: "a", RequestID: "r1", WindowDate: "2027-01-01", TotalTokens: 1, MaxTotalTokens: 1}); err != nil {
+					t.Fatal(err)
+				}
+				jsrc = peerJournalSource(primary, j)
+			}
+			statusFn := func() replica.PeerStatus {
+				gens := map[string]string{}
+				for name, s := range sources {
+					gens[name] = s.Identity().String()
+				}
+				return replica.PeerStatus{Role: replica.PeerRolePrimary, Generations: gens}
+			}
+			srv, err := startPeerServerWithStatus(primary, sources, statusFn, nil, nil, jsrc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = srv.Close() }()
+
+			listen := freePort(t)
+			standby, err := resolveReplicationOptions(envOf(map[string]string{
+				envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "https://" + addr,
+				envReplicationInterval: "5", envStandbyListen: listen, envJournalReplication: "on",
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			runCtx, cancel := context.WithCancel(ctx)
+			done := make(chan int, 1)
+			go func() {
+				done <- runStandbyWithControlKeys(runCtx, standby, map[string]string{"gateway": standbyDB}, standbyControlKeys{Read: "read-token"})
+			}()
+			var body []byte
+			var st map[string]any
+			deadline := time.Now().Add(30 * time.Second)
+			for {
+				req, _ := http.NewRequest(http.MethodGet, "http://"+listen+"/admin/replication/status", nil)
+				req.Header.Set("Authorization", "Bearer read-token")
+				if resp, err := http.DefaultClient.Do(req); err == nil {
+					body = readAll(resp)
+					st = nil
+					_ = json.Unmarshal(body, &st)
+				}
+				dbs, _ := st["databases"].(map[string]any)
+				gw, _ := dbs["gateway"].(map[string]any)
+				jr, _ := st["journal_replica"].(map[string]any)
+				ready := gw != nil && gw["verified"] == true && jr != nil && jr["enabled"] == true
+				if ready && withJournal {
+					ready = jr["supported"] == true && jr["segments"] == float64(1) && jr["unsealed"] == float64(1)
+				}
+				if ready && !withJournal {
+					ready = jr["last_error"] == "unsupported"
+				}
+				if ready {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("standby status never ready: %s", body)
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			jr := st["journal_replica"].(map[string]any)
+			if jr["supported"] != withJournal {
+				t.Fatalf("journal_replica.supported = %v, want %v", jr["supported"], withJournal)
+			}
+			for _, k := range []string{"enabled", "supported", "source_database", "segments", "lag_bytes", "lag_seconds", "verified", "unsealed", "last_error"} {
+				if _, ok := jr[k]; !ok {
+					t.Fatalf("journal_replica lacks %s: %v", k, jr)
+				}
+			}
+			if dbs := st["databases"].(map[string]any); len(dbs) != 1 {
+				t.Fatalf("databases map gained entries: %v", dbs)
+			}
+			statusFile := filepath.Join(t.TempDir(), "standby-status.json")
+			if err := os.WriteFile(statusFile, body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, mode := range []string{"true", "parity", "false"} {
+				out, err := exec.Command(py, "-B", "-c", script, statusFile, mode).CombinedOutput()
+				if err != nil {
+					t.Fatalf("check_standby_status mode %s failed: %v\n%s\n%s", mode, err, out, body)
+				}
+			}
+			// Sanity: the same check refuses an unverified copy, so the
+			// pass above is not vacuous.
+			var bad map[string]any
+			_ = json.Unmarshal(body, &bad)
+			bad["databases"].(map[string]any)["gateway"].(map[string]any)["verified"] = false
+			badRaw, _ := json.Marshal(bad)
+			_ = os.WriteFile(statusFile, badRaw, 0o600)
+			if out, err := exec.Command(py, "-B", "-c", script, statusFile, "true").CombinedOutput(); err == nil {
+				t.Fatalf("check_standby_status accepted an unverified copy: %s", out)
+			}
+			cancel()
+			if code := <-done; code != 0 {
+				t.Fatalf("runStandby exit %d", code)
+			}
+			// The loop released the mirror lock before returning.
+			lock, err := instance.TryLock(replica.JournalMirrorDir(standbyDB))
+			if err != nil {
+				t.Fatalf("mirror lock after runStandby: %v", err)
+			}
+			_ = lock.Unlock()
+		})
+	}
+}
+
+func readAll(resp *http.Response) []byte {
+	defer resp.Body.Close()
+	var b bytes.Buffer
+	_, _ = b.ReadFrom(resp.Body)
+	return b.Bytes()
+}

@@ -233,7 +233,10 @@ type standbyController struct {
 	passSem chan struct{}
 	// followers are the standby loop's, by database. Set before the control
 	// listener starts; used only while holding passSem.
-	followers  map[string]*replica.Follower
+	followers map[string]*replica.Follower
+	// journal is the settlement journal mirror, nil when
+	// envJournalReplication is off. Set before the control listener starts.
+	journal    *standbyJournal
 	cancelMu   sync.Mutex
 	passCancel context.CancelFunc
 
@@ -479,12 +482,29 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		writeControlError(w, http.StatusConflict, "follower_pause_timeout", "Timed out waiting for active standby sync pass to pause")
 		return
 	}
+	// The journal mirror pauses with the database passes.
+	jWaitCtx, jWaitCancel := context.WithTimeout(r.Context(), standbyPauseTimeout)
+	err = c.pauseJournal(jWaitCtx)
+	jWaitCancel()
+	if err != nil {
+		if !c.halted.Load() {
+			c.pauseReq.Store(false)
+			c.signalUnpause()
+		}
+		c.releasePass()
+		writeControlError(w, http.StatusConflict, "follower_pause_timeout", "Timed out waiting for active standby sync pass to pause")
+		return
+	}
 	keepHalted := c.halted.Load()
 	defer func() {
 		if !keepHalted {
 			c.pauseReq.Store(false)
 			c.signalUnpause()
+		} else {
+			// Halted for good: the journal mirror never writes again.
+			c.stopJournal()
 		}
+		c.resumeJournal()
 		c.releasePass()
 	}()
 
@@ -567,6 +587,11 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	}
 	for name, prev := range alreadyDone {
 		promSummary.Databases[name] = prev
+	}
+	if !req.DryRun && !keepHalted {
+		// One last best-effort copy of the primary's journal (bounded; no
+		// adoption here).
+		c.finalJournalPull(r.Context())
 	}
 	if !req.DryRun && !keepHalted && c.repl.Auto {
 		if err := recordPromotion(promoteCtx, c.repl, c.dbs[mainDatabase], syncFinal); err != nil {

@@ -13,12 +13,15 @@ import (
 )
 
 type dbReplicaStatus struct {
-	Verified         bool
-	VerifiedAt       time.Time
-	LastPassDuration time.Duration
-	Stopped          bool
-	Retired          bool
-	LastError        string
+	Verified   bool
+	VerifiedAt time.Time
+	// VerifiedPassStart is when the last verified pass started: every
+	// primary write committed before it is in the copy.
+	VerifiedPassStart time.Time
+	LastPassDuration  time.Duration
+	Stopped           bool
+	Retired           bool
+	LastError         string
 }
 
 type certReplicaStatus struct {
@@ -40,6 +43,9 @@ type standbyStatus struct {
 	certsParity    bool
 	manifestError  string
 	manifestSeen   bool
+	// journal is the settlement journal mirror (nil when
+	// envJournalReplication is off). Set before the listener starts.
+	journal *replica.JournalFollower
 }
 
 func newStandbyStatus(dbNames []string, certsEnabled bool, ver string) *standbyStatus {
@@ -72,6 +78,28 @@ func (s *standbyStatus) recordDBPass(name string, verified bool, dur time.Durati
 	}
 }
 
+// recordDBVerifiedPassStart records when a verified pass of name started.
+func (s *standbyStatus) recordDBVerifiedPassStart(name string, start time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st, ok := s.dbs[name]; ok && st.Verified {
+		st.VerifiedPassStart = start.UTC()
+	}
+}
+
+// lastVerifiedPassStart returns when the last verified pass of name started
+// (standby clock), so that every primary write committed before then is in
+// the copy. ok is false before the first verified pass of this process.
+func (s *standbyStatus) lastVerifiedPassStart(name string) (time.Time, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	st, ok := s.dbs[name]
+	if !ok || st.VerifiedPassStart.IsZero() {
+		return time.Time{}, false
+	}
+	return st.VerifiedPassStart, true
+}
+
 func (s *standbyStatus) recordDBRetired(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -82,6 +110,7 @@ func (s *standbyStatus) recordDBRetired(name string) {
 	}
 	st.Verified = false
 	st.VerifiedAt = time.Time{}
+	st.VerifiedPassStart = time.Time{}
 	st.LastPassDuration = 0
 	st.Stopped = false
 	st.Retired = true
@@ -149,6 +178,10 @@ type standbyReadyzResponse struct {
 	ManifestError  string                     `json:"manifest_error,omitempty"`
 	Databases      map[string]readyzDBPayload `json:"databases"`
 	Certs          readyzCertsPayload         `json:"certs"`
+	// JournalReplica is the settlement journal mirror, top level: it is
+	// never an entry of Databases (gateway-roll.sh requires each of those
+	// verified) nor a parity key.
+	JournalReplica *journalReplicaPayload `json:"journal_replica"`
 }
 
 func (s *standbyStatus) readyzPayload(now time.Time) standbyReadyzResponse {
@@ -200,6 +233,7 @@ func (s *standbyStatus) readyzPayload(now time.Time) standbyReadyzResponse {
 		}
 		resp.Certs.LagSeconds = &lag
 	}
+	resp.JournalReplica = journalReplicaStatus(s.journal, now)
 	return resp
 }
 
@@ -274,6 +308,7 @@ func (s *standbyStatus) prometheus(now time.Time) string {
 			fmt.Fprintf(&b, "gateway_replication_certs_lag_seconds %.3f\n", lag)
 		}
 	}
+	journalReplicaMetrics(&b, s.journal, now)
 	return b.String()
 }
 

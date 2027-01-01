@@ -81,6 +81,9 @@ func resolveMeasuredRelayBinding(cfg config.RouterBackendConfig, liveBaseModels 
 			addLeg(u.BaseURL, u.APIKey)
 		}
 	}
+	for _, vm := range cfg.VideoModels {
+		addLeg(vm.BaseURL, vm.APIKey)
+	}
 
 	switch {
 	case strings.TrimSpace(cfg.RelayBaseURL) != "":
@@ -371,12 +374,217 @@ func validateCombinedModelsWithPolicy(
 	return nil
 }
 
-// applyDynamicRelayRoutesWithCommit validates, hydrates non-shadowed routes,
-// commits the runtime policy callback, stores the UNFILTERED dynamic route
-// descriptors (so future snapshot removals restore dual-run routes), and swaps
-// routerBackendState under a single m.reloadMu hold.
+// applyDynamicRelayRoutesWithCommit preserves the existing text-only helper
+// signature while delegating to applyDynamicRoutesWithCommit.
 func (m *routerBackendManager) applyDynamicRelayRoutesWithCommit(
 	routes []GatewayPolicyRelayRoute,
+	pol *RuntimePolicy,
+	now time.Time,
+	commitPolicy func(),
+) error {
+	return m.applyDynamicRoutesWithCommit(routes, nil, pol, now, commitPolicy)
+}
+
+func mergeStaticAndDynamicVideoModels(
+	staticModels, hydrated []config.RouterBackendVideoModelConfig,
+) []config.RouterBackendVideoModelConfig {
+	out := make([]config.RouterBackendVideoModelConfig, 0, len(staticModels)+len(hydrated))
+	out = append(out, staticModels...)
+	out = append(out, hydrated...)
+	return out
+}
+
+func filterNonShadowedDynamicVideoRoutes(
+	baseModels []config.RouterBackendModelConfig,
+	staticVideoModels []config.RouterBackendVideoModelConfig,
+	routes []GatewayPolicyVideoRelayRoute,
+	pol *RuntimePolicy,
+) ([]GatewayPolicyVideoRelayRoute, error) {
+	if len(routes) == 0 {
+		return nil, nil
+	}
+	sealedExact := make(map[string]string)
+	sealedNorm := make(map[string]string)
+	for _, m := range baseModels {
+		if !isSealedStaticModel(m) {
+			continue
+		}
+		for _, candidate := range append([]string{m.ID}, m.Aliases...) {
+			trimmed := strings.TrimSpace(candidate)
+			if trimmed == "" {
+				continue
+			}
+			sealedExact[strings.ToLower(trimmed)] = m.ID
+			if norm := config.NormalizeModelKey(trimmed); norm != "" {
+				sealedNorm[norm] = m.ID
+			}
+		}
+	}
+	staticVideoExact := make(map[string]struct{}, len(staticVideoModels)*2)
+	staticVideoNorm := make(map[string]struct{}, len(staticVideoModels)*2)
+	for _, vm := range staticVideoModels {
+		for _, candidate := range append([]string{vm.ID}, vm.Aliases...) {
+			trimmed := strings.TrimSpace(candidate)
+			if trimmed == "" {
+				continue
+			}
+			staticVideoExact[strings.ToLower(trimmed)] = struct{}{}
+			if norm := normalizeDynamicRelayModel(trimmed, pol); norm != "" {
+				staticVideoNorm[norm] = struct{}{}
+			}
+		}
+	}
+	out := make([]GatewayPolicyVideoRelayRoute, 0, len(routes))
+	for _, d := range routes {
+		for _, candidate := range append([]string{d.ID}, d.Aliases...) {
+			trimmed := strings.TrimSpace(candidate)
+			if trimmed == "" {
+				continue
+			}
+			if owner, hit := sealedExact[strings.ToLower(trimmed)]; hit {
+				return nil, fmt.Errorf("dynamic video_relay_routes entry %q collides with sealed TEE route %q", d.ID, owner)
+			}
+			if norm := normalizeDynamicRelayModel(trimmed, pol); norm != "" {
+				if owner, hit := sealedNorm[norm]; hit {
+					return nil, fmt.Errorf("dynamic video_relay_routes entry %q collides with sealed TEE route %q under normalization", d.ID, owner)
+				}
+			}
+		}
+		shadowed := false
+		for _, candidate := range append([]string{d.ID}, d.Aliases...) {
+			trimmed := strings.TrimSpace(candidate)
+			if trimmed == "" {
+				continue
+			}
+			if _, hit := staticVideoExact[strings.ToLower(trimmed)]; hit {
+				shadowed = true
+				break
+			}
+			if norm := normalizeDynamicRelayModel(trimmed, pol); norm != "" {
+				if _, hit := staticVideoNorm[norm]; hit {
+					shadowed = true
+					break
+				}
+			}
+		}
+		if shadowed {
+			continue
+		}
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+func hydrateDynamicVideoRelayRouteModels(
+	cfg config.RouterBackendConfig,
+	baseModels []config.RouterBackendModelConfig,
+	nonShadowed []GatewayPolicyVideoRelayRoute,
+) ([]config.RouterBackendVideoModelConfig, error) {
+	if len(nonShadowed) == 0 {
+		return nil, nil
+	}
+	origin, apiKey, err := resolveMeasuredRelayBinding(cfg, baseModels)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]config.RouterBackendVideoModelConfig, 0, len(nonShadowed))
+	for _, r := range nonShadowed {
+		if _, ok := allowedGatewayPolicyVideoRelayPaths[r.RelayPath]; !ok {
+			return nil, fmt.Errorf("dynamic video_relay_routes entry %q uses disallowed relay_path %q", r.ID, r.RelayPath)
+		}
+		out = append(out, config.RouterBackendVideoModelConfig{
+			ID:                 r.ID,
+			UpstreamID:         r.UpstreamID,
+			Aliases:            append([]string(nil), r.Aliases...),
+			OwnedBy:            r.OwnedBy,
+			BaseURL:            origin + r.RelayPath,
+			APIKey:             apiKey,
+			Sizes:              append([]string(nil), r.Sizes...),
+			Seconds:            append([]int(nil), r.Seconds...),
+			TimeoutSeconds:     r.TimeoutSeconds,
+			ContentTTLSeconds:  r.ContentTTLSeconds,
+			InputReference:     r.InputReference,
+			InputReferenceMode: r.InputReferenceMode,
+			BuyerRef:           r.BuyerRef,
+		})
+	}
+	return out, nil
+}
+
+func validateCombinedVideoModelsWithPolicy(
+	cfg config.RouterBackendConfig,
+	baseModels, hydratedText []config.RouterBackendModelConfig,
+	hydratedVideos []config.RouterBackendVideoModelConfig,
+	pol *RuntimePolicy,
+) error {
+	if len(hydratedVideos) == 0 {
+		return nil
+	}
+	combinedCfg := cfg
+	combinedCfg.VideoModels = mergeStaticAndDynamicVideoModels(cfg.VideoModels, hydratedVideos)
+	if err := config.ValidateRouterBackendVideoModels(combinedCfg); err != nil {
+		return fmt.Errorf("dynamic video_relay_routes validation failed: %w", err)
+	}
+	textExact := make(map[string]string, (len(baseModels)+len(hydratedText))*2)
+	textNorm := make(map[string]string, (len(baseModels)+len(hydratedText))*2)
+	for _, tm := range effectiveBaseModels(baseModels, hydratedText) {
+		for _, tok := range append([]string{tm.ID}, tm.Aliases...) {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed == "" {
+				continue
+			}
+			textExact[strings.ToLower(trimmed)] = tm.ID
+			if norm := normalizeDynamicRelayModel(trimmed, pol); norm != "" {
+				textNorm[norm] = tm.ID
+			}
+		}
+	}
+	audioExact := make(map[string]string, len(cfg.AudioModels)*2)
+	for _, am := range cfg.AudioModels {
+		for _, tok := range append([]string{am.ID}, am.Aliases...) {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed == "" {
+				continue
+			}
+			audioExact[strings.ToLower(trimmed)] = am.ID
+		}
+	}
+	for _, vm := range hydratedVideos {
+		for _, tok := range append([]string{vm.ID}, vm.Aliases...) {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed == "" {
+				continue
+			}
+			low := strings.ToLower(trimmed)
+			if owner, hit := textExact[low]; hit {
+				return fmt.Errorf("dynamic video_relay_routes entry %q collides with text model %q", vm.ID, owner)
+			}
+			if norm := normalizeDynamicRelayModel(trimmed, pol); norm != "" {
+				if owner, hit := textNorm[norm]; hit {
+					return fmt.Errorf("dynamic video_relay_routes entry %q collides with text model %q under normalization", vm.ID, owner)
+				}
+			}
+			if owner, hit := audioExact[low]; hit {
+				return fmt.Errorf("dynamic video_relay_routes entry %q collides with audio model %q", vm.ID, owner)
+			}
+			if pol != nil {
+				if mappedCanon, inPub := pol.PublicModelIDs[strings.TrimPrefix(low, "malibu/")]; inPub && mappedCanon != vm.ID {
+					return fmt.Errorf("dynamic video_relay_routes entry %q collides with public_model_ids entry for %q", vm.ID, mappedCanon)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// applyDynamicRoutesWithCommit validates both text relay_routes and
+// video_relay_routes, hydrates non-shadowed routes, commits the runtime policy
+// callback, stores the UNFILTERED dynamic route descriptors (so future snapshot
+// removals restore dual-run routes), and atomically swaps routerBackendState
+// and mergedVideoModels under a single m.reloadMu hold.
+func (m *routerBackendManager) applyDynamicRoutesWithCommit(
+	routes []GatewayPolicyRelayRoute,
+	videoRoutes []GatewayPolicyVideoRelayRoute,
 	pol *RuntimePolicy,
 	now time.Time,
 	commitPolicy func(),
@@ -402,6 +610,17 @@ func (m *routerBackendManager) applyDynamicRelayRoutesWithCommit(
 	if err := validateCombinedModelsWithPolicy(m.cfg, m.baseModels, hydrated, pol); err != nil {
 		return err
 	}
+	nonShadowedVideos, err := filterNonShadowedDynamicVideoRoutes(m.baseModels, m.cfg.VideoModels, videoRoutes, pol)
+	if err != nil {
+		return err
+	}
+	hydratedVideos, err := hydrateDynamicVideoRelayRouteModels(m.cfg, m.baseModels, nonShadowedVideos)
+	if err != nil {
+		return err
+	}
+	if err := validateCombinedVideoModelsWithPolicy(m.cfg, m.baseModels, hydrated, hydratedVideos, pol); err != nil {
+		return err
+	}
 
 	if commitPolicy != nil {
 		commitPolicy()
@@ -409,6 +628,10 @@ func (m *routerBackendManager) applyDynamicRelayRoutesWithCommit(
 
 	m.dynamicRelayRoutes = cloneGatewayPolicyRelayRoutes(routes)
 	m.dynamicRelayModels = append([]config.RouterBackendModelConfig(nil), hydrated...)
+	m.dynamicVideoRoutes = cloneGatewayPolicyVideoRelayRoutes(videoRoutes)
+	m.dynamicVideoModels = append([]config.RouterBackendVideoModelConfig(nil), hydratedVideos...)
+	mergedVideos := mergeStaticAndDynamicVideoModels(m.cfg.VideoModels, m.dynamicVideoModels)
+	m.mergedVideoModels.Store(&mergedVideos)
 	cur := m.state.Load()
 	var prevSlots map[string]*routedModelSlots
 	var snapVer int64

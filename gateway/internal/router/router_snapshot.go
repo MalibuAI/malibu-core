@@ -572,6 +572,26 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		}
 		return m.statusLocked(), verr
 	}
+	nonShadowedVid, vferr := filterNonShadowedDynamicVideoRoutes(snap.Models, m.cfg.VideoModels, m.dynamicVideoRoutes, pol)
+	if vferr != nil {
+		if !dryRun {
+			m.lastReloadErr = vferr.Error()
+		}
+		return m.statusLocked(), vferr
+	}
+	hydratedVid, vherr := hydrateDynamicVideoRelayRouteModels(m.cfg, snap.Models, nonShadowedVid)
+	if vherr != nil {
+		if !dryRun {
+			m.lastReloadErr = vherr.Error()
+		}
+		return m.statusLocked(), vherr
+	}
+	if vverr := validateCombinedVideoModelsWithPolicy(m.cfg, snap.Models, hydratedDyn, hydratedVid, pol); vverr != nil {
+		if !dryRun {
+			m.lastReloadErr = vverr.Error()
+		}
+		return m.statusLocked(), vverr
+	}
 	if dryRun {
 		effBase := effectiveBaseModels(snap.Models, hydratedDyn)
 		merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(m.cfg, effBase, m.discoveredModels, m.discoveredPresence, normFn)
@@ -605,6 +625,9 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 	// Keep unfiltered m.dynamicRelayRoutes intact so later snapshot removals
 	// automatically restore previously shadowed dynamic routes.
 	m.dynamicRelayModels = hydratedDyn
+	m.dynamicVideoModels = hydratedVid
+	mergedVideos := mergeStaticAndDynamicVideoModels(m.cfg.VideoModels, m.dynamicVideoModels)
+	m.mergedVideoModels.Store(&mergedVideos)
 	effBase := effectiveBaseModels(m.baseModels, m.dynamicRelayModels)
 	merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(m.cfg, effBase, m.discoveredModels, m.discoveredPresence, normFn)
 	m.logHiddenDiscoveryDuplicates(hidden)

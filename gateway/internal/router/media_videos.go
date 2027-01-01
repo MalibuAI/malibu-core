@@ -136,6 +136,9 @@ func (s *Server) videoModels() []config.RouterBackendVideoModelConfig {
 	if s.routerBackend == nil {
 		return nil
 	}
+	if ptr := s.routerBackend.mergedVideoModels.Load(); ptr != nil {
+		return *ptr
+	}
 	return s.routerBackend.cfg.VideoModels
 }
 

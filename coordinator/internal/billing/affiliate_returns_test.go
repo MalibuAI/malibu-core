@@ -230,9 +230,6 @@ func apoCredit(t *testing.T, s *Store, a string, now time.Time) {
 	ok(t, s.FinishStripeCardLookup(ctx, "pi_"+a, "", true, now))
 }
 
-// The commission of a blocked and disputed referral is taken once, in whatever
-// order the dispute (D), the block (B) and the cancellation (C) come.
-// A debt that waits for a prepared payout cannot be escaped by converting.
 // One payment cancels its own amount once, however often it is disputed.
 func TestAffiliateRepeatedDisputeCancelsOnce(t *testing.T) {
 	s, ctx, now := auSetup(t)

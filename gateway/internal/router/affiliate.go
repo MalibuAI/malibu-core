@@ -300,7 +300,6 @@ func (s *Server) handlePayoutAccountProxy(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-
 	s.proxyInternalAccountRoute(w, r, validation.AccountID, method, payoutUpstreamPrefix, route, nil)
 }
 

@@ -653,7 +653,7 @@ SELECT COALESCE((SELECT SUM(credited_credits - clawback_offset_credits - refunde
 			allowScan: []string{"mine", "others", "json_each"}},
 		{name: "buyer gift room", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
-SELECT kind, credits - taken_credits - collected_credits, paid_at_utc FROM affiliate_buyer_gifts WHERE account_id = ?`, want: []string{"(account_id=?)"}},
+SELECT kind, CASE WHEN returned_final = 1 THEN credits - taken_credits - collected_credits ELSE credits END, paid_at_utc FROM affiliate_buyer_gifts WHERE account_id = ?`, want: []string{"(account_id=?)"}},
 		{name: "buyer gift payer lookup", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
 SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ? AND card_fingerprint = ''
@@ -676,6 +676,9 @@ UPDATE affiliate_buyer_gifts
 SELECT kind, credits, taken_credits, collected_credits, status = 'granted' AND returned_credits < credits, granted_at_utc FROM affiliate_buyer_gifts WHERE account_id = ? ORDER BY granted_at_utc, kind`, want: []string{"(account_id=?)"}},
 		{name: "affiliate queue retry", class: "periodic", src: "affiliate_queue.go",
 			sql: `UPDATE affiliate_queue SET due_ms = ? WHERE id = ?`, want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "buyer gift blocked", class: "periodic", src: "affiliate_buyer_gifts.go",
+			sql: `
+SELECT credits - taken_credits - collected_credits FROM affiliate_buyer_gifts WHERE account_id = ? AND kind = ?`, want: []string{"(account_id=? AND kind=?)"}},
 		{name: "buyer gift waiting", class: "hot", src: "affiliate_buyer_gifts.go",
 			srcText: "`\nSELECT EXISTS(SELECT 1 FROM affiliate_queue WHERE account_id = ?1 AND kind = '`+affiliateQueueGiftTopup+`')\n    OR EXISTS(SELECT 1 FROM pending_promo_grants WHERE account_id = ?1 AND status = 'pending' AND is_first_purchase = 1)`", want: []string{"idx_affiliate_queue_account"}},
 		{name: "relay-blind unrecorded sweep", src: "code", class: "periodic", sql: unrecordedRelayBlindSweepSQL},

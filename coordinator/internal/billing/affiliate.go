@@ -1270,7 +1270,7 @@ UPDATE affiliate_ledger
 		return fmt.Errorf("affiliate: clamp partially settled ledger: %w", err)
 	}
 	if newlyBlocked > 0 {
-		var grantedBonus int64
+		var grantedBonus, clawback int64
 		bonusErr := conn.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT amount_credits FROM promo_credit_events WHERE account_id = ?1 AND idempotency_key = ?2), 0)
      - COALESCE((SELECT taken_credits + collected_credits FROM affiliate_buyer_gifts WHERE account_id = ?1 AND kind = 'topup'), 0)
@@ -1284,7 +1284,7 @@ SELECT COALESCE((SELECT amount_credits FROM promo_credit_events WHERE account_id
 			if balErr != nil {
 				return balErr
 			}
-			clawback := min(grantedBonus, bal.Available())
+			clawback = min(grantedBonus, bal.Available())
 			if clawback > 0 {
 				if _, err := conn.ExecContext(ctx, `
 UPDATE promo_credit_balances
@@ -1296,8 +1296,8 @@ UPDATE promo_credit_balances
 				}
 			}
 		}
-		if _, err := conn.ExecContext(ctx, `UPDATE affiliate_buyer_gifts SET status = 'blocked' WHERE account_id = ?`, referredAccountID); err != nil {
-			return fmt.Errorf("affiliate: block buyer gifts: %w", err)
+		if err := blockBuyerGiftsTx(ctx, conn, referredAccountID, clawback); err != nil {
+			return err
 		}
 	}
 	return nil

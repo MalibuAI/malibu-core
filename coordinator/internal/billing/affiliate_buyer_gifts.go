@@ -41,7 +41,6 @@ CREATE TABLE IF NOT EXISTS affiliate_buyer_gifts (
     PRIMARY KEY(account_id, kind),
     CHECK(taken_credits + collected_credits <= credits AND returned_credits <= credits)
 );
-CREATE INDEX IF NOT EXISTS idx_affiliate_buyer_gifts_granted ON affiliate_buyer_gifts(granted_at_utc, account_id);
 CREATE INDEX IF NOT EXISTS idx_affiliate_buyer_gifts_payer ON affiliate_buyer_gifts(payer_ref, granted_at_utc) WHERE payer_ref <> '';
 -- Alipay and WeChat Pay accounts that paid for an account.
 CREATE TABLE IF NOT EXISTS account_payer_wallets (
@@ -86,10 +85,11 @@ type BuyerGiftSummary struct {
 
 // buyerGiftRoomQ returns how much of a gift of kind paid for at paidAt still
 // fits under the shared limit, and when the offer ends. open is false when the
-// gift was given before or its window has passed.
+// gift was given before or its window has passed. A gift held back by an open
+// dispute counts in full, as a won dispute gives it back.
 func buyerGiftRoomQ(ctx context.Context, q allowanceDB, cfg config.AffiliateConfig, accountID, kind string, paidAt time.Time) (room int64, expires time.Time, open bool, err error) {
 	rows, err := q.QueryContext(ctx, `
-SELECT kind, credits - taken_credits - collected_credits, paid_at_utc FROM affiliate_buyer_gifts WHERE account_id = ?`, accountID)
+SELECT kind, CASE WHEN returned_final = 1 THEN credits - taken_credits - collected_credits ELSE credits END, paid_at_utc FROM affiliate_buyer_gifts WHERE account_id = ?`, accountID)
 	if err != nil {
 		return 0, time.Time{}, false, fmt.Errorf("buyer gift: room: %w", err)
 	}
@@ -133,6 +133,8 @@ type buyerGiftPurchase struct {
 }
 
 const (
+	// buyerGiftUnlimitedSQL leaves out fees of a discounted invoice: a gift is never
+	// stacked with a promo code. The first later fee at full price brings the gift.
 	buyerGiftReferredSQL = `
    AND aa.attributed_at_utc >= ?
    AND aa.blocked_reason IN ('', '` + affiliateBlockedReferrerClosed + `')
@@ -144,6 +146,10 @@ SELECT p.account_id, aa.referrer_account_id, p.id, '', p.price_credits, p.create
  WHERE p.id = ?` + buyerGiftReferredSQL + `
    AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = p.id)
    AND NOT EXISTS (SELECT 1 FROM unlimited_subscription_invoices i WHERE ` + unlimitedTrialInvoiceMatchSQL + `)
+   AND NOT EXISTS (SELECT 1 FROM unlimited_subscription_invoices v
+                    WHERE v.account_id = p.account_id AND (v.promo_code <> '' OR v.discount_cents > 0)
+                      AND (v.charge_id = p.id OR p.idempotency_key = 'stripe:' || v.stripe_invoice_id
+                           OR substr(p.idempotency_key, 1, length(v.stripe_invoice_id) + 8) = 'stripe:' || v.stripe_invoice_id || ':'))
    AND NOT (` + unlimitedChargePaymentVoidSQL + `)`
 
 	// firstCardTopupSQL is the first Stripe payment of account ?1 that was not made
@@ -302,10 +308,11 @@ func buyerGiftPayerQ(ctx context.Context, q allowanceDB, accountID, referrerID, 
 		return out, err
 	}
 	keys := make([]string, 0, len(known)+len(wallets))
-	for _, m := range []map[string]bool{known, wallets} {
-		for k := range m {
-			keys = append(keys, k)
-		}
+	for k := range known {
+		keys = append(keys, k)
+	}
+	for k := range wallets {
+		keys = append(keys, strings.ToLower(k))
 	}
 	list, err := json.Marshal(keys)
 	if err != nil {
@@ -317,9 +324,11 @@ func buyerGiftPayerQ(ctx context.Context, q allowanceDB, accountID, referrerID, 
 	if out.unknown, err = hasRow(ctx, q, "buyer gift payer lookup", `
 SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ? AND card_fingerprint = ''
                AND ((card_lookup_method_id <> '' AND card_lookup_tries < ?) OR created_at_utc > ?))`,
-		accountID, StripeCardLookupMaxTries, now.UTC().Add(-affiliateGiftRetry).Format(affiliateSinceLayout)); err != nil || out.unknown {
+		accountID, StripeCardLookupMaxTries, now.UTC().Add(-affiliateGiftRetry).Format(affiliateSinceLayout)); err != nil {
 		return out, err
 	}
+	// The limit below also holds while a payer is unknown: a crypto top-up gets its
+	// gift at once and does not wait for the card of another payment.
 	var shared string
 	if err := q.QueryRowContext(ctx, `
 SELECT COALESCE(MIN(lower(payer)), '') FROM prepaid_payments
@@ -370,7 +379,7 @@ INSERT OR IGNORE INTO account_payer_wallets (account_id, wallet_key, updated_at_
 }
 
 const buyerGiftReturnsSQL = `
-SELECT g.rowid, g.account_id, g.kind, g.credits, g.rate_bps, g.taken_credits, g.collected_credits, g.returned_credits, g.returned_final,
+SELECT g.rowid, g.account_id, g.kind, g.status = 'blocked', g.credits, g.rate_bps, g.taken_credits, g.collected_credits, g.returned_credits, g.returned_final,
        g.charge_id > 0 AND (EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = g.charge_id) OR (` + unlimitedChargePaymentVoidSQL + `)),
        COALESCE(pay.credited_credits - pay.clawback_offset_credits, 0), COALESCE(pay.refunded_credits, 0),
        EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id = g.account_id AND g.payment_intent_id <> '' AND d.payment_intent_id = g.payment_intent_id AND d.status = 'open'),
@@ -378,14 +387,16 @@ SELECT g.rowid, g.account_id, g.kind, g.credits, g.rate_bps, g.taken_credits, g.
   FROM affiliate_buyer_gifts g
   LEFT JOIN plan_fee_charges p ON p.id = g.charge_id
   LEFT JOIN prepaid_stripe_payments pay ON pay.payment_intent_id = g.payment_intent_id
- WHERE g.rowid > ? AND g.status = 'granted'
+ WHERE g.rowid > ?
  ORDER BY g.rowid LIMIT ?`
 
 // returnBuyerGiftsTx moves each gift to what its payment still earns. Unused
 // credit is removed. Used credit of a top-up gift is charged to the paid balance
 // and then owed, once the refund or lost dispute is final. Used credit of an
 // Unlimited gift is not charged here: the refund itself is reduced by it. A won
-// dispute gives a top-up gift back. It checks the next batch of gifts.
+// dispute gives a top-up gift back. A blocked gift lost its unused credit when it
+// was blocked, so only its used credit is still settled. It checks the next batch
+// of gifts.
 func returnBuyerGiftsTx(ctx context.Context, conn *sql.Conn, now time.Time) error {
 	after, err := affiliateCursorTx(ctx, conn, affiliateCursorGifts)
 	if err != nil {
@@ -398,7 +409,7 @@ func returnBuyerGiftsTx(ctx context.Context, conn *sql.Conn, now time.Time) erro
 	type change struct {
 		account, kind            string
 		taken, collected, target int64
-		final                    bool
+		final, blocked           bool
 	}
 	var changes []change
 	var last int64
@@ -407,7 +418,7 @@ func returnBuyerGiftsTx(ctx context.Context, conn *sql.Conn, now time.Time) erro
 		var c change
 		var credits, bps, returned, paid, refunded int64
 		var wasFinal, feeReturned, open, lost bool
-		if err := rows.Scan(&last, &c.account, &c.kind, &credits, &bps, &c.taken, &c.collected, &returned, &wasFinal, &feeReturned, &paid, &refunded, &open, &lost); err != nil {
+		if err := rows.Scan(&last, &c.account, &c.kind, &c.blocked, &credits, &bps, &c.taken, &c.collected, &returned, &wasFinal, &feeReturned, &paid, &refunded, &open, &lost); err != nil {
 			_ = rows.Close()
 			return err
 		}
@@ -435,14 +446,19 @@ func returnBuyerGiftsTx(ctx context.Context, conn *sql.Conn, now time.Time) erro
 	for _, c := range changes {
 		promoDelta := int64(0)
 		if have := c.taken + c.collected; have > c.target {
-			promoDelta = min(c.taken, have-c.target)
-			c.taken -= promoDelta
-		} else if due := c.target - have; due > 0 {
-			bal, err := promoBalance(ctx, conn, c.account)
-			if err != nil {
-				return err
+			if !c.blocked {
+				promoDelta = min(c.taken, have-c.target)
+				c.taken -= promoDelta
 			}
-			take := min(due, bal.Available())
+		} else if due := c.target - have; due > 0 {
+			take := int64(0)
+			if !c.blocked {
+				bal, err := promoBalance(ctx, conn, c.account)
+				if err != nil {
+					return err
+				}
+				take = min(due, bal.Available())
+			}
 			promoDelta = -take
 			c.taken += take
 			if used := due - take; used > 0 && c.final && c.kind == buyerGiftTopup {
@@ -463,6 +479,29 @@ UPDATE affiliate_buyer_gifts
    SET taken_credits = ?, collected_credits = ?, returned_credits = ?, returned_final = ?, updated_at_utc = ?
  WHERE account_id = ? AND kind = ?`, c.taken, c.collected, c.target, c.final, now.UTC().Format(unlimTSFmt), c.account, c.kind); err != nil {
 			return fmt.Errorf("buyer gift: record return: %w", err)
+		}
+	}
+	return nil
+}
+
+// blockBuyerGiftsTx ends the gifts of a blocked referral and notes the unused
+// credit that was removed, so a later refund settles only what was used.
+func blockBuyerGiftsTx(ctx context.Context, conn *sql.Conn, accountID string, removed int64) error {
+	for _, kind := range []string{buyerGiftTopup, buyerGiftUnlimited} {
+		var kept int64
+		err := conn.QueryRowContext(ctx, `
+SELECT credits - taken_credits - collected_credits FROM affiliate_buyer_gifts WHERE account_id = ? AND kind = ?`, accountID, kind).Scan(&kept)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("buyer gift: load blocked: %w", err)
+		}
+		part := min(removed, kept)
+		removed -= part
+		if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_buyer_gifts SET status = 'blocked', taken_credits = taken_credits + ? WHERE account_id = ? AND kind = ?`, part, accountID, kind); err != nil {
+			return fmt.Errorf("buyer gift: block: %w", err)
 		}
 	}
 	return nil
@@ -519,7 +558,7 @@ SELECT kind, credits, taken_credits, collected_credits, status = 'granted' AND r
 	if err != nil {
 		return out, fmt.Errorf("buyer gift: summary: %w", err)
 	}
-	var spent []int64
+	var held []int64 // of gifts that may still have unused credit
 	for rows.Next() {
 		var g BuyerGift
 		var collected int64
@@ -528,24 +567,28 @@ SELECT kind, credits, taken_credits, collected_credits, status = 'granted' AND r
 			_ = rows.Close()
 			return out, err
 		}
-		out.Gifts = append(out.Gifts, g)
-		held := int64(0)
+		// What was not taken back from a returned or blocked gift was used.
+		g.UsedCredits = g.Credits - g.TakenCredits - collected
+		open := int64(0)
 		if active {
-			held = g.Credits - g.TakenCredits - collected
+			open = g.UsedCredits
 		}
-		spent = append(spent, held)
+		held = append(held, open)
+		out.Gifts = append(out.Gifts, g)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return out, fmt.Errorf("buyer gift: iterate summary: %w", err)
 	}
-	if len(spent) > 0 {
+	if len(held) > 0 {
 		bal, err := promoBalance(ctx, q, accountID)
 		if err != nil {
 			return out, err
 		}
 		// A refund takes the unused credit first, so only the rest was used.
-		for i, held := range spent {
-			out.Gifts[i].UsedCredits = max(held-bal.Available(), 0)
+		for i, open := range held {
+			if open > 0 {
+				out.Gifts[i].UsedCredits = max(open-bal.Available(), 0)
+			}
 		}
 	}
 	if !cfg.Enabled {

@@ -2,6 +2,8 @@ package billing
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -219,4 +221,106 @@ func TestBuyerGiftSelfReferralTakesUnusedGiftsBack(t *testing.T) {
 	in.BillingReason = "subscription_cycle"
 	uMint(t, s, in, d1)
 	bgPromo(t, s, "u1", 1_000_000, d1)
+}
+
+// A discounted month brings no gift, the first later month at full price does.
+func TestBuyerGiftNotStackedWithUnlimitedPromo(t *testing.T) {
+	s, _, now := bgSetup(t)
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), now)
+	mx(t, s, `UPDATE unlimited_subscription_invoices SET discount_cents = 2610, promo_code = 'HALF' WHERE stripe_invoice_id = 'i1'`)
+	bgPromo(t, s, "u1", 0, uMn(now, 1))
+	d1 := uDy(now, 30)
+	in := uInv("i2", "s1", "u1", "p2", d1)
+	in.BillingReason = "subscription_cycle"
+	uMint(t, s, in, d1)
+	bgPromo(t, s, "u1", 5_000_000, uMn(d1, 1))
+}
+
+// A card payment whose payer is unknown does not lift the limit for a shared
+// sender, and its gifts are counted.
+func TestBuyerGiftUnknownCardKeepsSharedSenderLimit(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	for i := range buyerGiftSharedPayerLimit + 2 {
+		a := fmt.Sprintf("x%d", i)
+		auAttr(t, s, "ref", a, now)
+		ok(t, e2(s.BindStripeCustomer(ctx, a, "cus_"+a, now)))
+		ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: "pi_" + a,
+			AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 9_000_000, PaymentMethodID: "pm_" + a}, now)))
+		ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			if _, err := conn.ExecContext(ctx, `INSERT INTO prepaid_payments (nonce, account_id, payer, pay_to, amount_credits, from_block, valid_before, status, created_at_utc) VALUES (?, ?, '0xexchange', 'x', 100000000, 0, 0, 'credited', ?)`,
+				fmt.Sprintf("tx:base_hd:%d", i), a, now.Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			got, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), a, "0xexchange", 100_000_000, now)
+			if want := i < buyerGiftSharedPayerLimit; (got > 0) != want {
+				t.Errorf("buyer %d got %d", i, got)
+			}
+			return err
+		}))
+	}
+}
+
+// A used top-up gift is still charged when the referral was blocked before the
+// refund, and the unused part is taken only once.
+func TestBuyerGiftBlockedThenRefunded(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), now)
+	apCard(t, s, "u1", "pi1", 100_000_000, now)
+	bgPromo(t, s, "u1", 10_000_000, uMn(now, 1))
+	apSpendPromo(t, s, "u1", "r1", 7_000_000, uMn(now, 2))
+	ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error { return blockAttributionTx(ctx, conn, "u1", "shared_wallet") }))
+	bgPromo(t, s, "u1", 7_000_000, uMn(now, 3))
+	used := map[string]int64{}
+	for _, g := range bgSummary(t, s, "u1", uMn(now, 3)).Gifts {
+		used[g.Kind] = g.UsedCredits
+	}
+	if used["topup"] != 2_000_000 || used["unlimited"] != 5_000_000 {
+		t.Fatalf("used %v", used)
+	}
+	ok(t, e2(s.ApplyStripeRefund(ctx, "ev1", "pi1", 100_000_000, uDy(now, 1))))
+	for i := range 2 {
+		bgPromo(t, s, "u1", 7_000_000, uDy(now, 1+i))
+		b, err := s.PrepaidBalanceFor(ctx, "u1")
+		ok(t, err)
+		if b.PaidCredits != 0 || b.StripeClawbackOwed != 2_000_000 {
+			t.Fatalf("paid %d owed %d", b.PaidCredits, b.StripeClawbackOwed)
+		}
+	}
+}
+
+// Winning a dispute gives the gift back, so its room stays taken until then.
+func TestBuyerGiftDisputeKeepsLimit(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	apCard(t, s, "u1", "pi1", 400_000_000, now)
+	bgPromo(t, s, "u1", 20_000_000, uMn(now, 1))
+	ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev1", "dp1", "pi1", 400_000_000, uDy(now, 1))))
+	bgPromo(t, s, "u1", 0, uDy(now, 1))
+	ok(t, e2(s.ApplyStripeDisputeClosed(ctx, "ev2", "dp1", "won", uDy(now, 2))))
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", uDy(now, 2)), uDy(now, 2))
+	ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return runAffiliateQueueTx(ctx, conn, s.AffiliateConfig(), uDy(now, 2))
+	}))
+	bgPromo(t, s, "u1", 20_000_000, uDy(now, 2))
+}
+
+// Two accounts that linked one Solana wallet, whose address has capitals.
+func TestBuyerGiftSharedSolanaWallet(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	auAttr(t, s, "ref", "u2", now)
+	for _, a := range []string{"u1", "u2"} {
+		mx(t, s, `INSERT INTO account_wallet_links (account_id, chain, wallet_address, wallet_key, updated_at_utc) VALUES (?, 'solana', 'So1WalletABC', 'So1WalletABC', 'x')`, a)
+	}
+	for i, a := range []string{"u1", "u2"} {
+		payer := buyerGiftPayer{}
+		ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) (err error) {
+			payer, err = buyerGiftPayerQ(ctx, conn, a, "ref", buyerGiftTopup, now)
+			if err != nil || payer.refused {
+				return err
+			}
+			return insertBuyerGiftTx(ctx, conn, a, buyerGiftTopup, 1, 0, 0, "", "", now, now)
+		}))
+		if payer.refused != (i == 1) {
+			t.Fatalf("%s refused %v", a, payer.refused)
+		}
+	}
 }

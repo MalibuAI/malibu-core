@@ -196,7 +196,8 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   `new_terms_since_utc` MUST NOT be moved once it has passed.
 - An account on the limited-term program gets up to two buyer gifts as
   non-withdrawable credit: `buyer_unlimited_gift_credits` on its first paid
-  Unlimited fee (never a trial, seat upgrade, or operator grant), and a share of
+  Unlimited fee (never a trial, seat upgrade, operator grant, or a fee reduced by
+  a promo code or discount; a later fee at full price can still bring it), and a share of
   its first top-up (`first_deposit_bonus_bps` by crypto, `buyer_card_topup_bps`
   by card). Each is given once, in either order. Both share
   `first_deposit_bonus_cap_credits`, and the second purchase MUST come within
@@ -212,7 +213,12 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   removed. Used credit of a top-up gift is charged to the paid balance, then
   owed, once the refund or lost dispute is final. Used credit of an Unlimited
   gift is reported as `used_credits` of that gift so the refund of its purchase
-  can be reduced by it. A won dispute gives a top-up gift back.
+  can be reduced by it, also after the refund or when the referral was blocked.
+  A won dispute gives a top-up gift back, and until then the gift counts in full
+  toward the shared limit. A blocked referral loses its unused gift credit, and
+  used credit of a top-up gift is still charged if that top-up is returned.
+- A purchase whose card or wallet is not known yet is tried again for 7 days and
+  then brings no gift.
 - `GET /v1/affiliate/gifts` tells a buyer which gifts it got and can still get.
   It MUST NOT offer a gift or rate the next purchase would not bring.
 

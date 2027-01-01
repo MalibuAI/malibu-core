@@ -615,7 +615,7 @@ INSERT INTO prepaid_stripe_payments (
 			return fmt.Errorf("prepaid stripe: insert stripe_payment: %w", err)
 		}
 
-		// 6. Credit netPaid to prepaid_balances.paid_credits (no affiliate referral bonus on cards).
+		// 6. Credit netPaid to prepaid_balances.paid_credits (a buyer gift is decided later, from affiliate_queue).
 		if netPaid > 0 {
 			if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, ?)

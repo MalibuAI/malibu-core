@@ -21,6 +21,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 const (
@@ -85,6 +86,7 @@ type StripeStore interface {
 	EndUnresolvedAutoRecharge(ctx context.Context, accountID, attemptID string, unpaid bool, retryAfter time.Duration, now time.Time) error
 	PendingStripeCardLookups(ctx context.Context, limit int, now time.Time) ([]billing.StripeCardLookup, error)
 	FinishStripeCardLookup(ctx context.Context, paymentIntentID, fingerprint string, final bool, now time.Time) error
+	AffiliateConfig() config.AffiliateConfig
 	RecordStripePayerWallet(ctx context.Context, paymentIntentID, walletKey string, now time.Time) error
 	CompleteAutoRechargeAttempt(ctx context.Context, accountID, attemptID string, succeeded, hardDecline, advanceSeq bool, errCode string, rechargedCredits int64, now time.Time) error
 }
@@ -795,7 +797,7 @@ func (s *Service) reconcileCardLookups(ctx context.Context, ss StripeStore) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err == nil && fingerprint == "" {
+		if err == nil && fingerprint == "" && strings.TrimSpace(ss.AffiliateConfig().NewTermsSinceUTC) != "" {
 			// Paid without a card: note the Alipay or WeChat Pay account instead.
 			var wallet string
 			if wallet, err = s.stripeClient.RetrievePayerWallet(callCtx, p.PaymentIntentID); err == nil && wallet != "" {

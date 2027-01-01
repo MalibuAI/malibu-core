@@ -1027,6 +1027,27 @@ func TestStripePayerWalletIsNoted(t *testing.T) {
 	}
 }
 
+// While the affiliate program is off, no payment is read for its payer.
+func TestStripePayerWalletIsNotReadWhileOff(t *testing.T) {
+	read := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		read = read || r.URL.Path == "/v1/payment_intents/pi_1"
+		if r.URL.Path == "/v1/payment_methods/pm_1" {
+			_, _ = w.Write([]byte(`{"type":"alipay","alipay":{}}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "cus_1"})
+	}))
+	t.Cleanup(srv.Close)
+	svc, _, now := newTestStripeService(t, srv.URL)
+	store, _ := withTestDB(t, svc)
+	postTopUpWebhook(t, svc, `{"id":"evt_1","type":"payment_intent.succeeded","livemode":false,"data":{"object":{"id":"pi_1","customer":"cus_1","currency":"usd","amount_received":2500,"payment_method":"pm_1","metadata":{"account_id":"acct_1","credits":"25000000","source":"checkout","product":"balance_topup"}}}}`)
+	svc.reconcileCardLookups(context.Background(), store)
+	if rows, err := store.PendingStripeCardLookups(context.Background(), 10, now.Add(time.Hour)); err != nil || len(rows) != 0 || read {
+		t.Fatalf("pending %v, err %v, payment read %v", rows, err, read)
+	}
+}
+
 // A card lookup that failed when its payment was credited is repeated.
 func TestStripeCardLookupIsRepeated(t *testing.T) {
 	status := http.StatusInternalServerError

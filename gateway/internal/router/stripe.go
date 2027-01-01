@@ -43,7 +43,7 @@ func writeStripeUnavailable(w http.ResponseWriter) {
 	writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Card top-ups are unavailable; retry shortly")
 }
 
-func (s *Server) callStripeInternal(ctx context.Context, method, route, accountID, reqID, stripeSig, idempotencyKey, buyerEmail string, body []byte) (int, []byte, error) {
+func (s *Server) callStripeInternal(ctx context.Context, method, route, accountID, reqID, stripeSig, idempotencyKey, buyerEmail string, body []byte, setHeaders ...func(http.Header)) (int, []byte, error) {
 	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
 	token := s.cfg.Coordinator.UpstreamCoordinatorBearer()
 	if base == "" || token == "" {
@@ -78,6 +78,9 @@ func (s *Server) callStripeInternal(ctx context.Context, method, route, accountI
 	if len(body) > 0 {
 		upReq.Header.Set("Content-Type", "application/json")
 	}
+	for _, set := range setHeaders {
+		set(upReq.Header)
+	}
 	resp, err := s.client.Do(upReq)
 	if err != nil {
 		return 0, nil, err
@@ -111,13 +114,10 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Request body must be JSON")
 		return
 	}
-	var peek struct {
-		Plan string `json:"plan"`
-	}
-	_ = json.Unmarshal(raw, &peek)
+	planPayment := planPaymentRequested(raw)
 	// A payment for an Unlimited period needs a recoverable sign-in, like
 	// every other way to buy the plan.
-	if peek.Plan != "" && !s.unlimitedSignInGate(r.Context(), w, validation.AccountID) {
+	if planPayment && !s.unlimitedSignInGate(r.Context(), w, validation.AccountID) {
 		return
 	}
 	if bodyHasPromoCode(raw) {
@@ -153,7 +153,17 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	}
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	buyerEmail := s.unlimitedBuyerEmail(r.Context(), validation.AccountID)
-	status, payload, err := s.callStripeInternal(r.Context(), http.MethodPost, "stripe/checkout", validation.AccountID, requestID(r), "", idemKey, buyerEmail, raw)
+	var signIns string
+	if planPayment {
+		if signIns, ok = s.planSignInHashes(r.Context(), w, validation.AccountID, http.MethodPost, "subscribe"); !ok {
+			return
+		}
+	}
+	status, payload, err := s.callStripeInternal(r.Context(), http.MethodPost, "stripe/checkout", validation.AccountID, requestID(r), "", idemKey, buyerEmail, raw, func(h http.Header) {
+		if signIns != "" {
+			h.Set(signInHashesHeader, signIns)
+		}
+	})
 	if err != nil {
 		writeStripeUnavailable(w)
 		return
@@ -206,6 +216,8 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusBadRequest && code == "invalid_seats",
 		status == http.StatusConflict && (code == "plan_already_active" || code == "plan_sold_out" || code == "mode_unavailable" || code == "balance_owed"):
 		writeError(w, status, "invalid_request_error", code, coordinatorErrorMessage(payload, "The Unlimited plan cannot be bought now"))
+	case status == http.StatusServiceUnavailable && code == "plans_unavailable":
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", coordinatorErrorMessage(payload, "Could not check the account's sign-in; try again shortly"))
 	case status == http.StatusServiceUnavailable && code == "plan_sales_closed":
 		writeError(w, status, "server_error", code, "Unlimited plan sales are paused")
 	case status == http.StatusForbidden && code == "topup_limit_reached":

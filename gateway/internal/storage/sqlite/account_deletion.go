@@ -188,7 +188,7 @@ func scanIDs(rows *sql.Rows) ([]string, error) {
 // ListAccountIdentities returns every sign-in of the account.
 func (s *Store) ListAccountIdentities(ctx context.Context, accountID string) ([]storage.AccountIdentity, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT account_id, provider, provider_user_id, email, created_at
+		SELECT account_id, provider, provider_user_id, email, provider_email_verified, created_at
 		FROM account_identities WHERE account_id = ? ORDER BY provider, provider_user_id`, accountID)
 	if err != nil {
 		return nil, err
@@ -197,10 +197,12 @@ func (s *Store) ListAccountIdentities(ctx context.Context, accountID string) ([]
 	var out []storage.AccountIdentity
 	for rows.Next() {
 		var i storage.AccountIdentity
+		var emailVerified int
 		var created string
-		if err := rows.Scan(&i.AccountID, &i.Provider, &i.ProviderUserID, &i.Email, &created); err != nil {
+		if err := rows.Scan(&i.AccountID, &i.Provider, &i.ProviderUserID, &i.Email, &emailVerified, &created); err != nil {
 			return nil, err
 		}
+		i.ProviderEmailVerified = emailVerified != 0
 		i.CreatedAt = decodeTime(created)
 		out = append(out, i)
 	}

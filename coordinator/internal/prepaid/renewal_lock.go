@@ -50,6 +50,14 @@ type renewalLockStore interface {
 	UnfinishedPlanStopsAfter(ctx context.Context, after billing.UnfinishedPlanStop, limit int, now time.Time) ([]billing.UnfinishedPlanStop, error)
 	PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error)
 	RefreshSubscriptionBans(ctx context.Context, now time.Time) error
+	BannedCardsToList(ctx context.Context, listID string, refusedBefore time.Time, limit int) ([]string, error)
+	ClaimBannedCardToList(ctx context.Context, listID, fingerprint string) (bool, error)
+	ReleaseBannedCardClaim(ctx context.Context, listID, fingerprint string) (bool, error)
+	MarkBannedCardAddRefused(ctx context.Context, listID, fingerprint string, now time.Time) error
+	MarkBannedCardRemoveRefused(ctx context.Context, listID, fingerprint string, now time.Time) error
+	BannedCardLists(ctx context.Context) ([]string, error)
+	ReleasedCardsToUnlist(ctx context.Context, listID, activeListID string, refusedBefore time.Time, limit int) ([]string, error)
+	ForgetReleasedCard(ctx context.Context, listID, fingerprint string) error
 	NoteSubscriptionSignIns(ctx context.Context, accountID, rawHashes string, now time.Time) error
 	NoteSubscriptionCard(ctx context.Context, accountID, fingerprint string, now time.Time) error
 	RecordFailedPlanPayment(ctx context.Context, subID string, periodStartMs int64, now time.Time) error
@@ -421,6 +429,7 @@ func (s *Service) startPlanStopRetry(ctx context.Context) {
 		if err := ls.RefreshSubscriptionBans(refreshCtx, s.now().UTC()); err != nil && ctx.Err() == nil {
 			s.cfg.Logger.Warn().Err(err).Msg("subscription bans not refreshed")
 		}
+		s.syncBannedCards(ctx, ls, strings.TrimSpace(s.cfg.Stripe.SubscriptionBanCardListID))
 	}()
 }
 

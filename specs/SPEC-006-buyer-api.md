@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.225 (2027-01-01, Non-renewal email wording)
+**Version:** 0.9.226 (2027-01-01, sign-in hashes on plan routes)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.226 (2027-01-01):** The gateway sends the coordinator keyed hashes of the account's sign-ins with requests that start, extend or show a plan (SPEC-005 v0.6.123 §2.1k), only while `features.subscription_ban_matching_enabled` is true (default false). When the sign-ins cannot be read, a request that starts or extends a plan answers `503 plans_unavailable`; cancelling is not affected. Clients send nothing new.
 
 **Change log v0.9.225 (2027-01-01):** `plan_non_renewal` now names `source` from `GET /internal/plans/non-renewal-notices` and sends when a plan ends early under a `period_end` operator lock because its last payment failed (SPEC-005 v0.6.121 §2.1j item 7). No route or cache change.
 

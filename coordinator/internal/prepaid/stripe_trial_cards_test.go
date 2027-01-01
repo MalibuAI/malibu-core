@@ -32,6 +32,11 @@ type fakeRadarList struct {
 func (f *fakeRadarList) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if id, ok := strings.CutPrefix(r.URL.Path, "/v1/radar/value_list_items/rsli_"); ok && r.Method == http.MethodDelete {
+		delete(f.items, id)
+		_, _ = w.Write([]byte(`{"deleted":true}`))
+		return
+	}
 	if r.URL.Path != "/v1/radar/value_list_items" || r.FormValue("value_list") != testTrialList {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -41,7 +46,7 @@ func (f *fakeRadarList) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		data := []any{}
 		for it := range f.items { // like Stripe, a loose match
 			if strings.HasPrefix(it, v) {
-				data = append(data, map[string]any{"value": it})
+				data = append(data, map[string]any{"id": "rsli_" + it, "value": it})
 			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})

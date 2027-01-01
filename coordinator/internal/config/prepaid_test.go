@@ -208,6 +208,9 @@ func TestValidatePrepaidStripe(t *testing.T) {
 		{name: "bad_tolerance", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_123", WebhookToleranceSeconds: 7200}, ok: false},
 		{name: "trial_card_list", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_123", UnlimitedTrialCardListID: "rsl_123abc"}, ok: true},
 		{name: "bad_trial_card_list", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_123", UnlimitedTrialCardListID: "trial_used_cards"}, ok: false},
+		{name: "ban_card_list", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_123", UnlimitedTrialCardListID: "rsl_123abc", SubscriptionBanCardListID: "rsl_456"}, ok: true},
+		{name: "bad_ban_card_list", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_123", SubscriptionBanCardListID: "cards"}, ok: false},
+		{name: "ban_card_list_is_trial_list", stripe: PrepaidStripeConfig{SecretKey: "sk_test_123456", WebhookSecret: "whsec_123", UnlimitedTrialCardListID: "rsl_123abc", SubscriptionBanCardListID: "rsl_123abc"}, ok: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS subscription_ban_signals (
     kind TEXT NOT NULL CHECK(kind IN ('card','sign_in')),
     value TEXT NOT NULL CHECK(value <> ''),
     radar_list_id TEXT NOT NULL DEFAULT '',
+    radar_refused_list_id TEXT NOT NULL DEFAULT '',
+    radar_refused_ms INTEGER NOT NULL DEFAULT 0,
     created_at_utc TEXT NOT NULL,
     PRIMARY KEY (ban_id, kind, value)
 );
@@ -74,6 +76,25 @@ CREATE INDEX IF NOT EXISTS idx_pass_sub_invoices_account ON pass_subscription_in
 func (s *Store) ensureSubscriptionBanMatchTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, subscriptionBanMatchSchema); err != nil {
 		return fmt.Errorf("subscription ban match schema: %w", err)
+	}
+	for _, col := range []struct{ name, ddl string }{
+		{"radar_refused_list_id", `ALTER TABLE subscription_ban_signals ADD COLUMN radar_refused_list_id TEXT NOT NULL DEFAULT ''`},
+		{"radar_refused_ms", `ALTER TABLE subscription_ban_signals ADD COLUMN radar_refused_ms INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if has, err := s.columnExists(ctx, "subscription_ban_signals", col.name); err != nil {
+			return err
+		} else if has {
+			continue
+		}
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			has, err := hasRow(ctx, conn, "chk "+col.name, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('subscription_ban_signals') WHERE name=?)`, col.name)
+			if err != nil || has {
+				return err
+			}
+			return txExec(ctx, conn, "add "+col.name, col.ddl)
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -126,7 +147,8 @@ func bannedAccountsQ(ctx context.Context, q allowanceDB) ([]string, error) {
 	return scanStrings(rows)
 }
 
-// dropUnusedBanSignalsTx drops signals while off (except Radar-listed cards).
+// dropUnusedBanSignalsTx drops every signal while matching is off, except a card
+// that is on a Radar list: it goes once it is off that list (ForgetReleasedCard).
 func dropUnusedBanSignalsTx(ctx context.Context, conn *sql.Conn) error {
 	return txExec(ctx, conn, "drop unused ban signals", `DELETE FROM subscription_ban_signals WHERE radar_list_id = '' AND NOT `+banMatchingOnSQL)
 }
@@ -322,15 +344,46 @@ INSERT OR IGNORE INTO subscription_ban_signals (ban_id, kind, value, created_at_
 
 // BansWithoutSignIns lists active bans missing sign-in signals (empty if off).
 func (s *Store) BansWithoutSignIns(ctx context.Context, limit int) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT b.account_id FROM subscription_bans b
- WHERE b.released_at_utc = '' AND NOT EXISTS (SELECT 1 FROM subscription_ban_signals s WHERE s.ban_id = b.id AND s.kind = 'sign_in')
-   AND `+banMatchingOnSQL+`
- ORDER BY b.id DESC LIMIT ?`, limit)
-	if err != nil {
-		return nil, fmt.Errorf("subscription ban: without sign-ins: %w", err)
+	accounts, _, err := s.BansWithoutSignInsBefore(ctx, 0, limit)
+	return accounts, err
+}
+
+// BansWithoutSignInsBefore lists up to limit active bans missing sign-in
+// signals strictly older than beforeID (or newest first when beforeID == 0).
+// nextBeforeID is non-zero when more older bans may remain.
+func (s *Store) BansWithoutSignInsBefore(ctx context.Context, beforeID int64, limit int) ([]string, int64, error) {
+	if limit <= 0 {
+		return nil, 0, nil
 	}
-	return scanStrings(rows)
+	rows, err := s.db.QueryContext(ctx, `
+SELECT b.id, b.account_id FROM subscription_bans b
+ WHERE b.released_at_utc = '' AND (?1 = 0 OR b.id < ?1)
+   AND NOT EXISTS (SELECT 1 FROM subscription_ban_signals s WHERE s.ban_id = b.id AND s.kind = 'sign_in')
+   AND `+banMatchingOnSQL+`
+ ORDER BY b.id DESC LIMIT ?2`, beforeID, limit)
+	if err != nil {
+		return nil, 0, fmt.Errorf("subscription ban: without sign-ins: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	var lastID int64
+	for rows.Next() {
+		var id int64
+		var acct string
+		if err := rows.Scan(&id, &acct); err != nil {
+			return nil, 0, err
+		}
+		lastID = id
+		out = append(out, acct)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	var nextBefore int64
+	if len(out) == limit {
+		nextBefore = lastID
+	}
+	return out, nextBefore, nil
 }
 
 // ReleaseSubscriptionMatches permanently lifts matches with other accounts' bans.

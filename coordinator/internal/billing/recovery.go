@@ -25,10 +25,25 @@ type RecoverInput struct {
 const (
 	recoverLedgerBatchRows          = 128
 	recoverLedgerFailUpdateAttempts = 3
+
+	// recoverLedgerPauseReserveBudgets is how many recoverLedgerBatchBudget
+	// of the caller's deadline must be left to start another batch: one
+	// batch is at most three bounded steps (read, attestation, write), plus
+	// one checkpoint write. With less left the loop checkpoints and pauses
+	// (ErrRecoveryBudgetExhausted) instead of failing mid-batch on the
+	// deadline, so the caller can tell a budget pause from a failure and
+	// resume in a later slice (the startup scan does).
+	recoverLedgerPauseReserveBudgets = 4
 )
 
 var (
 	ErrRecoveryInProgress = errors.New("ledger recovery already in progress")
+
+	// ErrRecoveryBudgetExhausted reports that the caller's deadline (the
+	// 30s startup scan budget) arrived before the run finished. The run's
+	// cursor and stats were checkpointed first, so the next startup scan or
+	// nightly reconcile resumes it where it stopped.
+	ErrRecoveryBudgetExhausted = errors.New("ledger recovery paused: caller budget exhausted; resumes from checkpoint")
 
 	// recoverLedgerLeaseTTL is the recovery run lease duration. It is a var so
 	// tests can exercise mid-run lease renewal quickly; production never writes it.
@@ -53,6 +68,7 @@ var (
 	recoverLedgerFailRetryBackoff = 100 * time.Millisecond
 
 	recoverLedgerAfterClaimForTest    func()
+	recoverLedgerBudgetLowForTest     func(phase string) bool
 	recoverLedgerAfterBatchForTest    func(phase string, rows int, cursor int64) error
 	recoverLedgerBeforeWriteTxForTest func(phase string, checkpointOnly bool) error
 )
@@ -122,15 +138,29 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 				"window_start", sqliteTimeText(in.ScanFrom),
 				"orphan_scan_start", sqliteTimeText(orphanIn.ScanFrom))
 		}
+		if recoveryBudgetLow(ctx, "orphan") {
+			if orphanUncheckpointed > 0 {
+				if err := s.checkpointRecoveryOrphanPause(ctx, in, &run); err != nil {
+					return err
+				}
+			}
+			return ErrRecoveryBudgetExhausted
+		}
+		batchBegan := time.Now()
 		batchCtx, cancel := context.WithTimeout(ctx, recoverLedgerBatchBudget)
 		ids, next, hasMore, err := s.nextRecoveryIDs(batchCtx, "ledger_request_credits", "ts_utc", run.orphanCursor, orphanIn)
+		sqliteutil.ObserveSlowStep("ledger_recovery_orphan_ids", time.Since(batchBegan), int64(len(ids)))
 		if err != nil {
 			cancel()
+			sqliteutil.ObserveSlowStep("ledger_recovery_orphan_batch", time.Since(batchBegan), -1)
 			return err
 		}
+		scanBegan := time.Now()
 		candidates, err := s.findOrphanCandidatesReadOnly(batchCtx, ids)
 		cancel()
+		sqliteutil.ObserveSlowStep("ledger_recovery_orphan_scan", time.Since(scanBegan), int64(len(ids)))
 		if err != nil {
+			sqliteutil.ObserveSlowStep("ledger_recovery_orphan_batch", time.Since(batchBegan), int64(len(ids)))
 			return err
 		}
 		checkpointDue := len(candidates) > 0 || !hasMore || orphanUncheckpointed+1 >= recoverLedgerCheckpointBatches || recoveryLeaseNeedsRenew(run.leaseExpiresAt)
@@ -144,9 +174,12 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 			if err != nil {
 				return err
 			}
+			writeBegan := time.Now()
 			affected, leaseExpiresAt, err := s.recoverOrphanBatch(writeCtx, in, run, candidates, next, hasMore)
 			cancelWrite()
+			sqliteutil.ObserveSlowStep("ledger_recovery_orphan_write", time.Since(writeBegan), int64(len(candidates)))
 			if err != nil {
+				sqliteutil.ObserveSlowStep("ledger_recovery_orphan_batch", time.Since(batchBegan), int64(len(ids)))
 				return err
 			}
 			run.stats.quarantined += affected
@@ -159,6 +192,7 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 		if !hasMore {
 			run.phase = "request"
 		}
+		sqliteutil.ObserveSlowStep("ledger_recovery_orphan_batch", time.Since(batchBegan), int64(len(ids)))
 		if recoverLedgerAfterBatchForTest != nil {
 			if err := recoverLedgerAfterBatchForTest("orphan", len(ids), run.orphanCursor.id); err != nil {
 				return err
@@ -174,15 +208,37 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 	var pendingStats recoveryStats
 	requestUncheckpointed := 0
 	for run.phase == "request" {
+		if recoveryBudgetLow(ctx, "request") {
+			if requestUncheckpointed > 0 {
+				writeCtx, cancelWrite, err := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+				if err != nil {
+					return err
+				}
+				leaseExpiresAt, err := s.checkpointRecoveryRequestTx(writeCtx, run, pendingStats, run.requestCursor, true)
+				cancelWrite()
+				if err != nil {
+					return err
+				}
+				run.stats = run.stats.add(pendingStats)
+				run.leaseExpiresAt = leaseExpiresAt
+			}
+			return ErrRecoveryBudgetExhausted
+		}
+		batchBegan := time.Now()
 		batchCtx, cancel := context.WithTimeout(ctx, recoverLedgerBatchBudget)
 		ids, next, hasMore, err := s.nextRecoveryIDs(batchCtx, "request_log", "ts_utc", run.requestCursor, in)
+		sqliteutil.ObserveSlowStep("ledger_recovery_request_ids", time.Since(batchBegan), int64(len(ids)))
 		if err != nil {
 			cancel()
+			sqliteutil.ObserveSlowStep("ledger_recovery_request_batch", time.Since(batchBegan), -1)
 			return err
 		}
+		prefilterBegan := time.Now()
 		cleanStats, dirtyIDs, err := s.prefilterLedgerRequestBatch(batchCtx, in, ids)
 		cancel()
+		sqliteutil.ObserveSlowStep("ledger_recovery_request_prefilter", time.Since(prefilterBegan), int64(len(ids)))
 		if err != nil {
+			sqliteutil.ObserveSlowStep("ledger_recovery_request_batch", time.Since(batchBegan), int64(len(ids)))
 			return err
 		}
 		batchPending := pendingStats.add(cleanStats)
@@ -191,9 +247,12 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 			if err != nil {
 				return err
 			}
+			attestBegan := time.Now()
 			poolAttested, err := s.recoveryPoolAttestedRoutes(attestCtx, dirtyIDs)
 			cancelAttest()
+			sqliteutil.ObserveSlowStep("ledger_recovery_request_attest", time.Since(attestBegan), int64(len(dirtyIDs)))
 			if err != nil {
+				sqliteutil.ObserveSlowStep("ledger_recovery_request_batch", time.Since(batchBegan), int64(len(ids)))
 				return err
 			}
 			if recoverLedgerBeforeWriteTxForTest != nil {
@@ -205,9 +264,12 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 			if err != nil {
 				return err
 			}
+			writeBegan := time.Now()
 			stats, leaseExpiresAt, err := s.recoverLedgerRequestBatch(writeCtx, in, dirtyIDs, next, poolAttested, run, batchPending, hasMore)
 			cancelWrite()
+			sqliteutil.ObserveSlowStep("ledger_recovery_request_write", time.Since(writeBegan), int64(len(dirtyIDs)))
 			if err != nil {
+				sqliteutil.ObserveSlowStep("ledger_recovery_request_batch", time.Since(batchBegan), int64(len(ids)))
 				return err
 			}
 			run.stats = run.stats.add(batchPending).add(stats)
@@ -226,9 +288,12 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 				if err != nil {
 					return err
 				}
+				checkpointBegan := time.Now()
 				leaseExpiresAt, err := s.checkpointRecoveryRequestTx(writeCtx, run, batchPending, next, hasMore)
 				cancelWrite()
+				sqliteutil.ObserveSlowStep("ledger_recovery_request_checkpoint", time.Since(checkpointBegan), -1)
 				if err != nil {
+					sqliteutil.ObserveSlowStep("ledger_recovery_request_batch", time.Since(batchBegan), int64(len(ids)))
 					return err
 				}
 				run.stats = run.stats.add(batchPending)
@@ -244,6 +309,7 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 		if !hasMore {
 			run.phase = "complete"
 		}
+		sqliteutil.ObserveSlowStep("ledger_recovery_request_batch", time.Since(batchBegan), int64(len(ids)))
 		if recoverLedgerAfterBatchForTest != nil {
 			if err := recoverLedgerAfterBatchForTest("request", len(ids), run.requestCursor.id); err != nil {
 				return err
@@ -258,6 +324,10 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 	if in.Source != requested.Source || !in.ScanFrom.Equal(requested.ScanFrom) || !in.ScanTo.Equal(requested.ScanTo) {
 		// A scheduled invocation first drains the durable cursor from an older
 		// failed/crashed run, then covers the newly requested moving window.
+		// Too little budget left to start it: pause before claiming a run.
+		if recoveryBudgetLow(ctx, "orphan") {
+			return ErrRecoveryBudgetExhausted
+		}
 		return s.RecoverLedger(ctx, requested)
 	}
 	return nil
@@ -286,6 +356,44 @@ func (s *Store) orphanScanInput(in RecoverInput, now time.Time) (RecoverInput, b
 	}
 	in.ScanFrom = floor
 	return in, true
+}
+
+// recoveryBudgetLow reports whether the caller's deadline leaves less than
+// recoverLedgerPauseReserveBudgets batch budgets: too little to run one more batch and still
+// checkpoint it. A context without a deadline (nightly, admin) never pauses.
+func recoveryBudgetLow(ctx context.Context, phase string) bool {
+	if recoverLedgerBudgetLowForTest != nil && recoverLedgerBudgetLowForTest(phase) {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && time.Until(deadline) < recoverLedgerPauseReserveBudgets*recoverLedgerBatchBudget
+}
+
+// checkpointRecoveryOrphanPause durably records the orphan cursor of batches
+// that found no candidates and were not yet checkpointed, before the run
+// pauses on the caller's budget. It writes through recoverOrphanBatch with
+// no candidates, exactly as a periodic orphan checkpoint does.
+func (s *Store) checkpointRecoveryOrphanPause(ctx context.Context, in RecoverInput, run *recoveryRun) error {
+	writeCtx, cancelWrite, err := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+	if err != nil {
+		return err
+	}
+	defer cancelWrite()
+	_, leaseExpiresAt, err := s.recoverOrphanBatch(writeCtx, in, *run, nil, run.orphanCursor, true)
+	if err != nil {
+		return err
+	}
+	run.leaseExpiresAt = leaseExpiresAt
+	return nil
+}
+
+// observeRecoveryLookup reports one request-phase lookup that took longer
+// than the slow-step threshold (sqliteutil.ObserveSlowStep), so a slow
+// query shows up by name instead of only as a batch deadline. Steps nest:
+// a slow lookup also slows its prefilter or write step and its batch, which
+// then warn under their own names; rows is -1 (a single-row lookup).
+func observeRecoveryLookup(op string, began time.Time) {
+	sqliteutil.ObserveSlowStep(op, time.Since(began), -1)
 }
 
 // newRecoveryWriteContext bounds a write-phase operation to at most
@@ -701,6 +809,9 @@ func queryRecoveryRequestRows(ctx context.Context, q settlementReceiptCreditSync
 	if len(ids) == 0 {
 		return nil, nil
 	}
+	began := time.Now()
+	var fetched int64 = -1
+	defer func() { sqliteutil.ObserveSlowStep("ledger_recovery_request_rows", time.Since(began), fetched) }()
 	clause, queryArgs := recoveryIDClause(ids)
 	rows, err := q.QueryContext(ctx, `
 SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_assigned_id,
@@ -739,6 +850,7 @@ SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_ass
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	fetched = int64(len(out))
 	return out, nil
 }
 
@@ -753,6 +865,7 @@ func recoveryInvalidUsageReason(row recoveryRequestRow) string {
 }
 
 func lookupRecoveryProviderIdentityQueryer(ctx context.Context, q snapshotQueryer, row recoveryRequestRow) (string, sql.NullInt64, sql.NullInt64, sql.NullString, error) {
+	defer observeRecoveryLookup("ledger_recovery_lookup_provider_identity", time.Now())
 	var providerID string
 	var identityConfigSnapshotID, providerReportedPrompt sql.NullInt64
 	var identityRuntimeSource sql.NullString
@@ -764,6 +877,7 @@ func lookupRecoveryProviderIdentityQueryer(ctx context.Context, q snapshotQuerye
 }
 
 func resolveRecoverySnapshotQueryer(ctx context.Context, q snapshotQueryer, row recoveryRequestRow, ts time.Time, identityConfigSnapshotID sql.NullInt64) (int64, RewardsConfig, int64, int64, bool, error) {
+	defer observeRecoveryLookup("ledger_recovery_lookup_config_snapshot", time.Now())
 	cacheProvenanceRequired := row.cached.Valid && row.cached.Int64 > 0 && row.attemptN == 0
 	if identityConfigSnapshotID.Valid {
 		snapshotID := identityConfigSnapshotID.Int64
@@ -1473,6 +1587,7 @@ type recoveryPoolAttestation struct {
 // and reports whether it is a pool_manifest route. A missing or unreadable
 // snapshot is not one (the pool/ model-id rule still fails it closed).
 func recoveredPoolManifestRouteQueryer(ctx context.Context, q settlementReceiptCreditSyncDB, id SettlementReceiptIdentity) (RouteSnapshot, string, bool) {
+	defer observeRecoveryLookup("ledger_recovery_lookup_pool_route", time.Now())
 	route, routeHash, err := loadSettlementRouteSnapshotConn(ctx, q, id)
 	if err != nil || !route.PoolManifestSourced() {
 		return RouteSnapshot{}, "", false
@@ -1641,6 +1756,7 @@ func (s *Store) StartStartupScan(ctx context.Context, cfg SettlementConfig, now 
 }
 
 func recoveredSettlementPolicyTx(ctx context.Context, q snapshotQueryer, requestID string, attemptN int, providerID, accountID string) (string, string, string, error) {
+	defer observeRecoveryLookup("ledger_recovery_lookup_settlement_policy", time.Now())
 	var accountScope, mode, version string
 	err := q.QueryRowContext(ctx, `
 SELECT account_scope, route_snapshot_mode, route_snapshot_policy_version
@@ -1740,6 +1856,7 @@ UPDATE ledger_request_credits
 }
 
 func inspectExistingCreditQueryer(ctx context.Context, q snapshotQueryer, input HotPathInput, expected BilledRow) (int64, int64, int64, bool, bool, error, error) {
+	defer observeRecoveryLookup("ledger_recovery_lookup_existing_credit", time.Now())
 	var id, gross, providerCredits, promptRate, completionRate, multiplier, share int64
 	var usageSource, faultFlag, policyMode string
 	var cached, estimated sql.NullInt64
@@ -2083,6 +2200,7 @@ const requestAttemptMatchPredicateSQL = `request_id = ?
    )`
 
 func ledgerRowExistsForRequestAttemptQueryer(ctx context.Context, q snapshotQueryer, requestID string, attemptN int, assignedID string) (bool, error) {
+	defer observeRecoveryLookup("ledger_recovery_lookup_ledger_row_exists", time.Now())
 	var exists int
 	err := q.QueryRowContext(ctx, `
 SELECT EXISTS(

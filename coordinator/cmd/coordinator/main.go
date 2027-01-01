@@ -2955,31 +2955,94 @@ func runMoneySQLiteWALCheckpoint(ctx context.Context, db *sql.DB, observer sqlit
 	}
 }
 
-func startSettlementStartupScan(ctx context.Context, scanner settlementStartupScanner, settlement config.SettlementConfig, now time.Time, logger zerolog.Logger) {
+func startSettlementStartupScan(ctx context.Context, scanner settlementStartupScanner, settlement config.SettlementConfig, now time.Time, logger zerolog.Logger) error {
 	if scanner == nil {
-		return
+		return nil
 	}
 	started := time.Now()
 	if err := scanner.StartStartupScan(ctx, settlement, now); err != nil {
+		if errors.Is(err, billing.ErrRecoveryBudgetExhausted) {
+			// The run checkpointed before this slice's budget ran out; the
+			// next slice (or the nightly reconcile) resumes it.
+			logger.Info().Dur("duration", time.Since(started)).Msg("billing startup scan paused at checkpoint")
+			return err
+		}
 		logger.Warn().Err(err).Dur("duration", time.Since(started)).Msg("billing startup scan failed")
-		return
+		return err
 	}
 	logger.Info().Dur("duration", time.Since(started)).Msg("billing startup scan completed")
+	return nil
 }
 
+const (
+	// settlementStartupScanSliceGap yields the money database between
+	// startup scan slices.
+	settlementStartupScanSliceGap = 30 * time.Second
+	// settlementStartupScanMaxSlices bounds the slices one startup runs
+	// (about an hour with the 30s slices and gaps).
+	settlementStartupScanMaxSlices = 60
+	// settlementStartupScanMaxErrors bounds consecutive failed slices: a
+	// failed run keeps its checkpoint, so a transient failure (a step
+	// timing out under post-deploy write contention, SQLITE_BUSY, another
+	// run holding the lease) is retried in the next slice.
+	settlementStartupScanMaxErrors = 3
+)
+
+// startSettlementStartupScanInBackground runs the startup scan in bounded
+// slices (runSettlementStartupScanSlices) without blocking startup.
 func startSettlementStartupScanInBackground(ctx context.Context, scanner settlementStartupScanner, settlement config.SettlementConfig, now time.Time, logger zerolog.Logger) {
 	if scanner == nil {
 		return
 	}
-	go func() {
+	go runSettlementStartupScanSlices(ctx, scanner, settlement, now, logger,
+		settlementStartupScanTimeout, settlementStartupScanSliceGap, settlementStartupScanMaxSlices, settlementStartupScanMaxErrors)
+}
+
+// runSettlementStartupScanSlices runs the startup scan in slices of at most
+// timeout. The scan covers a whole startup_reconcile_window_hours window,
+// which a busy coordinator cannot finish in one slice; a slice that runs
+// low pauses at a checkpoint (billing.ErrRecoveryBudgetExhausted) and the
+// next slice, gap later, resumes from it. A failed slice is retried the same
+// way, up to maxErrors in a row. It returns when the scan completes, ctx
+// ends, maxErrors slices fail in a row, or maxSlices slices have run; the
+// nightly reconcile resumes an unfinished run.
+func runSettlementStartupScanSlices(ctx context.Context, scanner settlementStartupScanner, settlement config.SettlementConfig, now time.Time, logger zerolog.Logger, timeout, gap time.Duration, maxSlices, maxErrors int) {
+	if scanner == nil {
+		return
+	}
+	failures := 0
+	for slice := 1; ; slice++ {
 		scanCtx := ctx
 		cancel := func() {}
-		if settlementStartupScanTimeout > 0 {
-			scanCtx, cancel = context.WithTimeout(ctx, settlementStartupScanTimeout)
+		if timeout > 0 {
+			scanCtx, cancel = context.WithTimeout(ctx, timeout)
 		}
-		defer cancel()
-		startSettlementStartupScan(scanCtx, scanner, settlement, now, logger)
-	}()
+		err := startSettlementStartupScan(scanCtx, scanner, settlement, now, logger)
+		cancel()
+		switch {
+		case err == nil, ctx.Err() != nil:
+			return
+		case errors.Is(err, billing.ErrRecoveryBudgetExhausted):
+			failures = 0
+		default:
+			failures++
+			if failures >= maxErrors {
+				logger.Warn().Int("slices", slice).Int("failures", failures).Msg("billing startup scan stopped after repeated failures; the nightly reconcile resumes it")
+				return
+			}
+		}
+		if slice >= maxSlices {
+			logger.Warn().Int("slices", slice).Msg("billing startup scan unfinished after its slice limit; the nightly reconcile resumes it")
+			return
+		}
+		timer := time.NewTimer(gap)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func startRouteSnapshotJournalMirror(ctx context.Context, mirror routeSnapshotJournalMirror, idle moneySQLiteIdleTracker, logger zerolog.Logger) {

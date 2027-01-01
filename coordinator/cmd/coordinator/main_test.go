@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	statsrollup "github.com/augstar/macprovider-coordinator/internal/stats/rollup"
 	"net"
 	"net/http"
@@ -184,6 +185,83 @@ func TestSettlementStartupScanRunsRecoveryWhenSettlementJobDisabled(t *testing.T
 		}
 	case <-time.After(time.Second):
 		t.Fatal("startup recovery did not run when settlement.job_enabled=false")
+	}
+}
+
+func TestSettlementStartupScanLogsBudgetPauseAsInfo(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantLevel string
+		wantMsg   string
+	}{
+		{"paused", fmt.Errorf("wrapped: %w", billing.ErrRecoveryBudgetExhausted), "info", "billing startup scan paused at checkpoint"},
+		{"failed", context.DeadlineExceeded, "warn", "billing startup scan failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			scanner := startupScanFunc(func(context.Context, config.SettlementConfig, time.Time) error { return tc.err })
+			startSettlementStartupScan(context.Background(), scanner, config.Default().Settlement, time.Unix(100, 0).UTC(), zerolog.New(&buf))
+			out := buf.String()
+			if !strings.Contains(out, `"level":"`+tc.wantLevel+`"`) || !strings.Contains(out, tc.wantMsg) {
+				t.Fatalf("log=%s want level %s and %q", out, tc.wantLevel, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestSettlementStartupScanSlices(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name       string
+		results    []error // per slice; the last one repeats
+		wantSlices int
+	}{
+		{"completes after two pauses", []error{billing.ErrRecoveryBudgetExhausted, billing.ErrRecoveryBudgetExhausted, nil}, 3},
+		{"retries a transient failure", []error{billing.ErrRecoveryBudgetExhausted, boom, billing.ErrRecoveryBudgetExhausted, nil}, 4},
+		{"stops after repeated failures", []error{billing.ErrRecoveryBudgetExhausted, boom, boom, boom}, 4},
+		{"pauses reset the failure count", []error{boom, boom, billing.ErrRecoveryBudgetExhausted, boom, nil}, 5},
+		{"stops at the slice limit", []error{billing.ErrRecoveryBudgetExhausted}, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			scanner := startupScanFunc(func(ctx context.Context, _ config.SettlementConfig, _ time.Time) error {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Error("each slice must carry the slice deadline")
+				}
+				calls++
+				return tc.results[min(calls, len(tc.results))-1]
+			})
+			runSettlementStartupScanSlices(context.Background(), scanner, config.Default().Settlement, time.Unix(100, 0).UTC(), zerolog.Nop(),
+				time.Second, time.Millisecond, 5, 3)
+			if calls != tc.wantSlices {
+				t.Fatalf("slices=%d want %d", calls, tc.wantSlices)
+			}
+		})
+	}
+}
+
+func TestSettlementStartupScanSlicesStopOnCancelDuringGap(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	scanner := startupScanFunc(func(context.Context, config.SettlementConfig, time.Time) error {
+		calls++
+		cancel() // cancelled before the (hour-long) gap starts
+		return billing.ErrRecoveryBudgetExhausted
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runSettlementStartupScanSlices(ctx, scanner, config.Default().Settlement, time.Unix(100, 0).UTC(), zerolog.Nop(),
+			time.Second, time.Hour, 5, 3)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel must end the slice loop")
+	}
+	if calls != 1 {
+		t.Fatalf("slices=%d want 1", calls)
 	}
 }
 

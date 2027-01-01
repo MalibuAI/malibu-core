@@ -322,9 +322,20 @@ func NewSubscriptionBanSignInsHandler(deps UnlimitedNudgeDeps) http.Handler {
 		var err error
 		switch r.Method {
 		case http.MethodGet:
+			q := r.URL.Query()
+			beforeID, okBefore := parseInt64QueryParam(q.Get("before_id"), 0)
+			if !okBefore || beforeID < 0 {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_query", "before_id must be non-negative")
+				return
+			}
 			var accounts []string
-			accounts, err = deps.Store.BansWithoutSignIns(r.Context(), maxNudgeLimit)
-			out = map[string]any{"account_ids": append([]string{}, accounts...)}
+			var nextBeforeID int64
+			accounts, nextBeforeID, err = deps.Store.BansWithoutSignInsBefore(r.Context(), beforeID, maxNudgeLimit)
+			resp := map[string]any{"account_ids": append([]string{}, accounts...)}
+			if nextBeforeID > 0 {
+				resp["next_before_id"] = nextBeforeID
+			}
+			out = resp
 		case http.MethodPost:
 			accountID, ok := parseAccountIDHeader(w, r)
 			if !ok {

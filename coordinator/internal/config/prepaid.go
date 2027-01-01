@@ -171,6 +171,12 @@ type PrepaidStripeConfig struct {
 	// Radar rule on that list refuses the card before a second trial charge.
 	// Unset copies nothing; a reused card is then charged and refunded.
 	UnlimitedTrialCardListID string `yaml:"unlimited_trial_card_list_id"`
+	// SubscriptionBanCardListID is the Stripe Radar value list (rsl_..., item
+	// type card_fingerprint) that receives the cards of accounts banned from
+	// subscriptions. Its Radar rule must cover subscription payments only, not
+	// top-ups. Unset lists nothing; such a payment is then charged and refunded.
+	// Used only while prepaid.subscription_ban_matching_enabled is true.
+	SubscriptionBanCardListID string `yaml:"subscription_ban_card_list_id"`
 }
 
 // Enabled reports whether Stripe card top-up is configured.
@@ -627,6 +633,14 @@ func (c Config) validatePrepaidStripe() error {
 	}
 	if v := strings.TrimSpace(s.UnlimitedTrialCardListID); v != "" && !stripeValueListIDPattern.MatchString(v) {
 		return fmt.Errorf("prepaid.stripe.unlimited_trial_card_list_id must be a Stripe Radar value list id (rsl_...)")
+	}
+	if v := strings.TrimSpace(s.SubscriptionBanCardListID); v != "" {
+		if !stripeValueListIDPattern.MatchString(v) {
+			return fmt.Errorf("prepaid.stripe.subscription_ban_card_list_id must be a Stripe Radar value list id (rsl_...)")
+		}
+		if v == strings.TrimSpace(s.UnlimitedTrialCardListID) {
+			return fmt.Errorf("prepaid.stripe.subscription_ban_card_list_id and unlimited_trial_card_list_id must differ")
+		}
 	}
 	return nil
 }

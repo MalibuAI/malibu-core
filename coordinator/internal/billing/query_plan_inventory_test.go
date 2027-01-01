@@ -212,6 +212,21 @@ UPDATE prepaid_holds SET status = 'closed', closed_at_utc = ?
 		{name: "media admit routed request_id taken", class: "hot", src: "media_billing.go",
 			sql:  `SELECT EXISTS(SELECT 1 FROM routed_holds WHERE request_id = ?1) OR EXISTS(SELECT 1 FROM routed_billing_charges WHERE request_id = ?1)`,
 			want: []string{"sqlite_autoindex_routed_holds_2 (request_id=?)", "sqlite_autoindex_routed_billing_charges_2 (request_id=?)"}},
+		// The partner split's member-discount joins (partners_channel.go, an
+		// admin aggregate assembled at run time, copied here): per charge, the
+		// kept discount and the hold must be primary-key lookups. The
+		// account_id predicate only bounds the outer table of this copy.
+		{name: "partner split member discount joins", class: "periodic", src: "code",
+			sql: `SELECT COALESCE(rbc.member_discount_bps, rcmd.member_discount_bps, rh.member_discount_bps, 0)
+  FROM routed_billing_charges rbc
+  LEFT JOIN routed_charge_member_discounts rcmd ON rcmd.hold_id = rbc.hold_id
+  LEFT JOIN routed_holds rh ON rh.hold_id = rbc.hold_id
+ WHERE rbc.account_id = ?`,
+			want: []string{"idx_routed_charges_account", "sqlite_autoindex_routed_charge_member_discounts_1 (hold_id=?)", "sqlite_autoindex_routed_holds_1 (hold_id=?)"}},
+		// Account closure's seller lookup (account_closure.go, assembled at run
+		// time): through the hold and through the charge of a deleted hold.
+		{name: "account closure routed sellers", class: "periodic", src: "code", sql: closureRoutedSellersSQL,
+			want: []string{"idx_routed_charges_account", "sqlite_autoindex_routed_hold_sellers_1 (hold_id=?)"}},
 		{name: "wholesale fold scan", class: "periodic", sql: wholesaleFoldScanChunkSQL, want: []string{"idx_request_log_ts_utc"}},
 		{name: "wholesale fold young check", class: "periodic", sql: wholesaleFoldYoungCheckSQL},
 		{name: "wholesale fold delete", class: "periodic", sql: wholesaleFoldDeleteGroupSQL},

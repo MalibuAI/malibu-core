@@ -347,20 +347,26 @@ func (r *RoutedRetention) RunPass(ctx context.Context, opts RoutedRetentionOptio
 		}
 		return nil
 	}
-	err = s.routedRetentionDeletePRK(ctx, pacer, cutoff, deadline, &report)
 	// holdsErr is a routed_holds failure that is not the budget or the kill
-	// switch: the pass still releases pages, then reports it.
+	// switch: the pass still releases pages, then reports it. A batch that
+	// found the schema changed (errRoutedRetentionCursorsReset) has reset every
+	// cursor and ends the walks of this pass.
 	var holdsErr error
-	switch {
-	case err == nil:
+	err = s.routedRetentionDeletePRK(ctx, pacer, cutoff, deadline, &report)
+	if errors.Is(err, errRoutedRetentionCursorsReset) {
+		report.CursorsReset, report.HoldsSkipped, report.Watermark, err = true, "cursors reset", 0, nil
+	} else if err == nil {
 		err = r.routedRetentionHoldsPart(ctx, pacer, opts, now, deadline, &report)
+		if errors.Is(err, errRoutedRetentionCursorsReset) {
+			report.CursorsReset, report.Watermark, report.HoldsWatermark, err = true, 0, 0, nil
+		}
 		if err != nil && !errors.Is(err, errRoutedRetentionBudget) && !errors.Is(err, errRoutedRetentionDisabled) {
 			holdsErr, err = err, nil
 			report.HoldsSkipped = "error"
 		}
-	case errors.Is(err, errRoutedRetentionBudget):
+	} else if errors.Is(err, errRoutedRetentionBudget) {
 		report.HoldsSkipped = "budget spent"
-	default:
+	} else if !errors.Is(err, errRoutedRetentionDisabled) {
 		report.HoldsSkipped = "prepaid_request_keys part failed"
 	}
 	report.Batches = pacer.batches
@@ -397,8 +403,11 @@ func (r *RoutedRetention) RunPass(ctx context.Context, opts RoutedRetentionOptio
 var routedRetentionForceSpent func(cursorName string) bool
 
 var (
-	errRoutedRetentionBudget   = errors.New("routed retention pass budget spent")
-	errRoutedRetentionDisabled = errors.New("routed retention disabled during the pass")
+	errRoutedRetentionBudget = errors.New("routed retention pass budget spent")
+	// errRoutedRetentionCursorsReset ends a pass whose batch found the schema
+	// changed and reset every cursor.
+	errRoutedRetentionCursorsReset = errors.New("routed retention cursors reset mid-pass")
+	errRoutedRetentionDisabled     = errors.New("routed retention disabled during the pass")
 	// errRoutedRetentionHoldsDisabled ends only the routed_holds part.
 	errRoutedRetentionHoldsDisabled = errors.New("routed hold retention disabled during the pass")
 )
@@ -736,6 +745,26 @@ func (s *Store) routedRetentionBatch(ctx context.Context, pacer *retentionPacer,
 			sqliteutil.Rollback(conn)
 		}
 	}()
+	// The schema version is checked again under this batch's write lock: a
+	// VACUUM since the pass began may have renumbered the rows. Then every
+	// cursor starts from 0 in this transaction and the pass ends; the next
+	// pass walks from rowid 0.
+	var version int64
+	if err := conn.QueryRowContext(ctx, `PRAGMA schema_version`).Scan(&version); err != nil {
+		return false, fmt.Errorf("routed retention: schema version: %w", err)
+	}
+	if marker, found, err := routedRetentionMetaValue(ctx, conn, routedRetentionSchemaVersion); err != nil {
+		return false, fmt.Errorf("routed retention: read schema version: %w", err)
+	} else if !found || marker != version {
+		if err := routedRetentionResetCursorsTx(ctx, conn, version); err != nil {
+			return false, err
+		}
+		if err := sqliteutil.Commit(ctx, conn); err != nil {
+			return false, err
+		}
+		committed = true
+		return false, errRoutedRetentionCursorsReset
+	}
 	cursor, err := routedRetentionWatermark(ctx, conn, cursorName)
 	if err != nil {
 		return false, fmt.Errorf("routed retention: read cursor: %w", err)
@@ -863,12 +892,7 @@ func (s *Store) routedRetentionCheckCursors(ctx context.Context) (bool, error) {
 	if err := conn.QueryRowContext(ctx, `PRAGMA schema_version`).Scan(&version); err != nil {
 		return false, fmt.Errorf("routed retention: schema version: %w", err)
 	}
-	for _, name := range []string{routedRetentionPRKWatermark, routedRetentionPRKRecheck, routedRetentionHoldsWatermark, routedRetentionHoldsRecheck} {
-		if err := routedRetentionStoreCursor(ctx, conn, name, 0); err != nil {
-			return false, err
-		}
-	}
-	if err := routedRetentionStoreCursor(ctx, conn, routedRetentionSchemaVersion, version); err != nil {
+	if err := routedRetentionResetCursorsTx(ctx, conn, version); err != nil {
 		return false, err
 	}
 	if err := sqliteutil.Commit(ctx, conn); err != nil {
@@ -876,6 +900,17 @@ func (s *Store) routedRetentionCheckCursors(ctx context.Context) (bool, error) {
 	}
 	committed = true
 	return true, nil
+}
+
+// routedRetentionResetCursorsTx starts every cursor from 0 and stores the
+// schema version they now belong to, inside the caller's write transaction.
+func routedRetentionResetCursorsTx(ctx context.Context, conn *sql.Conn, version int64) error {
+	for _, name := range []string{routedRetentionPRKWatermark, routedRetentionPRKRecheck, routedRetentionHoldsWatermark, routedRetentionHoldsRecheck} {
+		if err := routedRetentionStoreCursor(ctx, conn, name, 0); err != nil {
+			return err
+		}
+	}
+	return routedRetentionStoreCursor(ctx, conn, routedRetentionSchemaVersion, version)
 }
 
 // routedRetentionVacuum releases free pages above the keep-free reserve, at

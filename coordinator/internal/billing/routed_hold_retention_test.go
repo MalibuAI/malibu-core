@@ -420,3 +420,108 @@ func TestRoutedHoldRetentionCursorResetStartsWalkFromZero(t *testing.T) {
 		t.Fatalf("pass after a cursor reset %+v, want the walk to delete z-0..z-2 and keep the newest", report)
 	}
 }
+
+// holdRowid returns the rowid of the hold of request.
+func holdRowid(t *testing.T, store *Store, request string) int64 {
+	t.Helper()
+	var id int64
+	if err := store.db.QueryRow(`SELECT rowid FROM routed_holds WHERE request_id = ?`, request).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// bumpSchemaVersion changes PRAGMA schema_version the way a VACUUM does.
+func bumpSchemaVersion(t *testing.T, store *Store) {
+	t.Helper()
+	mustExecTest(t, store, `CREATE TABLE routed_retention_test_bump (x INTEGER)`)
+	mustExecTest(t, store, `DROP TABLE routed_retention_test_bump`)
+}
+
+// Rows renumbered across the watermark (an eligible row the walk has not
+// reached moves below it, others move above it, a kept row stays) are all
+// collected by the walk of the next pass, which starts from rowid 0 after the
+// schema change.
+func TestRoutedHoldRetentionRenumberedRowsAcrossWatermark(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct-hr", 10_000_000)
+	old := holdRetentionOld
+	now := old.Add(90 * 24 * time.Hour)
+	for i := 0; i < 3; i++ {
+		holdRetentionClose(t, store, holdRetentionAdmit(t, store, "acct-hr", fmt.Sprintf("e-%d", i), "", old.Add(time.Duration(i)*time.Second)), old.Add(time.Duration(i)*time.Second+time.Millisecond))
+	}
+	holdRetentionAdmit(t, store, "acct-hr", "k-active", "", old.Add(time.Minute))
+	holdRetentionClose(t, store, holdRetentionAdmit(t, store, "acct-hr", "e-3", "", old.Add(2*time.Minute)), old.Add(2*time.Minute+time.Millisecond))
+	holdRetentionClose(t, store, holdRetentionAdmit(t, store, "acct-hr", "n-newest", "", now.Add(-time.Hour)), now.Add(-time.Minute))
+	if err := store.ensureRoutedRetentionSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.routedRetentionCheckCursors(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The walk and the lap had reached the kept active hold.
+	watermark := holdRowid(t, store, "k-active")
+	for _, name := range []string{routedRetentionHoldsWatermark, routedRetentionHoldsRecheck} {
+		mustExecTest(t, store, `INSERT OR REPLACE INTO routed_retention_meta (name, value) VALUES (?, ?)`, name, watermark)
+	}
+	// Renumber: the newest row moves far up, e-0 and e-1 above the
+	// watermark, and e-3 (above the watermark, not yet walked) into e-0's
+	// slot below it; then the schema version changes.
+	e0 := holdRowid(t, store, "e-0")
+	if holdRowid(t, store, "e-3") <= watermark {
+		t.Fatal("setup: e-3 must start above the watermark")
+	}
+	mustExecTest(t, store, `UPDATE routed_holds SET rowid = ? WHERE request_id = 'n-newest'`, watermark+1000)
+	mustExecTest(t, store, `UPDATE routed_holds SET rowid = ? WHERE request_id = 'e-0'`, watermark+500)
+	mustExecTest(t, store, `UPDATE routed_holds SET rowid = ? WHERE request_id = 'e-1'`, watermark+501)
+	mustExecTest(t, store, `UPDATE routed_holds SET rowid = ? WHERE request_id = 'e-3'`, e0)
+	bumpSchemaVersion(t, store)
+	report := holdRetentionPass(t, store, now)
+	if !report.CursorsReset || report.HoldsDeletedRows != 4 || report.HoldsRecheckDeletedRows != 0 ||
+		holdCount(t, store, `1`) != 2 || holdCount(t, store, `request_id IN ('k-active', 'n-newest')`) != 2 {
+		t.Fatalf("pass after renumbering %+v, want e-0..e-3 deleted by the walk and the active and newest holds kept", report)
+	}
+}
+
+// A schema change after the pass began is caught by the next batch, under
+// its write lock: it resets every cursor, deletes nothing and ends the pass.
+func TestRoutedHoldRetentionBatchResetsOnSchemaChange(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct-hr", 10_000_000)
+	old := holdRetentionOld
+	now := old.Add(90 * 24 * time.Hour)
+	for i := 0; i < 3; i++ {
+		holdRetentionClose(t, store, holdRetentionAdmit(t, store, "acct-hr", fmt.Sprintf("b-%d", i), "", old.Add(time.Duration(i)*time.Second)), old.Add(time.Duration(i)*time.Second+time.Millisecond))
+	}
+	if err := store.ensureRoutedRetentionSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.routedRetentionCheckCursors(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{routedRetentionPRKWatermark, routedRetentionPRKRecheck, routedRetentionHoldsWatermark, routedRetentionHoldsRecheck} {
+		mustExecTest(t, store, `INSERT OR REPLACE INTO routed_retention_meta (name, value) VALUES (?, 1)`, name)
+	}
+	bumpSchemaVersion(t, store)
+	opts := holdRetentionTestOptions()
+	pacer := newRetentionPacer(ctx, store.db, "routed_retention", opts.MaxWriteHold, 0, opts.BatchSize)
+	var c routedRetentionCounts
+	_, err := store.routedRetentionBatch(ctx, pacer, store.holdsRetentionTable(now.Add(-opts.HoldsRetention)), routedRetentionHoldsWatermark, 0, &c)
+	if !errors.Is(err, errRoutedRetentionCursorsReset) || c.deleted != 0 || holdCount(t, store, `1`) != 3 {
+		t.Fatalf("batch after a schema change: err %v counts %+v", err, c)
+	}
+	var version int64
+	if err := store.db.QueryRow(`PRAGMA schema_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{routedRetentionPRKWatermark, routedRetentionPRKRecheck, routedRetentionHoldsWatermark, routedRetentionHoldsRecheck} {
+		if v, err := routedRetentionWatermark(ctx, store.db, name); err != nil || v != 0 {
+			t.Fatalf("cursor %s = %d err %v, want 0", name, v, err)
+		}
+	}
+	if v, _, err := routedRetentionMetaValue(ctx, store.db, routedRetentionSchemaVersion); err != nil || v != version {
+		t.Fatalf("schema marker %d err %v, want %d", v, err, version)
+	}
+}

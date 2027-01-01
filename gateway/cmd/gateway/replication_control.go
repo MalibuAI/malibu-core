@@ -243,11 +243,8 @@ type standbyController struct {
 	// final pull. Under opMu.
 	adoptPeerGone bool
 	adoptArchives *int
-	// adoptSyncFinalTried: an attempt of this promotion ran sync_final; the
-	// former primary may have settled its own journal. Under opMu.
-	adoptSyncFinalTried bool
-	cancelMu            sync.Mutex
-	passCancel          context.CancelFunc
+	cancelMu      sync.Mutex
+	passCancel    context.CancelFunc
 
 	pauseReq  atomic.Bool
 	halted    atomic.Bool
@@ -610,10 +607,7 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		c.noteJournalArchives()
 		c.finalJournalPull(r.Context())
 	}
-	if !req.DryRun && syncFinal {
-		c.adoptSyncFinalTried = true
-	}
-	if !req.DryRun && !syncFinal && !c.adoptSyncFinalTried {
+	if !req.DryRun && !syncFinal {
 		c.clearJournalPlannedPromote()
 	}
 	if !req.DryRun && !keepHalted && c.repl.Auto {
@@ -674,7 +668,7 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		SyncFinal: syncSummary,
 		Databases: promSummary.Databases,
 	}
-	retried := keepHalted || c.adoptSyncFinalTried
+	retried := keepHalted // a partial commit halted an earlier attempt
 	if !req.DryRun {
 		if syncFinal {
 			c.markJournalPlannedPromote()

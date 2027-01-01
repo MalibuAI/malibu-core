@@ -60,7 +60,7 @@ func adminTestRoutes() map[string][]adminTestRoute {
 			{method: http.MethodPost, path: "/admin/replication/fence"},
 			{method: http.MethodPost, path: "/admin/replication/unfence"},
 			{method: http.MethodPost, path: "/admin/replication/demote-reset", body: map[string]any{}},
-			{method: http.MethodPost, path: "/admin/replication/adopt-journal", body: map[string]any{"confirm": AdoptJournalConfirmPhrase}},
+			{method: http.MethodPost, path: "/admin/replication/adopt-journal", body: map[string]any{"confirm": AdoptJournalForceConfirmPhrase, "force": true}},
 		},
 		"read": {
 			{method: http.MethodGet, path: "/admin/signup-metrics"},

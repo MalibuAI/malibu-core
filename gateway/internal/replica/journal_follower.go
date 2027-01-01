@@ -165,9 +165,7 @@ type JournalMirrorSource struct {
 const JournalClosedPlannedPromote = "planned_promote"
 
 // Adoption markers a promoted gateway writes in its mirror (cmd/gateway
-// journal_adopt.go): pending means the new primary adopts the mirror,
-// blocked that it does not until an operator says so. The follower counts
-// them as foreign files.
+// journal_adopt.go); foreign files to the follower.
 const (
 	JournalAdoptPendingFile = "adopt.pending"
 	JournalAdoptBlockedFile = "adopt.blocked"
@@ -244,10 +242,8 @@ type JournalFollowerStatus struct {
 	// JournalMaxArchives the follower stops archiving and an operator must
 	// remove settled ones.
 	Archives int
-	// Held: a mirror left with an adoption marker by this gateway's time as
-	// primary is kept aside at JournalMirrorHeldDir, never archived, until
-	// an operator adopts or discards it on a primary. HeldSourceDatabase is
-	// its source.json database id.
+	// Held: a mirror with an adoption marker is kept at JournalMirrorHeldDir
+	// until an operator acts on a primary; HeldSourceDatabase is its source.
 	Held               bool
 	HeldSourceDatabase string
 	// VerifyFailures counts prefix hash mismatches; PullErrors failed
@@ -1256,7 +1252,12 @@ func (f *JournalFollower) holdLocked() error {
 	// First, in any case: a marked mirror never stays pending, held or not.
 	pending := filepath.Join(f.Dir, JournalAdoptPendingFile)
 	if _, err := os.Lstat(pending); err == nil {
-		if err := os.Rename(pending, filepath.Join(f.Dir, JournalAdoptBlockedFile)); err != nil {
+		blocked := filepath.Join(f.Dir, JournalAdoptBlockedFile)
+		block := func() error { return os.Rename(pending, blocked) }
+		if _, berr := os.Lstat(blocked); berr == nil {
+			block = func() error { return os.Remove(pending) } // keep its reason
+		}
+		if err := block(); err != nil {
 			f.pullError("write")
 			return fmt.Errorf("%w: block held adoption: %w", errJournalWrite, err)
 		}

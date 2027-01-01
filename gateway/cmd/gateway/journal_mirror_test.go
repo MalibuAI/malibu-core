@@ -1458,10 +1458,8 @@ func TestJournalMirrorForeignFilesAreArchived(t *testing.T) {
 	assertMirrorEqual(t, p, mirror)
 }
 
-// A mirror carrying an adoption marker (this gateway's time as primary) is
-// never archived: it is held aside, a pending adoption becomes a blocked
-// one, the new mirror follows the primary, and the status says so. A second
-// marked mirror while one is held stops the follower; nothing is moved.
+// A marked mirror is held (blocked), never archived; with the slot taken the
+// follower stops and moves nothing.
 func TestJournalMirrorAdoptionMarkerIsHeldNotArchived(t *testing.T) {
 	p := newMirrorPrimary(t, 4096)
 	parent := t.TempDir()
@@ -1470,8 +1468,10 @@ func TestJournalMirrorAdoptionMarkerIsHeldNotArchived(t *testing.T) {
 	f := p.follower(mirror)
 	converge(t, f)
 	_ = f.Close()
-	if err := os.WriteFile(filepath.Join(mirror, replica.JournalAdoptPendingFile), []byte(`{"v":1,"source_database":"x"}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
+	for name, body := range map[string]string{replica.JournalAdoptPendingFile: `{"v":1}`, replica.JournalAdoptBlockedFile: `{"v":1,"reason":"source_mismatch"}`} {
+		if err := os.WriteFile(filepath.Join(mirror, name), []byte(body+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	kept := mirrorSegments(t, mirror)
 	f = p.follower(mirror)
@@ -1480,8 +1480,8 @@ func TestJournalMirrorAdoptionMarkerIsHeldNotArchived(t *testing.T) {
 	if n, _ := replica.CountJournalArchives(mirror); n != 0 {
 		t.Fatalf("%d archives, want the marked mirror held, not archived", n)
 	}
-	if _, err := os.Stat(filepath.Join(held, replica.JournalAdoptBlockedFile)); err != nil {
-		t.Fatalf("held mirror has no blocked marker: %v", err)
+	if b, err := os.ReadFile(filepath.Join(held, replica.JournalAdoptBlockedFile)); err != nil || !bytes.Contains(b, []byte("source_mismatch")) {
+		t.Fatalf("held mirror lost its blocked marker: %q %v", b, err)
 	}
 	if _, err := os.Stat(filepath.Join(held, replica.JournalAdoptPendingFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("held mirror still pending: it would be adopted without an operator")
@@ -1504,8 +1504,7 @@ func TestJournalMirrorAdoptionMarkerIsHeldNotArchived(t *testing.T) {
 	}
 	_ = f.Close()
 
-	// A second pending mirror: the held slot is taken. It is still blocked
-	// at once, and a planned promote does not mark it.
+	// Slot taken: a second pending mirror is still blocked, never planned-marked.
 	if err := os.WriteFile(filepath.Join(mirror, replica.JournalAdoptPendingFile), []byte(`{"v":1}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}

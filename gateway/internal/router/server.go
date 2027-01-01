@@ -4024,7 +4024,6 @@ var gatewayPermanentCodes = map[string]bool{
 	"journal_mirror_source_unknown":  true,
 	"journal_mirror_planned_promote": true,
 	"journal_mirror_source_mismatch": true,
-	"replication_peer_answers":       true,
 	"journal_mirror_not_adoptable":   true,
 	"journal_adoption_not_blocked":   true,
 	"journal_adoption_needs_force":   true,

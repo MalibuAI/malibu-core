@@ -108,9 +108,8 @@ type JournalAdoptionStatus struct {
 	RevalidateRemaining int64  `json:"revalidate_remaining"`
 	Quarantined         int64  `json:"quarantined"`
 	SourceDatabase      string `json:"source_database"`
-	// HeldMirror: a mirror held while this gateway was a standby exists;
-	// when it is not the one described here, it is shown blocked once this
-	// one is adopted or discarded.
+	// HeldMirror: a mirror held while a standby exists (next once this one
+	// is adopted or discarded).
 	HeldMirror bool `json:"held_mirror,omitempty"`
 	// LastError is the last failed pass of a pending adoption.
 	LastError string `json:"last_error,omitempty"`
@@ -265,20 +264,15 @@ type JournalAdoptionError struct {
 
 func (e *JournalAdoptionError) Error() string { return e.Code + ": " + e.Message }
 
-// AdoptJournalConfirmPhrase must be sent with an adopt-journal request;
-// with force, AdoptJournalForceConfirmPhrase: the operator states that the
-// former primary is stopped, since its peer channel is not asked. With
-// discard, DiscardJournalConfirmPhrase: the operator settles the blocked
-// mirror's effects by hand and the gateway only archives it.
+// Confirm phrases of adopt-journal: adopt needs force (the operator states
+// the former primary is stopped); discard leaves effects to settle by hand.
 const (
-	AdoptJournalConfirmPhrase      = "adopt-unreachable-primary-journal"
 	AdoptJournalForceConfirmPhrase = "former-primary-stopped-adopt-journal"
 	DiscardJournalConfirmPhrase    = "discard-blocked-journal-mirror"
 )
 
-// handleAdminReplicationAdoptJournal starts adopting the replicated journal
-// of a former primary that the promotion could not prove gone, or archives
-// that mirror unadopted (discard). Only an operator sends it.
+// handleAdminReplicationAdoptJournal adopts or discards a former primary's
+// journal mirror on operator request.
 func (s *Server) handleAdminReplicationAdoptJournal(w http.ResponseWriter, r *http.Request) {
 	if !s.replicationAuthorized(w, r) {
 		return
@@ -288,8 +282,12 @@ func (s *Server) handleAdminReplicationAdoptJournal(w http.ResponseWriter, r *ht
 		return
 	}
 	hooks := s.replicationFence.hooks
-	if hooks.Role != "primary" || hooks.AdoptJournal == nil || hooks.DiscardJournal == nil {
+	if hooks.Role != "primary" {
 		writeError(w, http.StatusConflict, "invalid_request_error", "replication_not_primary", "Journal adoption is only available on a primary gateway")
+		return
+	}
+	if hooks.AdoptJournal == nil || hooks.DiscardJournal == nil {
+		writeError(w, http.StatusConflict, "invalid_request_error", "journal_replication_off", "Settlement journal replication is off")
 		return
 	}
 	var req struct {
@@ -307,14 +305,11 @@ func (s *Server) handleAdminReplicationAdoptJournal(w http.ResponseWriter, r *ht
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid adopt-journal request body")
 		return
 	}
-	phrase := AdoptJournalConfirmPhrase
-	switch {
-	case req.Discard:
+	phrase := AdoptJournalForceConfirmPhrase
+	if req.Discard {
 		phrase = DiscardJournalConfirmPhrase
-	case req.Force:
-		phrase = AdoptJournalForceConfirmPhrase
 	}
-	if req.Confirm != phrase {
+	if req.Confirm != phrase || !req.Force && !req.Discard {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_adopt_confirmation", "confirm must equal \""+phrase+"\"")
 		return
 	}

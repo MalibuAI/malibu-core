@@ -56,6 +56,9 @@ func newStandbyJournal(o replicationOptions, mainDBPath string, client *http.Cli
 	if !o.JournalReplication || strings.TrimSpace(mainDBPath) == "" {
 		return nil
 	}
+	dir := replica.JournalMirrorDir(mainDBPath)
+	blockStaleJournalAdoptions(dir)
+	blockStaleJournalAdoptions(replica.JournalMirrorHeldDir(dir))
 	sem := make(chan struct{}, 1)
 	sem <- struct{}{}
 	return &standbyJournal{

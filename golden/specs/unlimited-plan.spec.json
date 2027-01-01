@@ -454,7 +454,7 @@
       }
     }
   ],
-  "limited_term_affiliate_note": "Limited-term affiliate program (SPEC-053 v0.3.8), off until affiliate.new_terms_since_utc: a paid Unlimited fee accrues affiliate commission and may give the buyer promo credit. A revoked, refunded or disputed fee cancels both. Neither changes the fee, entitlement, fair use, slow lane or revocation. Unlimited holds still settle at 0 gross and accrue nothing. affiliate_queue decides each fee once, and affiliate_fee_returns only records card money returned after it paid a fee from the balance; no plan code reads either.",
+  "limited_term_affiliate_note": "Limited-term affiliate program (SPEC-053 v0.3.8), off until affiliate.new_terms_since_utc: a paid Unlimited fee accrues affiliate commission on the amount paid, and a revoked, refunded or disputed fee cancels it. It does not change the fee, entitlement, fair use, slow lane or revocation. Unlimited holds still settle at 0 gross and accrue nothing. affiliate_queue decides each fee once, and affiliate_fee_returns only records card money returned after it paid a fee from the balance; no plan code reads either.",
   "invariants": [
     {
       "name": "BalanceConservation",

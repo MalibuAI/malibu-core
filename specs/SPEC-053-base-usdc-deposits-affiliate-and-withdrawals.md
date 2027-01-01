@@ -194,41 +194,34 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   Returned payments are found in bounded batches too, so an affiliate's available
   commission MUST be checked again in the transaction that converts it.
   `new_terms_since_utc` MUST NOT be moved once it has passed.
-- An account on the limited-term program gets up to two buyer gifts as
-  non-withdrawable credit: `buyer_unlimited_gift_credits` on its first paid
-  Unlimited fee (never a trial, seat upgrade, operator grant, or a fee reduced by
-  a promo code or discount; a later fee at full price can still bring it), and a share of
-  its first top-up (`first_deposit_bonus_bps` by crypto, `buyer_card_topup_bps`
-  by card). Each is given once, in either order. Both share
-  `first_deposit_bonus_cap_credits`, and the second purchase MUST come within
-  `buyer_gift_window_days` (default 30) of the first. A top-up with a promo code
+- An account on the limited-term program gets one buyer gift as non-withdrawable
+  credit: a share of its first top-up (`first_deposit_bonus_bps` by crypto,
+  `buyer_card_topup_bps` by card), up to `buyer_topup_bonus_cap_credits` (default
+  15,000,000). Older referrals keep `first_deposit_bonus_cap_credits`. An
+  Unlimited payment is no top-up and brings no gift. A top-up with a promo code
   gets no gift, and only the first card top-up counts. An account that shares a
   card, Alipay or WeChat Pay account, or verified wallet with one that already
-  got a gift MUST NOT get the same gift. A sender that several people can share
-  (deposits to a personal address), or a payment that names no payer, brings at most 5 gifts
-  of a kind in 30 days to the buyers of one affiliate. Like card fingerprints,
-  the Alipay and WeChat Pay account references behind this check stay when an
-  account is closed.
-- When the purchase behind a gift is refunded or disputed, its unused credit is
-  removed. Used credit of a top-up gift is charged to the paid balance, then
-  owed, once the refund or lost dispute is final. Used credit of an Unlimited
-  gift is reported as `used_credits` of that gift so the refund of its purchase
-  can be reduced by it, also after the refund or when the referral was blocked.
-  A won dispute gives a top-up gift back, and until then the gift counts in full
-  toward the shared limit. A blocked referral loses its unused gift credit, and
-  used credit of a top-up gift is still charged if that top-up is returned.
-- A purchase whose card or wallet is not known yet is tried again for 7 days and
+  got the gift MUST NOT get it. A sender that several people can share (deposits
+  to a personal address), or a payment that names no payer, brings at most 5
+  gifts in 30 days to the buyers of one affiliate. Like card fingerprints, the
+  Alipay and WeChat Pay account references behind this check stay when an account
+  is closed.
+- A promo code without a partner MUST NOT add, replace or block an affiliate
+  attribution. Commission on a discounted Unlimited fee is a share of the amount
+  paid.
+- When the top-up behind a gift is refunded or disputed, its unused credit is
+  removed. Used credit is charged to the paid balance, then owed, once the refund
+  or lost dispute is final. A won dispute gives the gift back. A blocked referral
+  loses its unused gift credit, and used credit is still charged if the top-up is
+  returned.
+- A top-up whose card or wallet is not known yet is tried again for 7 days and
   then brings no gift.
-- `GET /v1/affiliate/gifts` tells a buyer which gifts it got and can still get:
-  `limit_credits` (shared cap), `gifts` (each with `kind`, `credits`,
-  `taken_credits`, `used_credits`, `granted_at_utc`), and `offers` (each with
-  `kind`, `max_credits`, optional `crypto_bps`/`card_bps`, and optional
-  `expires_at_utc`). `used_credits` is a standalone per-gift value (how much of
-  that gift is not covered by the current unused promo balance if its purchase
-  is refunded next) and is not additive across two active gifts. When the
-  program is off, the endpoint still returns `200` with existing `gifts` and an
-  empty `offers` list. It MUST NOT offer a gift or rate the next purchase would
-  not bring.
+- `GET /v1/affiliate/gifts` tells a buyer what it got and can still get: `gift`
+  (`credits`, `taken_credits`, `used_credits`, `granted_at_utc`) and `offer`
+  (`max_credits`, optional `crypto_bps` and `card_bps`), each null when there is
+  none. When the program is off, the endpoint still returns `200` with an existing
+  `gift` and no `offer`. It MUST NOT offer a gift or rate the next top-up would not
+  bring.
 
 ### SPEC-053-R004 - Account payout wallet binding (EIP-712)
 

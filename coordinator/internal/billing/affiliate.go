@@ -1122,7 +1122,7 @@ UPDATE affiliate_profiles
 }
 
 func previewReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64, now time.Time) (bonus int64, hasEligibleAttr bool, err error) {
-	if !cfg.Enabled || cfg.FirstDepositBonusBps <= 0 || cfg.FirstDepositBonusCap <= 0 || depositCredits <= 0 {
+	if !cfg.Enabled || cfg.FirstDepositBonusBps <= 0 || depositCredits <= 0 {
 		return 0, false, nil
 	}
 	var referrerID, blockedReason, attributedAt string
@@ -1184,14 +1184,10 @@ SELECT EXISTS(
 		return 0, false, err
 	}
 	if newTerms {
-		room, _, open, err := buyerGiftRoomQ(ctx, conn, cfg, accountID, buyerGiftTopup, now.UTC())
-		if err != nil || !open {
+		if payer, err := buyerGiftPayerQ(ctx, conn, accountID, referrerID, now); err != nil || payer.refused {
 			return 0, false, err
 		}
-		if payer, err := buyerGiftPayerQ(ctx, conn, accountID, referrerID, buyerGiftTopup, now); err != nil || payer.refused {
-			return 0, false, err
-		}
-		limit = room
+		limit = cfg.BuyerTopupBonusCap
 	}
 	bonus = min(bonus, limit)
 	if bonus <= 0 {
@@ -1229,11 +1225,11 @@ func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, 
 		if newTerms, _, err := affiliateNewTermsTx(ctx, conn, cfg, referrerID, accountID, attributedAt, now.UTC()); err != nil {
 			return 0, err
 		} else if newTerms {
-			payer, err := buyerGiftPayerQ(ctx, conn, accountID, referrerID, buyerGiftTopup, now)
+			payer, err := buyerGiftPayerQ(ctx, conn, accountID, referrerID, now)
 			if err != nil {
 				return 0, err
 			}
-			if err := insertBuyerGiftTx(ctx, conn, accountID, buyerGiftTopup, bonus, cfg.FirstDepositBonusBps, 0, "", payer.sharedRef, now, now); err != nil {
+			if err := insertBuyerGiftTx(ctx, conn, accountID, bonus, cfg.FirstDepositBonusBps, "", payer.sharedRef, now); err != nil {
 				return 0, err
 			}
 		}
@@ -1274,8 +1270,7 @@ UPDATE affiliate_ledger
 		var grantedBonus, clawback int64
 		bonusErr := conn.QueryRowContext(ctx, `
 SELECT MAX(COALESCE((SELECT amount_credits FROM promo_credit_events WHERE account_id = ?1 AND idempotency_key = ?2), 0)
-         - COALESCE((SELECT taken_credits + collected_credits FROM affiliate_buyer_gifts WHERE account_id = ?1 AND kind = 'topup'), 0), 0)
-     + COALESCE((SELECT credits - taken_credits - collected_credits FROM affiliate_buyer_gifts WHERE account_id = ?1 AND kind = 'unlimited'), 0)`,
+         - COALESCE((SELECT taken_credits + collected_credits FROM affiliate_buyer_gifts WHERE account_id = ?1), 0), 0)`,
 			referredAccountID, "ref_first_deposit:"+referredAccountID).Scan(&grantedBonus)
 		if bonusErr != nil {
 			return fmt.Errorf("affiliate: lookup referral deposit bonus: %w", bonusErr)
@@ -1297,7 +1292,7 @@ UPDATE promo_credit_balances
 				}
 			}
 		}
-		if err := blockBuyerGiftsTx(ctx, conn, referredAccountID, clawback); err != nil {
+		if err := blockBuyerGiftTx(ctx, conn, referredAccountID, clawback); err != nil {
 			return err
 		}
 	}

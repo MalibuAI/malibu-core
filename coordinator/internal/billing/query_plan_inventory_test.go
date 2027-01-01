@@ -551,7 +551,6 @@ DELETE FROM prepaid_key_spend_alerts
 		{name: "affiliate accrual of one fee", src: "code", class: "periodic", sql: unlimitedAccrualSQL, want: []string{"idx_prepaid_stripe_events_pi"}},
 		// p is the bounded batch of new fees, read by primary key.
 		{name: "affiliate new plan fees", src: "code", class: "periodic", sql: affiliateEnqueueCommissionsSQL, allowScan: []string{"p"}},
-		{name: "affiliate new gift fees", src: "code", class: "periodic", sql: affiliateEnqueueGiftsSQL, allowScan: []string{"p"}},
 		{name: "affiliate queue due", src: "code", class: "periodic", sql: affiliateDueSQL, want: []string{"idx_affiliate_queue_due"}},
 		{name: "affiliate queue finish", class: "periodic", src: "affiliate_queue.go", sql: `DELETE FROM affiliate_queue WHERE id = ?`},
 		{name: "buyer gift unnamed payer", src: "code", class: "periodic", sql: buyerGiftUnnamedPayerSQL},
@@ -644,48 +643,46 @@ SELECT COALESCE((SELECT SUM(credited_credits - clawback_offset_credits - refunde
      - COALESCE((SELECT SUM(clawed_back_credits + shortfall_credits) FROM prepaid_stripe_disputes WHERE account_id = ?1 AND status IN ('open', 'lost')), 0)
      - COALESCE((SELECT SUM(spend_credits) FROM affiliate_commission_ledger WHERE kind = 'card_usage' AND referred_account_id = ?1), 0)`,
 			want: []string{"idx_acl_card_usage"}},
-		{name: "buyer gift returns", src: "code", class: "periodic", sql: buyerGiftReturnsSQL, want: []string{"idx_prepaid_stripe_events_pi"}},
-		{name: "buyer gift of one fee", src: "code", class: "periodic", sql: buyerGiftUnlimitedSQL},
+		{name: "buyer gift returns", src: "code", class: "periodic", sql: buyerGiftReturnsSQL, want: []string{"idx_prepaid_stripe_disputes_acct_pi_status"}},
 		{name: "buyer gift of one top-up", src: "code", class: "periodic", sql: buyerGiftTopupSQL},
 		{name: "buyer gift first top-up", src: "code", class: "periodic", sql: firstCardTopupSQL},
-		{name: "buyer gift payer reused", src: "code", class: "periodic", sql: buyerGiftPayerReusedSQL, args: []any{"a", "[]", "topup"},
+		{name: "buyer gift payer reused", src: "code", class: "periodic", sql: buyerGiftPayerReusedSQL, args: []any{"a", "[]"},
 			// The CTEs hold the few payers of one account; json_each reads them.
 			allowScan: []string{"mine", "others", "json_each"}},
-		{name: "buyer gift room", class: "periodic", src: "affiliate_buyer_gifts.go",
-			sql: `
-SELECT kind, CASE WHEN returned_final = 1 THEN credits - taken_credits - collected_credits ELSE credits END, paid_at_utc FROM affiliate_buyer_gifts WHERE account_id = ?`, want: []string{"(account_id=?)"}},
 		{name: "buyer gift payer lookup", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
 SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ? AND card_fingerprint = ''
                AND ((card_lookup_method_id <> '' AND card_lookup_tries < ?) OR created_at_utc > ?))`, want: []string{"(account_id=?"}},
-		{name: "buyer gift payer reused earlier", src: "code", class: "periodic", sql: buyerGiftPayerReusedEarlierSQL, args: []any{"a", "[]", "topup", "2026-01-01T00:00:00Z"},
+		{name: "buyer gift payer reused earlier", src: "code", class: "periodic", sql: buyerGiftPayerReusedEarlierSQL, args: []any{"a", "[]", "2026-01-01T00:00:00Z"},
 			allowScan: []string{"mine", "others", "json_each"}},
-		{name: "buyer gift payer reused later", src: "code", class: "periodic", sql: buyerGiftPayerReusedLaterSQL, args: []any{"a", "[]", "topup", "2026-01-01T00:00:00Z"},
+		{name: "buyer gift payer reused later", src: "code", class: "periodic", sql: buyerGiftPayerReusedLaterSQL, args: []any{"a", "[]", "2026-01-01T00:00:00Z"},
 			allowScan: []string{"mine", "others", "json_each"}},
 		{name: "buyer gift shared payers", src: "code", class: "periodic", sql: buyerGiftSharedPayersSQL, want: []string{"(account_id=?"}},
 		{name: "buyer gift list granted for dedupe", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
-SELECT kind, credits - taken_credits - collected_credits, granted_at_utc FROM affiliate_buyer_gifts WHERE account_id = ? AND status = 'granted'`, want: []string{"(account_id=?"}},
+SELECT credits - taken_credits - collected_credits, granted_at_utc FROM affiliate_buyer_gifts WHERE account_id = ? AND status = 'granted'`, want: []string{"(account_id=?"}},
 		{name: "buyer gift block duplicate", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
-UPDATE affiliate_buyer_gifts SET status = 'blocked', taken_credits = taken_credits + ?, updated_at_utc = ? WHERE account_id = ? AND kind = ?`, want: []string{"(account_id=? AND kind=?)"}},
+UPDATE affiliate_buyer_gifts SET status = 'blocked', taken_credits = taken_credits + ?, updated_at_utc = ? WHERE account_id = ?`, want: []string{"(account_id=?)"}},
 		{name: "buyer gifts of a shared payer", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
 SELECT COUNT(*) FROM affiliate_buyer_gifts g JOIN affiliate_attributions aa ON aa.referred_account_id = g.account_id
- WHERE g.payer_ref = ?1 AND g.payer_ref <> '' AND g.granted_at_utc >= ?2 AND g.kind = ?3 AND aa.referrer_account_id = ?4 AND g.account_id <> ?5`, want: []string{"idx_affiliate_buyer_gifts_payer"}},
+ WHERE g.payer_ref = ?1 AND g.payer_ref <> '' AND g.granted_at_utc >= ?2 AND aa.referrer_account_id = ?3 AND g.account_id <> ?4`, want: []string{"idx_affiliate_buyer_gifts_payer"}},
 		{name: "buyer gift returned", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
 UPDATE affiliate_buyer_gifts
    SET taken_credits = ?, collected_credits = ?, returned_credits = ?, returned_final = ?, updated_at_utc = ?
- WHERE account_id = ? AND kind = ?`, want: []string{"(account_id=? AND kind=?)"}},
+ WHERE account_id = ?`, want: []string{"(account_id=?)"}},
 		{name: "buyer gift summary", class: "hot", src: "affiliate_buyer_gifts.go",
 			sql: `
-SELECT kind, credits, taken_credits, collected_credits, status = 'granted' AND returned_credits < credits, granted_at_utc FROM affiliate_buyer_gifts WHERE account_id = ? ORDER BY granted_at_utc, kind`, want: []string{"(account_id=?)"}},
+SELECT credits, taken_credits, collected_credits, status = 'granted' AND returned_credits < credits, granted_at_utc FROM affiliate_buyer_gifts WHERE account_id = ?`, want: []string{"(account_id=?)"}},
 		{name: "affiliate queue retry", class: "periodic", src: "affiliate_queue.go",
 			sql: `UPDATE affiliate_queue SET due_ms = ? WHERE id = ?`, want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
 		{name: "buyer gift blocked", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
-SELECT credits - taken_credits - collected_credits FROM affiliate_buyer_gifts WHERE account_id = ? AND kind = ?`, want: []string{"(account_id=? AND kind=?)"}},
+UPDATE affiliate_buyer_gifts
+   SET status = 'blocked', taken_credits = taken_credits + MIN(?1, credits - taken_credits - collected_credits)
+ WHERE account_id = ?2`, want: []string{"(account_id=?)"}},
 		{name: "buyer gift waiting", class: "hot", src: "affiliate_buyer_gifts.go",
 			srcText: "`\nSELECT EXISTS(SELECT 1 FROM affiliate_queue WHERE account_id = ?1 AND kind = '`+affiliateQueueGiftTopup+`')\n    OR EXISTS(SELECT 1 FROM pending_promo_grants WHERE account_id = ?1 AND status = 'pending' AND is_first_purchase = 1)`", want: []string{"idx_affiliate_queue_account"}},
 		{name: "relay-blind unrecorded sweep", src: "code", class: "periodic", sql: unrecordedRelayBlindSweepSQL},

@@ -18,17 +18,17 @@ func arBalancePeriod(t *testing.T, s *Store, acct, pi string, at time.Time) {
 func TestAffiliateBalancePeriodDisputeAfterItEnded(t *testing.T) {
 	s, ctx, now := bgSetup(t)
 	arBalancePeriod(t, s, "u1", "pi1", now)
-	bgPromo(t, s, "u1", 6_450_000, uMn(now, 1)) // $5 and 5% of the $29 top-up
-	apSpendPromo(t, s, "u1", "r1", 6_000_000, uMn(now, 2))
+	bgPromo(t, s, "u1", 1_450_000, uMn(now, 1)) // 5% of the $29 top-up
+	apSpendPromo(t, s, "u1", "r1", 1_000_000, uMn(now, 2))
 	auWant(t, auDash(t, s, uDy(now, 31)), 0, auShare, auShare)
 	ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev1", "dp1", "pi1", 29_000_000, uDy(now, 31))))
 	// It cannot be taken out before the next run notices the dispute.
 	ok(t, e2(s.ConvertAffiliateToCredit(ctx, "ref", 0, uDy(now, 31))), ErrAffiliateInsufficientFunds)
 	auWant(t, auDash(t, s, uDy(now, 32)), 0, 0, 0)
-	if g := bgSummary(t, s, "u1", uDy(now, 32)); len(g.Offers) != 0 {
+	if g := bgSummary(t, s, "u1", uDy(now, 32)); g.Offer != nil {
 		t.Fatalf("%+v", g)
 	}
-	if n := uQ(t, s, `SELECT COUNT(*) FROM affiliate_buyer_gifts WHERE returned_credits = credits`); n != 2 {
+	if n := uQ(t, s, `SELECT COUNT(*) FROM affiliate_buyer_gifts WHERE returned_credits = credits`); n != 1 {
 		t.Fatalf("%d gifts returned", n)
 	}
 }
@@ -90,7 +90,6 @@ func TestAffiliateQueueDecidesOnceAndKeepsUpAfterAPause(t *testing.T) {
 	in.BillingReason = "subscription_cycle"
 	uMint(t, s, in, d1)
 	auWant(t, auDash(t, s, uMn(d1, 1)), auShare, 0, auShare)
-	bgPromo(t, s, "u1", 5_000_000, uMn(d1, 2))
 }
 
 func TestAffiliateReversalWorksThroughBatches(t *testing.T) {
@@ -117,10 +116,8 @@ SELECT 'card_usage', 'ref', 'b' || i, 100, 500, 5, 'pending', '2026', '2099' FRO
 func TestBuyerGiftOffersMatchWhatIsGranted(t *testing.T) {
 	s, ctx, now := bgSetup(t)
 	rates := func(acct string, at time.Time) (crypto, card int64) {
-		for _, o := range bgSummary(t, s, acct, at).Offers {
-			if o.Kind == buyerGiftTopup {
-				return o.CryptoBps, o.CardBps
-			}
+		if o := bgSummary(t, s, acct, at).Offer; o != nil {
+			return o.CryptoBps, o.CardBps
 		}
 		return 0, 0
 	}

@@ -13,9 +13,10 @@ import (
 )
 
 // affiliate_queue holds each purchase of a referred account until it is decided
-// once: does this Unlimited fee earn commission, does this purchase bring a
+// once: does this Unlimited fee earn commission, does this card top-up bring a
 // buyer gift. Plan fees are picked up by id behind a cursor that only moves while
 // the limited-term program is on; card top-ups are added when they are credited.
+// Nothing writes the kind gift_unlimited, which the CHECK still allows.
 const affiliateQueueSchema = `
 CREATE TABLE IF NOT EXISTS affiliate_queue (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -35,9 +36,8 @@ CREATE TABLE IF NOT EXISTS affiliate_cursors (
 `
 
 const (
-	affiliateQueueCommission    = "commission"
-	affiliateQueueGiftUnlimited = "gift_unlimited"
-	affiliateQueueGiftTopup     = "gift_topup"
+	affiliateQueueCommission = "commission"
+	affiliateQueueGiftTopup  = "gift_topup"
 
 	affiliateCursorCharges  = "charges"
 	affiliateCursorReversal = "reversal"
@@ -50,7 +50,6 @@ const (
 	// A gift that cannot be decided yet is tried again until it is given up.
 	affiliateGiftRetry  = 10 * time.Minute
 	affiliateGiftGiveUp = 7 * 24 * time.Hour
-	affiliateDueMsSQL   = `CAST(strftime('%s', p.created_at_utc) AS INTEGER) * 1000`
 	// A fee skipped here never needs another look: AttributeReferral refuses an
 	// account that already has a paid plan fee, so no referral follows its fee.
 	affiliateChargesFrom = `
@@ -60,9 +59,6 @@ const (
 	affiliateEnqueueCommissionsSQL = `
 INSERT OR IGNORE INTO affiliate_queue (kind, ref, account_id, due_ms, first_due_ms)
 SELECT 'commission', p.id, p.account_id, p.period_start_ms, p.period_start_ms` + affiliateChargesFrom
-	affiliateEnqueueGiftsSQL = `
-INSERT OR IGNORE INTO affiliate_queue (kind, ref, account_id, due_ms, first_due_ms)
-SELECT 'gift_unlimited', p.id, p.account_id, ` + affiliateDueMsSQL + `, ` + affiliateDueMsSQL + affiliateChargesFrom + ` AND instr(p.idempotency_key, ':seat:') = 0 AND strftime('%s', p.created_at_utc) IS NOT NULL`
 	affiliateDueSQL = `SELECT id, kind, ref, first_due_ms FROM affiliate_queue WHERE due_ms <= ? ORDER BY due_ms, id LIMIT ?`
 )
 
@@ -113,10 +109,8 @@ func runAffiliateQueueTx(ctx context.Context, conn *sql.Conn, cfg config.Affilia
 	if err != nil {
 		return err
 	}
-	for _, q := range []string{affiliateEnqueueCommissionsSQL, affiliateEnqueueGiftsSQL} {
-		if _, err := conn.ExecContext(ctx, q, after, affiliateBatchRows, since.Format(affiliateSinceLayout)); err != nil {
-			return fmt.Errorf("affiliate queue: add plan fees: %w", err)
-		}
+	if _, err := conn.ExecContext(ctx, affiliateEnqueueCommissionsSQL, after, affiliateBatchRows, since.Format(affiliateSinceLayout)); err != nil {
+		return fmt.Errorf("affiliate queue: add plan fees: %w", err)
 	}
 	var last int64
 	if err := conn.QueryRowContext(ctx, `
@@ -153,7 +147,7 @@ SELECT COALESCE(MAX(id), ?1) FROM (SELECT id FROM plan_fee_charges WHERE id > ?1
 			id, _ := strconv.ParseInt(it.ref, 10, 64)
 			err = accrueUnlimitedChargeTx(ctx, conn, cfg, id, now)
 		} else {
-			retry, err = settleBuyerGiftTx(ctx, conn, cfg, it.kind, it.ref, since, now)
+			retry, err = settleBuyerGiftTx(ctx, conn, cfg, it.ref, since, now)
 		}
 		if err != nil {
 			return err

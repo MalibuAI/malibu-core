@@ -36,12 +36,11 @@ type AffiliateConfig struct {
 	NewTermsMonths   int    `yaml:"new_terms_months"`
 	CardHoldDays     int    `yaml:"card_hold_days"`
 	NewTermsSinceUTC string `yaml:"new_terms_since_utc"`
-	// Buyer gifts for those accounts: a fixed credit on the first paid Unlimited
-	// fee, and a share of a first top-up by card (first_deposit_bonus_bps covers
-	// crypto). Both share first_deposit_bonus_cap_credits.
-	BuyerUnlimitedGiftCredits int64 `yaml:"buyer_unlimited_gift_credits"`
-	BuyerCardTopupBps         int64 `yaml:"buyer_card_topup_bps"`
-	BuyerGiftWindowDays       int   `yaml:"buyer_gift_window_days"`
+	// The buyers' bonus on a first top-up for those accounts: first_deposit_bonus_bps
+	// by crypto, BuyerCardTopupBps by card, up to BuyerTopupBonusCap. Older referrals
+	// keep first_deposit_bonus_cap_credits.
+	BuyerCardTopupBps  int64 `yaml:"buyer_card_topup_bps"`
+	BuyerTopupBonusCap int64 `yaml:"buyer_topup_bonus_cap_credits"`
 }
 
 // DefaultAffiliateConfig returns the margin-safe defaults for SPEC-053.
@@ -63,7 +62,7 @@ func DefaultAffiliateConfig() AffiliateConfig {
 		FirstDepositBonusBps:           1000,       // +10%
 		FirstDepositBonusCap:           20_000_000, // $20.00 max bonus
 		CreditConversionBonusBps:       1000,       // +10% bonus when converting to Malibu credit
-		BuyerGiftWindowDays:            30,
+		BuyerTopupBonusCap:             15_000_000, // $15.00 max bonus on the limited terms
 		NewTermsMonths:                 12,
 		CardHoldDays:                   30,
 	}
@@ -96,9 +95,6 @@ func (a AffiliateConfig) WithDefaults() AffiliateConfig {
 	}
 	if a.CardHoldDays == 0 {
 		a.CardHoldDays = def.CardHoldDays
-	}
-	if a.BuyerGiftWindowDays == 0 {
-		a.BuyerGiftWindowDays = def.BuyerGiftWindowDays
 	}
 	return a
 }
@@ -138,8 +134,8 @@ func (c Config) validateAffiliate() error {
 	if a.PartnerMinPayingReferrals < 1 || a.PartnerMinPayingReferrals > 1000 {
 		return fmt.Errorf("affiliate.partner_min_paying_referrals must be in [1, 1000]")
 	}
-	if a.MinWithdrawalCredits <= 0 || a.FirstDepositBonusCap < 0 {
-		return fmt.Errorf("affiliate withdrawal minimum must be > 0 and bonus cap >= 0")
+	if a.MinWithdrawalCredits <= 0 || a.FirstDepositBonusCap < 0 || a.BuyerTopupBonusCap < 0 {
+		return fmt.Errorf("affiliate withdrawal minimum must be > 0 and bonus caps >= 0")
 	}
 	for name, bps := range map[string]int64{
 		"payg_crypto_bps":      a.PaygCryptoBps,
@@ -151,13 +147,10 @@ func (c Config) validateAffiliate() error {
 			return fmt.Errorf("affiliate.%s must be in [0, 5000]", name)
 		}
 	}
-	if a.BuyerUnlimitedGiftCredits < 0 || a.BuyerUnlimitedGiftCredits > a.FirstDepositBonusCap {
-		return fmt.Errorf("affiliate.buyer_unlimited_gift_credits must be in [0, first_deposit_bonus_cap_credits]")
-	}
 	since := strings.TrimSpace(a.NewTermsSinceUTC)
 	if since == "" {
-		if a.PaygCryptoBps > 0 || a.PaygCardBps > 0 || a.UnlimitedBps > 0 || a.BuyerCardTopupBps > 0 || a.BuyerUnlimitedGiftCredits > 0 {
-			return fmt.Errorf("affiliate.new_terms_since_utc must be set with the limited-term rates and buyer gifts")
+		if a.PaygCryptoBps > 0 || a.PaygCardBps > 0 || a.UnlimitedBps > 0 || a.BuyerCardTopupBps > 0 {
+			return fmt.Errorf("affiliate.new_terms_since_utc must be set with the limited-term rates")
 		}
 		return nil
 	}
@@ -167,8 +160,8 @@ func (c Config) validateAffiliate() error {
 	if a.PaygCryptoBps == 0 {
 		return fmt.Errorf("affiliate.payg_crypto_bps must be > 0 when new_terms_since_utc is set")
 	}
-	if t := a.WithDefaults(); t.NewTermsMonths < 1 || t.NewTermsMonths > 36 || t.CardHoldDays < 1 || t.CardHoldDays > 90 || t.BuyerGiftWindowDays < 1 || t.BuyerGiftWindowDays > 365 {
-		return fmt.Errorf("affiliate.new_terms_months must be in [1, 36], card_hold_days in [1, 90] and buyer_gift_window_days in [1, 365]")
+	if t := a.WithDefaults(); t.NewTermsMonths < 1 || t.NewTermsMonths > 36 || t.CardHoldDays < 1 || t.CardHoldDays > 90 {
+		return fmt.Errorf("affiliate.new_terms_months must be in [1, 36] and card_hold_days in [1, 90]")
 	}
 	return nil
 }

@@ -12,7 +12,7 @@ func bgSetup(t *testing.T) (*Store, context.Context, time.Time) {
 	t.Helper()
 	s, ctx, now := auSetup(t)
 	cfg := s.AffiliateConfig()
-	cfg.BuyerUnlimitedGiftCredits, cfg.BuyerCardTopupBps = 5_000_000, 500
+	cfg.BuyerCardTopupBps = 500
 	s.SetAffiliateConfig(cfg)
 	auAttr(t, s, "ref", "u1", now)
 	return s, ctx, now
@@ -44,87 +44,72 @@ func TestBuyerGiftsOffByDefault(t *testing.T) {
 	bgPromo(t, s, "u1", 0, uMn(now, 3))
 }
 
-func TestBuyerGiftUnlimitedOnceNotOnTrial(t *testing.T) {
-	s, _, now := bgSetup(t)
-	tr := uInv("i0", "s1", "u1", "p0", now)
-	tr.AmountCents, tr.SubStatus, tr.CheckoutMode, tr.CardFingerprint = UnlimitedTrialFeeCents, "trialing", "trial", "fp_trial_card_01"
-	tr.PeriodEndMs, tr.TrialEndMs = uDy(now, 1).UnixMilli(), uDy(now, 1).UnixMilli()
-	uMint(t, s, tr, now)
-	bgPromo(t, s, "u1", 0, uMn(now, 5))
-	d1 := uDy(now, 1)
-	in := uInv("i1", "s1", "u1", "p1", d1)
-	in.BillingReason = "subscription_cycle"
-	uMint(t, s, in, d1)
-	bgPromo(t, s, "u1", 5_000_000, uMn(d1, 1))
-	d2 := uDy(d1, 30)
-	in = uInv("i2", "s1", "u1", "p2", d2)
-	in.BillingReason = "subscription_cycle"
-	uMint(t, s, in, d2)
-	bgPromo(t, s, "u1", 5_000_000, uMn(d2, 1))
-}
-
-func TestBuyerGiftsShareLimitInEitherOrder(t *testing.T) {
-	// Top-up first: $18 by card leaves $2 for Unlimited.
-	s, _, now := bgSetup(t)
-	apCard(t, s, "u1", "pi1", 360_000_000, now)
-	bgPromo(t, s, "u1", 18_000_000, uMn(now, 1))
-	g := bgSummary(t, s, "u1", uMn(now, 1))
-	if len(g.Offers) != 1 || g.Offers[0].Kind != "unlimited" || g.Offers[0].MaxCredits != 2_000_000 || g.Offers[0].ExpiresAtUTC == "" {
-		t.Fatalf("offers %+v", g.Offers)
-	}
-	uMint(t, s, uInv("i1", "s1", "u1", "p1", uDy(now, 29)), uDy(now, 29))
-	bgPromo(t, s, "u1", 20_000_000, uDy(now, 29))
-	apCard(t, s, "u1", "pi2", 100_000_000, uDy(now, 29)) // a later top-up earns nothing
-	bgPromo(t, s, "u1", 20_000_000, uDy(now, 29))
-
-	// Unlimited first: $15 is left for a crypto top-up.
-	auAttr(t, s, "ref", "u2", now)
-	uMint(t, s, uInv("i2", "s2", "u2", "p2", now), uMn(now, 1))
-	bgPromo(t, s, "u2", 5_000_000, uMn(now, 2))
-	seedAdditionalPrepaidDeposit(t, s, "u2", "n2", 500_000_000, uDy(now, 3))
-	bgPromo(t, s, "u2", 20_000_000, uDy(now, 3))
-	if g := bgSummary(t, s, "u2", uDy(now, 3)); len(g.Offers) != 0 || len(g.Gifts) != 2 {
-		t.Fatalf("summary %+v", g)
-	}
-}
-
-func TestBuyerGiftSecondWindow(t *testing.T) {
+// One top-up bonus per account, by card or crypto, each up to the cap of the new
+// terms. Older referrals keep their own cap, and Unlimited brings none.
+func TestBuyerGiftOnceUpToCap(t *testing.T) {
 	s, _, now := bgSetup(t)
 	auAttr(t, s, "ref", "u2", now)
-	for _, a := range []string{"u1", "u2"} {
-		uMint(t, s, uInv("i"+a, "s"+a, a, "p"+a, now), now)
-		bgPromo(t, s, a, 5_000_000, now)
-	}
-	late := uDy(now, 31)
-	apCard(t, s, "u1", "pi1", 100_000_000, late)
-	seedAdditionalPrepaidDeposit(t, s, "u2", "n2", 100_000_000, late)
-	bgPromo(t, s, "u1", 5_000_000, late)
-	bgPromo(t, s, "u2", 5_000_000, late)
-}
-
-func TestBuyerGiftUnlimitedRefund(t *testing.T) {
-	s, _, now := bgSetup(t)
+	auAttr(t, s, "ref", "old", now.Add(-2*time.Hour))
 	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), now)
-	apCard(t, s, "u1", "pi1", 1_000_000, now)
-	bgPromo(t, s, "u1", 5_050_000, uMn(now, 1))
-	apSpendPromo(t, s, "u1", "r1", 2_000_000, uMn(now, 2))
-	// $3.05 is unused, which covers either gift for the most part.
-	if g := bgSummary(t, s, "u1", uMn(now, 3)); g.Gifts[1].UsedCredits+g.Gifts[0].UsedCredits != 1_950_000 {
-		t.Fatalf("%+v", g.Gifts)
+	bgPromo(t, s, "u1", 0, uMn(now, 1))
+	if o := bgSummary(t, s, "u1", uMn(now, 1)).Offer; o == nil || *o != (BuyerGiftOffer{MaxCredits: 15_000_000, CryptoBps: 1000, CardBps: 500}) {
+		t.Fatalf("offer %+v", o)
 	}
-	uRev(t, s, "ev1", "p1", uDy(now, 2))
-	// $3.05 is unused, so $3.05 goes and the paid balance stays untouched.
-	bgPromo(t, s, "u1", 2_000_000, uDy(now, 2))
-	bgPromo(t, s, "u1", 2_000_000, uDy(now, 3))
-	b, err := s.PrepaidBalanceFor(context.Background(), "u1")
-	ok(t, err)
-	if b.PaidCredits != 1_000_000 || b.StripeClawbackOwed != 0 {
-		t.Fatalf("paid %d owed %d", b.PaidCredits, b.StripeClawbackOwed)
+	apCard(t, s, "u1", "pi1", 400_000_000, uMn(now, 2))
+	bgPromo(t, s, "u1", 15_000_000, uMn(now, 3))
+	seedAdditionalPrepaidDeposit(t, s, "u2", "n2", 400_000_000, uMn(now, 2))
+	bgPromo(t, s, "u2", 15_000_000, uMn(now, 3))
+	seedAdditionalPrepaidDeposit(t, s, "old", "n3", 400_000_000, uMn(now, 2))
+	bgPromo(t, s, "old", 20_000_000, uMn(now, 3))
+	for _, a := range []string{"u1", "u2"} {
+		apCard(t, s, a, "later_"+a, 100_000_000, uDy(now, 1))
+		seedAdditionalPrepaidDeposit(t, s, a, "later_"+a, 100_000_000, uDy(now, 1))
+		bgPromo(t, s, a, 15_000_000, uDy(now, 2))
+		if g := bgSummary(t, s, a, uDy(now, 2)); g.Offer != nil || g.Gift == nil || g.Gift.Credits != 15_000_000 {
+			t.Fatalf("%s summary %+v", a, g)
+		}
 	}
-	// The gift never comes back with a new subscription.
-	at := uDy(now, 4)
-	uMint(t, s, uInv("i2", "s2", "u1", "p2", at), at)
-	bgPromo(t, s, "u1", 2_000_000, at)
+}
+
+// A shared promo code ties the buyer to nobody, so the referral stays and its
+// commission follows the price really paid: 22% of $24, then 22% of $29. The
+// first top-up bonus is still given.
+func TestAffiliateSharedPromoCodeKeepsReferral(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	cfg := s.AffiliateConfig()
+	cfg.UnlimitedBps = 2200
+	s.SetAffiliateConfig(cfg)
+	ok(t, s.EnsurePartnerIndexes(ctx))
+	one := int64(1)
+	ok(t, e2(s.CreatePromoCode(ctx, CreatePromoCodeInput{Code: "SHARED5", Kind: PromoKindStripeAmountOff, DiscountCents: 500,
+		StripeCouponID: "cpn_shared5", AppliesTo: "unlimited", AllowedRails: "stripe_card", MaxRedemptionsPerAccount: &one, FirstPurchaseOnly: true}, now)))
+	for _, a := range []string{"u1", "stranger"} {
+		in := uInv("i_"+a, "s_"+a, a, "p_"+a, now)
+		in.BillingReason, in.CardFingerprint = "subscription_create", "fp_"+a
+		in.SubtotalCents, in.DiscountCents, in.AmountCents = 2900, 500, 2400
+		in.PromoCode, in.StripeCouponID = "SHARED5", "cpn_shared5"
+		uMint(t, s, in, now)
+	}
+	if n := uQ(t, s, `SELECT COUNT(*) FROM promo_redemptions`); n != 2 {
+		t.Fatalf("%d redemptions", n)
+	}
+	first, full := int64(5_280_000), int64(6_380_000)
+	auWant(t, auDash(t, s, uMn(now, 1)), first, 0, first)
+	d1 := uDy(now, 30)
+	next := uInv("i2", "s_u1", "u1", "p2", d1)
+	next.BillingReason = "subscription_cycle"
+	uMint(t, s, next, d1)
+	auWant(t, auDash(t, s, uMn(d1, 1)), full, first, first+full)
+	apCard(t, s, "u1", "pi1", 100_000_000, uMn(d1, 2))
+	bgPromo(t, s, "u1", 5_000_000, uMn(d1, 3))
+	apCard(t, s, "stranger", "pi2", 100_000_000, uMn(d1, 2)) // the code alone brings no bonus
+	bgPromo(t, s, "stranger", 0, uMn(d1, 3))
+	if n := uQ(t, s, `SELECT COUNT(*) FROM affiliate_attributions WHERE referred_account_id = 'u1' AND referrer_account_id = 'ref' AND blocked_reason = ''`); n != 1 {
+		t.Fatal("the code replaced the referral")
+	}
+	if n := uQ(t, s, `SELECT COUNT(*) FROM affiliate_attributions WHERE referred_account_id = 'stranger'`); n != 0 {
+		t.Fatal("the code attributed a buyer")
+	}
 }
 
 // apSpendPromo settles a routed request that gift credit pays for first.
@@ -198,10 +183,9 @@ func TestBuyerGiftExclusions(t *testing.T) {
 		mx(t, s, `INSERT INTO account_card_fingerprints (account_id, card_fingerprint, source, updated_at_utc) VALUES (?, 'fp_shared', 'test', 'x')`, a)
 	}
 	for _, a := range []string{"u1", "old", "viapartner", "samecard", "stranger"} {
-		uMint(t, s, uInv("i"+a, "s"+a, a, "p"+a, now), now)
 		apCard(t, s, a, "pi"+a, 100_000_000, now)
 	}
-	bgPromo(t, s, "u1", 10_000_000, uMn(now, 1))
+	bgPromo(t, s, "u1", 5_000_000, uMn(now, 1))
 	for _, a := range []string{"old", "viapartner", "samecard", "stranger"} {
 		bgPromo(t, s, a, 0, uMn(now, 1))
 	}
@@ -211,7 +195,7 @@ func TestBuyerGiftSelfReferralTakesUnusedGiftsBack(t *testing.T) {
 	s, _, now := bgSetup(t)
 	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), now)
 	apCard(t, s, "u1", "pi1", 100_000_000, now)
-	bgPromo(t, s, "u1", 10_000_000, uMn(now, 1))
+	bgPromo(t, s, "u1", 5_000_000, uMn(now, 1))
 	for _, a := range []string{"ref", "u1"} {
 		mx(t, s, `INSERT INTO account_google_links (account_id, google_user_id, updated_at_utc) VALUES (?, 'g1', 'x')`, a)
 	}
@@ -221,19 +205,6 @@ func TestBuyerGiftSelfReferralTakesUnusedGiftsBack(t *testing.T) {
 	in.BillingReason = "subscription_cycle"
 	uMint(t, s, in, d1)
 	bgPromo(t, s, "u1", 1_000_000, d1)
-}
-
-// A discounted month brings no gift, the first later month at full price does.
-func TestBuyerGiftNotStackedWithUnlimitedPromo(t *testing.T) {
-	s, _, now := bgSetup(t)
-	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), now)
-	mx(t, s, `UPDATE unlimited_subscription_invoices SET discount_cents = 2610, promo_code = 'HALF' WHERE stripe_invoice_id = 'i1'`)
-	bgPromo(t, s, "u1", 0, uMn(now, 1))
-	d1 := uDy(now, 30)
-	in := uInv("i2", "s1", "u1", "p2", d1)
-	in.BillingReason = "subscription_cycle"
-	uMint(t, s, in, d1)
-	bgPromo(t, s, "u1", 5_000_000, uMn(d1, 1))
 }
 
 // A card payment whose payer is unknown does not lift the limit for a shared
@@ -264,43 +235,23 @@ func TestBuyerGiftUnknownCardKeepsSharedSenderLimit(t *testing.T) {
 // refund, and the unused part is taken only once.
 func TestBuyerGiftBlockedThenRefunded(t *testing.T) {
 	s, ctx, now := bgSetup(t)
-	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), now)
 	apCard(t, s, "u1", "pi1", 100_000_000, now)
-	bgPromo(t, s, "u1", 10_000_000, uMn(now, 1))
-	apSpendPromo(t, s, "u1", "r1", 7_000_000, uMn(now, 2))
+	bgPromo(t, s, "u1", 5_000_000, uMn(now, 1))
+	apSpendPromo(t, s, "u1", "r1", 2_000_000, uMn(now, 2))
 	ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error { return blockAttributionTx(ctx, conn, "u1", "shared_wallet") }))
-	bgPromo(t, s, "u1", 7_000_000, uMn(now, 3))
-	used := map[string]int64{}
-	for _, g := range bgSummary(t, s, "u1", uMn(now, 3)).Gifts {
-		used[g.Kind] = g.UsedCredits
-	}
-	if used["topup"] != 2_000_000 || used["unlimited"] != 5_000_000 {
-		t.Fatalf("used %v", used)
+	bgPromo(t, s, "u1", 2_000_000, uMn(now, 3))
+	if g := bgSummary(t, s, "u1", uMn(now, 3)).Gift; g == nil || g.UsedCredits != 2_000_000 {
+		t.Fatalf("gift %+v", g)
 	}
 	ok(t, e2(s.ApplyStripeRefund(ctx, "ev1", "pi1", 100_000_000, uDy(now, 1))))
 	for i := range 2 {
-		bgPromo(t, s, "u1", 7_000_000, uDy(now, 1+i))
+		bgPromo(t, s, "u1", 2_000_000, uDy(now, 1+i))
 		b, err := s.PrepaidBalanceFor(ctx, "u1")
 		ok(t, err)
 		if b.PaidCredits != 0 || b.StripeClawbackOwed != 2_000_000 {
 			t.Fatalf("paid %d owed %d", b.PaidCredits, b.StripeClawbackOwed)
 		}
 	}
-}
-
-// Winning a dispute gives the gift back, so its room stays taken until then.
-func TestBuyerGiftDisputeKeepsLimit(t *testing.T) {
-	s, ctx, now := bgSetup(t)
-	apCard(t, s, "u1", "pi1", 400_000_000, now)
-	bgPromo(t, s, "u1", 20_000_000, uMn(now, 1))
-	ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev1", "dp1", "pi1", 400_000_000, uDy(now, 1))))
-	bgPromo(t, s, "u1", 0, uDy(now, 1))
-	ok(t, e2(s.ApplyStripeDisputeClosed(ctx, "ev2", "dp1", "won", uDy(now, 2))))
-	uMint(t, s, uInv("i1", "s1", "u1", "p1", uDy(now, 2)), uDy(now, 2))
-	ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		return runAffiliateQueueTx(ctx, conn, s.AffiliateConfig(), uDy(now, 2))
-	}))
-	bgPromo(t, s, "u1", 20_000_000, uDy(now, 2))
 }
 
 // Two accounts that linked one Solana wallet, whose address has capitals.
@@ -313,11 +264,11 @@ func TestBuyerGiftSharedSolanaWallet(t *testing.T) {
 	for i, a := range []string{"u1", "u2"} {
 		payer := buyerGiftPayer{}
 		ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) (err error) {
-			payer, err = buyerGiftPayerQ(ctx, conn, a, "ref", buyerGiftTopup, now)
+			payer, err = buyerGiftPayerQ(ctx, conn, a, "ref", now)
 			if err != nil || payer.refused {
 				return err
 			}
-			return insertBuyerGiftTx(ctx, conn, a, buyerGiftTopup, 1, 0, 0, "", "", now, now)
+			return insertBuyerGiftTx(ctx, conn, a, 1, 0, "", "", now)
 		}))
 		if payer.refused != (i == 1) {
 			t.Fatalf("%s refused %v", a, payer.refused)
@@ -330,19 +281,16 @@ func TestBuyerGiftReferrerClosedThenSelfReferral(t *testing.T) {
 	apCard(t, s, "u1", "pi1", 100_000_000, now)
 	bgPromo(t, s, "u1", 5_000_000, uMn(now, 1))
 	mx(t, s, `UPDATE affiliate_attributions SET blocked_reason = ? WHERE referred_account_id = 'u1'`, affiliateBlockedReferrerClosed)
-	for _, a := range []string{"ref", "u1"} {
-		mx(t, s, `INSERT INTO account_google_links (account_id, google_user_id, updated_at_utc) VALUES (?, 'g1', 'x')`, a)
-	}
-	uMint(t, s, uInv("i1", "s1", "u1", "p1", uDy(now, 1)), uDy(now, 1))
+	ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error { return blockAttributionTx(ctx, conn, "u1", "shared_wallet") }))
 	bgPromo(t, s, "u1", 0, uDy(now, 1))
 	var reason, status string
 	ok(t, s.db.QueryRowContext(ctx, `SELECT blocked_reason FROM affiliate_attributions WHERE referred_account_id = 'u1'`).Scan(&reason))
-	ok(t, s.db.QueryRowContext(ctx, `SELECT status FROM affiliate_buyer_gifts WHERE account_id = 'u1' AND kind = 'topup'`).Scan(&status))
+	ok(t, s.db.QueryRowContext(ctx, `SELECT status FROM affiliate_buyer_gifts WHERE account_id = 'u1'`).Scan(&status))
 	if reason == affiliateBlockedReferrerClosed || status != "blocked" {
 		t.Fatalf("reason=%q status=%q", reason, status)
 	}
-	if g := bgSummary(t, s, "u1", uDy(now, 1)); len(g.Offers) != 0 {
-		t.Fatalf("offers %+v", g.Offers)
+	if g := bgSummary(t, s, "u1", uDy(now, 1)); g.Offer != nil {
+		t.Fatalf("offers %+v", g.Offer)
 	}
 }
 
@@ -380,7 +328,7 @@ func TestBuyerGiftCollectUsedWithoutStripeCustomer(t *testing.T) {
 	bgPromo(t, s, "u1", 5_000_000, uDy(now, 1))
 	var returned int64
 	var final bool
-	ok(t, s.db.QueryRowContext(ctx, `SELECT returned_credits, returned_final FROM affiliate_buyer_gifts WHERE account_id = 'u1' AND kind = 'topup'`).Scan(&returned, &final))
+	ok(t, s.db.QueryRowContext(ctx, `SELECT returned_credits, returned_final FROM affiliate_buyer_gifts WHERE account_id = 'u1'`).Scan(&returned, &final))
 	if returned != 0 || final {
 		t.Fatalf("missing customer row finalized return: returned=%d final=%v", returned, final)
 	}
@@ -391,7 +339,7 @@ func TestBuyerGiftCollectUsedWithoutStripeCustomer(t *testing.T) {
 	if b.StripeClawbackOwed != 5_000_000 {
 		t.Fatalf("owed %d, want 5000000", b.StripeClawbackOwed)
 	}
-	ok(t, s.db.QueryRowContext(ctx, `SELECT returned_credits, returned_final FROM affiliate_buyer_gifts WHERE account_id = 'u1' AND kind = 'topup'`).Scan(&returned, &final))
+	ok(t, s.db.QueryRowContext(ctx, `SELECT returned_credits, returned_final FROM affiliate_buyer_gifts WHERE account_id = 'u1'`).Scan(&returned, &final))
 	if returned != 5_000_000 || !final {
 		t.Fatalf("after restore: returned=%d final=%v", returned, final)
 	}
@@ -455,16 +403,6 @@ func TestBuyerGiftUnnamedPayerDustCannotBypassCap(t *testing.T) {
 	}
 }
 
-func TestBuyerGiftRoomUnparseableStampFailsClosed(t *testing.T) {
-	s, ctx, now := bgSetup(t)
-	mx(t, s, `INSERT INTO affiliate_buyer_gifts (account_id, kind, credits, paid_at_utc, granted_at_utc, updated_at_utc) VALUES ('u1', 'unlimited', 5000000, 'not-a-timestamp', ?, ?)`, now.Format(unlimTSFmt), now.Format(unlimTSFmt))
-	room, _, open, err := buyerGiftRoomQ(ctx, s.db, s.AffiliateConfig(), "u1", buyerGiftTopup, now)
-	ok(t, err)
-	if open || room != 0 {
-		t.Fatalf("room=%d open=%v, want 0 false", room, open)
-	}
-}
-
 func TestBuyerGiftsDisabledStillReturnsHistory(t *testing.T) {
 	s, ctx, now := bgSetup(t)
 	apCard(t, s, "u1", "pi1", 100_000_000, now)
@@ -474,7 +412,7 @@ func TestBuyerGiftsDisabledStillReturnsHistory(t *testing.T) {
 	s.SetAffiliateConfig(cfg)
 	g, err := s.BuyerGiftsFor(ctx, "u1", uMn(now, 2))
 	ok(t, err)
-	if len(g.Gifts) != 1 || len(g.Offers) != 0 {
+	if g.Gift == nil || g.Offer != nil {
 		t.Fatalf("summary %+v", g)
 	}
 }

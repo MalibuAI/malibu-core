@@ -984,7 +984,7 @@ func creditMarkers(ctx context.Context, q evidenceQueryer, b requestEvidenceBund
 		n++
 		all = all && id == archiveID
 	}
-	return n, all, rows.Err()
+	return n, all && n > 0, rows.Err()
 }
 
 // deleteUnpayableBatch is deleteArchivedBatch for a never-payable archive:

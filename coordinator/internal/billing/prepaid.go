@@ -215,12 +215,41 @@ func (b PrepaidBalance) Available() int64 {
 	return b.USDCAvailable() + b.PromoAvailable()
 }
 
-// accountHasSignInTx reports whether a GitHub, Google or wallet sign-in is
-// recorded for the account.
+// accountHasSignInSQL checks that an account is not closed and has a row in at
+// least one indexed sign-in or account-record table.
+//
+// account_closures MUST gate the entire disjunction because closing an account
+// erases identity links (account_github_links, account_google_links,
+// account_wallet_links, affiliate_profiles) while retaining ledger and
+// subscription tables (prepaid_balances, promo_credit_balances,
+// prepaid_stripe_customers, unlimited_subscriptions, plan_subscriptions,
+// pass_subscriptions, plan_fee_charges).
+//
+// Every referenced table uses a PRIMARY KEY, UNIQUE autoindex, or explicit
+// index with account_id as the leading column. Large request tables
+// (prepaid_request_keys) and reseller/child-key tables (reseller_accounts,
+// prepaid_key_budgets) are intentionally excluded.
+const accountHasSignInSQL = `SELECT NOT EXISTS(SELECT 1 FROM account_closures WHERE account_id = ?1)
+   AND (
+       EXISTS(SELECT 1 FROM account_github_links WHERE account_id = ?1)
+       OR EXISTS(SELECT 1 FROM account_google_links WHERE account_id = ?1)
+       OR EXISTS(SELECT 1 FROM account_wallet_links WHERE account_id = ?1)
+       OR EXISTS(SELECT 1 FROM affiliate_profiles WHERE account_id = ?1)
+       OR EXISTS(SELECT 1 FROM partners WHERE account_id = ?1)
+       OR EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
+       OR EXISTS(SELECT 1 FROM promo_credit_balances WHERE account_id = ?1)
+       OR EXISTS(SELECT 1 FROM prepaid_stripe_customers WHERE account_id = ?1)
+       OR EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id = ?1)
+       OR EXISTS(SELECT 1 FROM plan_subscriptions WHERE account_id = ?1)
+       OR EXISTS(SELECT 1 FROM pass_subscriptions WHERE account_id = ?1)
+       OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1)
+   )`
+
+// accountHasSignInTx reports whether the account is not closed and has a
+// recorded sign-in link, affiliate/partner profile, balance, Stripe customer,
+// or plan/subscription row (indexed-only lookups).
 func accountHasSignInTx(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
-	return hasRow(ctx, q, "grant account", `SELECT EXISTS(SELECT 1 FROM account_github_links WHERE account_id = ?1)
-    OR EXISTS(SELECT 1 FROM account_google_links WHERE account_id = ?1)
-    OR EXISTS(SELECT 1 FROM account_wallet_links WHERE account_id = ?1)`, accountID)
+	return hasRow(ctx, q, "grant account", accountHasSignInSQL, accountID)
 }
 
 func (s *Store) ensurePrepaidTables(ctx context.Context) error {

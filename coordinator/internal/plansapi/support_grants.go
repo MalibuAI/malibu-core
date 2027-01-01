@@ -96,7 +96,7 @@ func (h *SupportGrantsHandler) handleCredit(w http.ResponseWriter, r *http.Reque
 		case errors.Is(err, billing.ErrSupportGrantDailyLimitExceeded):
 			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "daily_limit_exceeded", "Daily support credit grant limit reached")
 		case errors.Is(err, billing.ErrCreditGrantUnknownAccount):
-			writeError(w, http.StatusNotFound, "invalid_request_error", "account_not_found", "No GitHub, Google or wallet sign-in is recorded for this account. Check the ID; if it is right, have the owner sign in to the console first")
+			writeError(w, http.StatusNotFound, "invalid_request_error", "account_not_found", "No active account or sign-in record is found for this account. Check the ID; if it is right and not closed, have the owner sign in and open Billing or Affiliates in the console first")
 		case errors.Is(err, billing.ErrCreditGrantBlocked):
 			writeError(w, http.StatusConflict, "invalid_request_error", "account_blocked", "This account is frozen, has an open Stripe dispute or owes a clawback")
 		case errors.Is(err, billing.ErrCreditGrantKeyConflict):
@@ -143,7 +143,7 @@ func (h *SupportGrantsHandler) handleUnlimited(w http.ResponseWriter, r *http.Re
 		case errors.Is(err, billing.ErrUnlimitedRevocationDisabled):
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "revocation_disabled", "Unlimited plan revocation is disabled (unlimited_plan.revocation_enabled), so a grant could not be undone")
 		case errors.Is(err, billing.ErrUnlimitedGrantUnknownAccount):
-			writeError(w, http.StatusNotFound, "invalid_request_error", "account_not_found", "No GitHub, Google or wallet sign-in is recorded for this account. Check the ID; if it is right, have the owner sign in to the console first")
+			writeError(w, http.StatusNotFound, "invalid_request_error", "account_not_found", "No active account or sign-in record is found for this account. Check the ID; if it is right and not closed, have the owner sign in and open Billing or Affiliates in the console first")
 		case errors.Is(err, billing.ErrUnlimitedGrantPlanLive):
 			writeError(w, http.StatusConflict, "invalid_request_error", "plan_already_active", "This account already has a live Unlimited plan or card subscription")
 		case errors.Is(err, billing.ErrUnlimitedGrantBlocked):

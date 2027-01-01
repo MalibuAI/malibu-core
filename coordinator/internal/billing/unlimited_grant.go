@@ -49,9 +49,9 @@ BEFORE DELETE ON plan_fee_grants BEGIN SELECT RAISE(ABORT, 'plan_fee_grants is a
 `
 
 var (
-	// ErrUnlimitedGrantUnknownAccount means no GitHub, Google or wallet
-	// sign-in is recorded for the account, so the ID may be mistyped.
-	ErrUnlimitedGrantUnknownAccount = errors.New("plans: no sign-in is recorded for this account")
+	// ErrUnlimitedGrantUnknownAccount means the account is closed or no
+	// sign-in or account record is found for it, so the ID may be mistyped or deleted.
+	ErrUnlimitedGrantUnknownAccount = errors.New("plans: no active account or sign-in record is found for this account")
 	// ErrUnlimitedGrantPlanLive refuses a grant while the account has a
 	// current or future Unlimited period or a live card subscription.
 	ErrUnlimitedGrantPlanLive = errors.New("plans: the account already has a live unlimited plan")

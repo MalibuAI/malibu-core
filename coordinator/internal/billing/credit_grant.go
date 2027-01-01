@@ -28,9 +28,9 @@ const (
 var (
 	// ErrCreditGrantInvalid means a missing or malformed field.
 	ErrCreditGrantInvalid = errors.New("billing: invalid credit grant")
-	// ErrCreditGrantUnknownAccount means no GitHub, Google or wallet sign-in
-	// is recorded for the account, so the ID may be mistyped.
-	ErrCreditGrantUnknownAccount = errors.New("billing: no sign-in is recorded for this account")
+	// ErrCreditGrantUnknownAccount means the account is closed or no sign-in
+	// or account record is found for it, so the ID may be mistyped or deleted.
+	ErrCreditGrantUnknownAccount = errors.New("billing: no active account or sign-in record is found for this account")
 	// ErrCreditGrantBlocked refuses a grant to an account that is frozen, has
 	// an open Stripe dispute or owes a clawback.
 	ErrCreditGrantBlocked = errors.New("billing: credit grant blocked by account freeze, stripe dispute or clawback")

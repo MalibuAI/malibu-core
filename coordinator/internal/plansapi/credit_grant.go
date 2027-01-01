@@ -78,7 +78,7 @@ func (h *CreditGrantHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, billing.ErrCreditGrantInvalid):
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "amount_usd (whole dollars, 1 to 100), note (1 to 500 characters without control characters) and idempotency_key (1 to 128 bytes) are required")
 		case errors.Is(err, billing.ErrCreditGrantUnknownAccount):
-			writeError(w, http.StatusNotFound, "invalid_request_error", "account_not_found", "No GitHub, Google or wallet sign-in is recorded for this account. Check the ID; if it is right, have the owner sign in to the console first")
+			writeError(w, http.StatusNotFound, "invalid_request_error", "account_not_found", "No active account or sign-in record is found for this account. Check the ID; if it is right and not closed, have the owner sign in and open Billing or Affiliates in the console first")
 		case errors.Is(err, billing.ErrCreditGrantBlocked):
 			writeError(w, http.StatusConflict, "invalid_request_error", "account_blocked", "This account is frozen, has an open Stripe dispute or owes a clawback")
 		case errors.Is(err, billing.ErrCreditGrantKeyConflict):

@@ -596,6 +596,7 @@ DELETE FROM prepaid_key_spend_alerts
 		{name: "buyer gift unnamed payer", src: "code", class: "periodic", sql: buyerGiftUnnamedPayerSQL},
 		{name: "affiliate mature", src: "code", class: "periodic", sql: affiliateMatureSQL, want: []string{"idx_acl_pending_mature"}},
 		{name: "affiliate debts", src: "code", class: "periodic", sql: affiliateDebtSQL, want: []string{"idx_acl_owed", "idx_acl_referrer_status", "idx_al_referrer_status"}},
+		{name: "affiliate freed usage", src: "code", class: "periodic", sql: affiliateFreedPaygSQL, want: []string{"idx_apt_over_crypto", "(referred_account_id=?)"}},
 		{name: "affiliate newest balance fee", src: "code", class: "periodic", sql: affiliateNewestFeeSQL, want: []string{"(account_id=?)"}},
 		{name: "affiliate card usage row of the day", class: "hot", src: "affiliate_commissions.go",
 			sql: `
@@ -683,7 +684,8 @@ SELECT id, kind, referred_account_id, spend_credits, rate_bps, commission_credit
 			sql: `
 SELECT COALESCE((SELECT SUM(credited_credits - clawback_offset_credits - refunded_credits) FROM prepaid_stripe_payments WHERE account_id = ?1), 0)
      - COALESCE((SELECT SUM(clawed_back_credits + shortfall_credits) FROM prepaid_stripe_disputes WHERE account_id = ?1 AND status IN ('open', 'lost')), 0)
-     - COALESCE((SELECT SUM(spend_credits) FROM affiliate_commission_ledger WHERE kind = 'card_usage' AND referred_account_id = ?1), 0)`,
+     - COALESCE((SELECT SUM(spend_credits) FROM affiliate_commission_ledger WHERE kind = 'card_usage' AND referred_account_id = ?1), 0)
+     - COALESCE((SELECT over_card_spend_credits FROM affiliate_payg_totals WHERE referred_account_id = ?1), 0)`,
 			want: []string{"idx_acl_card_usage"}},
 		{name: "buyer gift returns", src: "code", class: "periodic", sql: buyerGiftReturnsSQL, want: []string{"idx_prepaid_stripe_disputes_acct_pi_status"}},
 		{name: "buyer gift of one top-up", src: "code", class: "periodic", sql: buyerGiftTopupSQL},

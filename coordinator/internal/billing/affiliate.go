@@ -1425,17 +1425,20 @@ SELECT referrer_account_id, blocked_reason, attributed_at_utc
 		if err != nil {
 			return err
 		}
-		commission := min(mulDivInt64(cardSpend, cfg.PaygCardBps, 10_000), left)
+		earning, commission, over := splitPaygSpend(cardSpend, cfg.PaygCardBps, left)
 		if commission > 0 {
 			if err := addPaygCommissionTx(ctx, conn, accountID, commission); err != nil {
 				return err
 			}
-			if err := accrueCardUsageCommissionTx(ctx, conn, cfg, referrerID, accountID, cardSpend, commission, now); err != nil {
+			if err := accrueCardUsageCommissionTx(ctx, conn, cfg, referrerID, accountID, earning, commission, now); err != nil {
 				return err
 			}
 			if err := startAffiliatePaygTermTx(ctx, conn, accountID, now); err != nil {
 				return err
 			}
+		}
+		if err := addPaygOverLimitTx(ctx, conn, accountID, over, 0, now); err != nil {
+			return err
 		}
 	}
 
@@ -1447,15 +1450,17 @@ SELECT referrer_account_id, blocked_reason, attributed_at_utc
 
 	rawCommission := mulDivInt64(usdcSpendCredits, rateBps, 10_000)
 	capCommission := mulDivInt64(netMarginCredits, cfg.MaxNetMarginShareBps, 10_000)
-	if newTerms {
+	commission, over := min(rawCommission, capCommission), int64(0)
+	if newTerms && usdcSpendCredits > 0 {
 		// The limited terms have a fixed limit per referred account instead.
-		if capCommission, err = paygCommissionLeftTx(ctx, conn, cfg, accountID); err != nil {
+		left, err := paygCommissionLeftTx(ctx, conn, cfg, accountID)
+		if err != nil {
 			return err
 		}
+		usdcSpendCredits, commission, over = splitPaygSpend(usdcSpendCredits, rateBps, left)
 	}
-	commission := min(rawCommission, capCommission)
 	if commission <= 0 {
-		return nil
+		return addPaygOverLimitTx(ctx, conn, accountID, 0, over, now)
 	}
 
 	accruedAt := now.UTC()
@@ -1480,6 +1485,9 @@ ON CONFLICT(source_ref_id) DO NOTHING`,
 		return err // a replay earns nothing more
 	}
 	if err := addPaygCommissionTx(ctx, conn, accountID, commission); err != nil {
+		return err
+	}
+	if err := addPaygOverLimitTx(ctx, conn, accountID, 0, over, now); err != nil {
 		return err
 	}
 	return startAffiliatePaygTermTx(ctx, conn, accountID, now)

@@ -180,7 +180,9 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
     `payg_commission_cap_credits` (default 50,000,000) per referred account, and
     the net-margin cap does not apply (v0.3.11). Commission cancelled by a
     returned payment no longer counts toward the limit, and Unlimited commission
-    never does. The term starts with the first commissioned usage.
+    never does. Usage over the limit is kept: a returned card payment uses up the
+    card-funded part of it first, and its crypto-funded part earns what a return
+    frees under the limit, with a new hold. The term starts with the first commissioned usage.
   - Every paid Unlimited fee earns `unlimited_bps`, by card or from the balance.
     The term starts with the first full payment. Each month of an annual invoice
     earns when that month starts. Trials and operator grants earn nothing.

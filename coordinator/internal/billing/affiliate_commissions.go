@@ -55,11 +55,19 @@ CREATE TABLE IF NOT EXISTS affiliate_payg_terms (
 );
 -- Payg commission each referred account has earned its referrer, less returns.
 -- Kept as a total because a busy account has too many ledger rows to add up.
+-- The over_ columns hold usage that earned nothing because the limit was
+-- reached. A returned card payment uses up over_card_spend_credits first, and
+-- over_crypto_spend_credits earns what a return makes free under the limit.
 CREATE TABLE IF NOT EXISTS affiliate_payg_totals (
     referred_account_id TEXT PRIMARY KEY,
-    commission_credits INTEGER NOT NULL CHECK(commission_credits >= 0)
+    commission_credits INTEGER NOT NULL CHECK(commission_credits >= 0),
+    over_card_spend_credits INTEGER NOT NULL DEFAULT 0 CHECK(over_card_spend_credits >= 0),
+    over_card_at_utc TEXT NOT NULL DEFAULT '',
+    over_crypto_spend_credits INTEGER NOT NULL DEFAULT 0 CHECK(over_crypto_spend_credits >= 0)
 );
--- Accounts that earned before this total existed.
+CREATE INDEX IF NOT EXISTS idx_apt_over_crypto ON affiliate_payg_totals(commission_credits) WHERE over_crypto_spend_credits > 0;
+-- Accounts that earned before this total existed. An older release does not keep
+-- the totals: after running one, empty this table before starting this release.
 INSERT INTO affiliate_payg_totals (referred_account_id, commission_credits)
 SELECT t.referred_account_id,
        COALESCE((SELECT SUM(l.commission_credits) FROM affiliate_ledger l WHERE l.referred_account_id = t.referred_account_id AND l.status <> 'void'), 0)
@@ -115,6 +123,7 @@ func (s *Store) settleAffiliateCommissions(ctx context.Context, cfg config.Affil
 	for _, step := range []func(conn *sql.Conn) error{
 		func(conn *sql.Conn) error { return reverseAffiliateCommissionsTx(ctx, conn, now) },
 		func(conn *sql.Conn) error { return returnBuyerGiftsTx(ctx, conn, now) },
+		func(conn *sql.Conn) error { return earnFreedPaygCommissionTx(ctx, conn, cfg, now) },
 		func(conn *sql.Conn) error { return runAffiliateQueueTx(ctx, conn, cfg, now) },
 		func(conn *sql.Conn) error {
 			res, err := conn.ExecContext(ctx, affiliateMatureSQL, now.Format(unlimTSFmt), affiliateBatchRows)
@@ -422,8 +431,11 @@ func returnCardSpendCommissionTx(ctx context.Context, conn *sql.Conn, accountID 
 	}
 	stamp := now.UTC().Format(unlimTSFmt)
 	for usedCredits > 0 {
-		var usageID, feeID, feeLeft int64
-		var usageAt, feeAt string
+		var usageID, feeID, feeLeft, over int64
+		var usageAt, feeAt, overAt string
+		if err := conn.QueryRowContext(ctx, `SELECT over_card_spend_credits, over_card_at_utc FROM affiliate_payg_totals WHERE referred_account_id = ?`, accountID).Scan(&over, &overAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("affiliate commission: find usage over the limit: %w", err)
+		}
 		if err := conn.QueryRowContext(ctx, `
 SELECT id, accrued_at_utc FROM affiliate_commission_ledger
  WHERE kind = 'card_usage' AND referred_account_id = ? AND reversed_at_utc = '' AND spend_credits > 0
@@ -433,11 +445,21 @@ SELECT id, accrued_at_utc FROM affiliate_commission_ledger
 		if err := conn.QueryRowContext(ctx, affiliateNewestFeeSQL, accountID).Scan(&feeID, &feeAt, &feeLeft); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("affiliate commission: find balance fee: %w", err)
 		}
-		if usageID == 0 && feeID == 0 {
+		if usageID == 0 && feeID == 0 && over == 0 {
 			return nil
 		}
 		usageTime, _ := parseStamp(usageAt)
 		feeTime, _ := parseStamp(feeAt)
+		overTime, _ := parseStamp(overAt)
+		// Usage over the limit is newer than the usage that reached it.
+		if over > 0 && (feeID == 0 || overTime.After(feeTime)) {
+			take := min(usedCredits, over)
+			if _, err := conn.ExecContext(ctx, `UPDATE affiliate_payg_totals SET over_card_spend_credits = over_card_spend_credits - ? WHERE referred_account_id = ?`, take, accountID); err != nil {
+				return fmt.Errorf("affiliate commission: return usage over the limit: %w", err)
+			}
+			usedCredits -= take
+			continue
+		}
 		if feeID == 0 || (usageID != 0 && usageTime.After(feeTime)) {
 			took, err := returnCommissionSpendTx(ctx, conn, usageID, usedCredits, now.UTC())
 			if err != nil {
@@ -521,6 +543,96 @@ ON CONFLICT(referred_account_id) DO UPDATE SET commission_credits = max(commissi
 	return nil
 }
 
+// splitPaygSpend divides usage that would earn at rateBps into the part that
+// earns under the limit, its commission, and the part over the limit.
+func splitPaygSpend(spend, rateBps, left int64) (earning, commission, over int64) {
+	commission = mulDivInt64(spend, rateBps, 10_000)
+	if commission <= left {
+		return spend, commission, 0
+	}
+	if left <= 0 {
+		return 0, 0, spend
+	}
+	earning = min(mulDivInt64(left, 10_000, rateBps)+1, spend)
+	return earning, left, spend - earning
+}
+
+// addPaygOverLimitTx notes usage that earned nothing because of the limit.
+func addPaygOverLimitTx(ctx context.Context, conn *sql.Conn, referredID string, card, crypto int64, now time.Time) error {
+	if card <= 0 && crypto <= 0 {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_payg_totals
+   SET over_card_spend_credits = over_card_spend_credits + ?1,
+       over_card_at_utc = CASE WHEN ?1 > 0 THEN ?2 ELSE over_card_at_utc END,
+       over_crypto_spend_credits = over_crypto_spend_credits + ?3
+ WHERE referred_account_id = ?4`, max(card, 0), now.UTC().Format(unlimTSFmt), max(crypto, 0), referredID); err != nil {
+		return fmt.Errorf("affiliate commission: note usage over the limit: %w", err)
+	}
+	return nil
+}
+
+const affiliateFreedPaygSQL = `
+SELECT t.referred_account_id, t.commission_credits, t.over_crypto_spend_credits, COALESCE(a.referrer_account_id, '')
+  FROM affiliate_payg_totals t INDEXED BY idx_apt_over_crypto
+  LEFT JOIN affiliate_attributions a ON a.referred_account_id = t.referred_account_id AND a.blocked_reason = ''
+ WHERE t.over_crypto_spend_credits > 0 AND t.commission_credits < ? LIMIT ?`
+
+// earnFreedPaygCommissionTx pays commission on crypto usage that was over the
+// limit, once a returned card payment has made room under it.
+func earnFreedPaygCommissionTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, now time.Time) error {
+	if !cfg.Enabled || cfg.PaygCryptoBps <= 0 || strings.TrimSpace(cfg.NewTermsSinceUTC) == "" {
+		return nil
+	}
+	rows, err := conn.QueryContext(ctx, affiliateFreedPaygSQL, cfg.PaygCommissionCap, affiliateDecideRows)
+	if err != nil {
+		return fmt.Errorf("affiliate commission: list freed usage: %w", err)
+	}
+	type freed struct {
+		referred, referrer string
+		earned, over       int64
+	}
+	var list []freed
+	for rows.Next() {
+		var f freed
+		if err := rows.Scan(&f.referred, &f.earned, &f.over, &f.referrer); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		list = append(list, f)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return fmt.Errorf("affiliate commission: iterate freed usage: %w", err)
+	}
+	now = now.UTC()
+	for _, f := range list {
+		spend, commission, over := splitPaygSpend(f.over, cfg.PaygCryptoBps, cfg.PaygCommissionCap-f.earned)
+		if f.referrer == "" {
+			commission, over = 0, 0 // a blocked referral earns nothing
+		}
+		if commission > 0 {
+			if _, err := conn.ExecContext(ctx, `
+INSERT INTO affiliate_ledger (
+    referrer_account_id, referred_account_id, source_type, source_ref_id,
+    paid_spend_credits, net_margin_credits, rate_bps, commission_credits,
+    tier_at_accrual, status, accrued_at_utc, mature_at_utc
+) VALUES (?, ?, 'routed', ?, ?, 0, ?, ?, 'starter', 'pending', ?, ?)`,
+				f.referrer, f.referred, fmt.Sprintf("payg_freed:%s:%d:%d", f.referred, now.UnixNano(), f.over),
+				spend, cfg.PaygCryptoBps, commission,
+				now.Format(time.RFC3339Nano), now.AddDate(0, 0, cfg.SettlementHoldDays).Format(time.RFC3339Nano)); err != nil {
+				return fmt.Errorf("affiliate commission: earn freed usage: %w", err)
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_payg_totals SET commission_credits = commission_credits + ?, over_crypto_spend_credits = ? WHERE referred_account_id = ?`,
+			commission, over, f.referred); err != nil {
+			return fmt.Errorf("affiliate commission: update freed usage: %w", err)
+		}
+	}
+	return nil
+}
+
 // cardCommissionableTx is the part of cardSpend covered by card money the
 // account has paid, not had returned, and not yet earned commission on.
 func cardCommissionableTx(ctx context.Context, conn *sql.Conn, accountID string, cardSpend int64) (int64, error) {
@@ -528,7 +640,8 @@ func cardCommissionableTx(ctx context.Context, conn *sql.Conn, accountID string,
 	if err := conn.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT SUM(credited_credits - clawback_offset_credits - refunded_credits) FROM prepaid_stripe_payments WHERE account_id = ?1), 0)
      - COALESCE((SELECT SUM(clawed_back_credits + shortfall_credits) FROM prepaid_stripe_disputes WHERE account_id = ?1 AND status IN ('open', 'lost')), 0)
-     - COALESCE((SELECT SUM(spend_credits) FROM affiliate_commission_ledger WHERE kind = 'card_usage' AND referred_account_id = ?1), 0)`, accountID).Scan(&left); err != nil {
+     - COALESCE((SELECT SUM(spend_credits) FROM affiliate_commission_ledger WHERE kind = 'card_usage' AND referred_account_id = ?1), 0)
+     - COALESCE((SELECT over_card_spend_credits FROM affiliate_payg_totals WHERE referred_account_id = ?1), 0)`, accountID).Scan(&left); err != nil {
 		return 0, fmt.Errorf("affiliate commission: card funds: %w", err)
 	}
 	return max(min(cardSpend, left), 0), nil

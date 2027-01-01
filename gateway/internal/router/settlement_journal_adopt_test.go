@@ -471,8 +471,8 @@ func TestAdoptedJournalRechecksSealedVideoAdmits(t *testing.T) {
 	}
 	// Literal bounds: the longest video job (4 h) still waits; at 4 h 10 min
 	// the holds are refunded, below the coordinator's 6 h media reaper.
-	if adoptedVideoAdmitGrace < 4*time.Hour || adoptedVideoAdmitGrace >= 6*time.Hour {
-		t.Fatalf("video grace %v outside [4h, 6h)", adoptedVideoAdmitGrace)
+	if adoptedVideoAdmitGrace != 4*time.Hour+10*time.Minute {
+		t.Fatalf("video grace %v, want the 4 h job limit plus a 10 min close margin (below the 6 h reaper)", adoptedVideoAdmitGrace)
 	}
 	almost := start.Add(4 * time.Hour)
 	clock.Store(&almost)
@@ -606,6 +606,24 @@ func TestAdoptedJournalPacesRedrivesPerEffect(t *testing.T) {
 		if again[path] <= first[path] {
 			t.Fatalf("%s not tried again after the interval (calls %v)", path, again)
 		}
+	}
+	// Another adopted journal with the same key starts with nothing paced.
+	other, err := journal.Open(journal.Options{Dir: t.TempDir(), Fsync: true, Adopter: true, Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	if err := other.WriteEffect(journal.Record{AccountID: "acct-r", RequestID: "m", Effect: journal.EffectRoutedClose, RoutedHoldID: "rh_m", PromptTokens: 1, RoutedSettleReason: "success"}); err != nil {
+		t.Fatal(err)
+	}
+	prev := snapshot()
+	at := start.Add(-time.Hour + time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds)*time.Second + time.Second)
+	clock.Store(&at)
+	if _, err := srv.RecoverAdoptedSettlementJournal(context.Background(), other, 0, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot(); got[routedBillingClosePath] <= prev[routedBillingClosePath] {
+		t.Fatalf("a new adoption's effect was paced by the previous adoption (calls %v)", got)
 	}
 }
 

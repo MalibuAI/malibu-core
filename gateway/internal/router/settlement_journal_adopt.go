@@ -127,8 +127,20 @@ func (s *Server) journalAdoption() JournalAdoptionStatus {
 
 // adoptedRedrivePace remembers when each adopted effect was last re-driven.
 type adoptedRedrivePace struct {
-	mu   sync.Mutex
-	last map[journal.Key]time.Time
+	mu    sync.Mutex
+	owner SettlementJournal // the adopted journal the entries belong to
+	last  map[journal.Key]time.Time
+}
+
+// begin scopes the pacing state to j: adopting another journal starts
+// with nothing paced. It also drops entries older than older.
+func (p *adoptedRedrivePace) begin(j SettlementJournal, now time.Time, older time.Duration) {
+	p.mu.Lock()
+	if p.owner != j {
+		p.owner, p.last = j, nil
+	}
+	p.mu.Unlock()
+	p.prune(now, older)
 }
 
 // due reports whether k may be re-driven now, and if so records it.
@@ -187,12 +199,16 @@ func (s *Server) revalidateAdopted(ctx context.Context, j SettlementJournal, rec
 			// the job: the admit alone is marked checked (never its close).
 			found, err := s.videoJobRecorded(ctx, rec.RequestID)
 			if err != nil {
-				summary.Skipped++
+				n++
+				summary.Scanned++
+				s.tallyRecovery(j, summary, rec, "", errMediaJournalTransient)
 				continue
 			}
 			if found {
 				n++
+				summary.Scanned++
 				s.sealSettlementEffectIn(j, rec.Key(), journal.SealSettled)
+				s.tallyRecovery(j, summary, rec, journal.RecoveredSettled, nil)
 				continue
 			}
 			if now.Sub(rec.WrittenAt()) < adoptedVideoAdmitGrace {

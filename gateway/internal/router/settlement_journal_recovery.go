@@ -183,7 +183,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	// coordinator is not asked once a second.
 	adoptPaceInterval := time.Duration(max(s.cfg.Settlement.JournalRecoveryIntervalSeconds, 1)) * time.Second
 	if adopt != nil {
-		s.adoptPace.prune(now, 2*adoptPaceInterval)
+		s.adoptPace.begin(j, now, 2*adoptPaceInterval)
 	}
 	routedGrace := grace
 	if rbTimeout := time.Duration(s.cfg.RouterBackend.TimeoutSeconds+30) * time.Second; rbTimeout > routedGrace {
@@ -272,9 +272,17 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 			if adopt != nil && rec.Effect == journal.EffectMediaAdmit && rec.MediaKind == "video" {
 				// Its job row in this copy: the poller here owns the job, so
 				// the admit alone is resolved at once.
-				if found, err := s.videoJobRecorded(ctx, rec.RequestID); err == nil && found {
+				found, err := s.videoJobRecorded(ctx, rec.RequestID)
+				if err != nil {
+					// Never refund on a failed read: retry next pass.
+					summary.Scanned++
+					s.tallyRecovery(j, &summary, rec, "", errMediaJournalTransient)
+					continue
+				}
+				if found {
 					s.sealSettlementEffectIn(j, rec.Key(), journal.SealSettled)
 					summary.Scanned++
+					s.tallyRecovery(j, &summary, rec, journal.RecoveredSettled, nil)
 					continue
 				}
 			}

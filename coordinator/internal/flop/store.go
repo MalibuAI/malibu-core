@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1287,17 +1288,21 @@ func (s *PGStore) PersistRefresh(ctx context.Context, miners []MinerUpsert, dail
 	defer func() { _ = tx.Rollback() }()
 
 	nowUTC := now.UTC()
-	for _, m := range miners {
-		if len(m.SnapshotJSON) == 0 {
-			m.SnapshotJSON = []byte("{}")
-		}
-		if _, err := tx.ExecContext(ctx, `
+
+	// Rows are written as chunked multi-row upserts (one round trip per
+	// persistBatchSize rows) instead of one statement per row, so a refresh with
+	// thousands of miners fits inside the refresh timeout. Keys are deduplicated first
+	// so ON CONFLICT DO UPDATE never touches a row twice in one statement; the
+	// surviving values match the old row-by-row loop (last write wins for
+	// upserts, first write wins for DO NOTHING).
+	miners = dedupeKeepLast(miners, func(m MinerUpsert) string { return m.PubkeyHex })
+	if err := execBatchedInsert(ctx, tx, `
 			INSERT INTO flop_miners_current (
 				pubkey_hex, ss58_address, handle, model, ip_group_id, org_cluster_id,
 				behind_cdn, opt_out, wash_status, ready_24h, live_7d, settled_count,
 				timeouts_count, gn_total, paid_flop, cap_gflops_per_sec, total_stake_flop,
 				canary_status, snapshot_json, updated_at
-			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20)
+			) VALUES `, minerInsertCasts, `
 			ON CONFLICT (pubkey_hex) DO UPDATE SET
 				ss58_address = EXCLUDED.ss58_address,
 				handle = EXCLUDED.handle,
@@ -1317,26 +1322,30 @@ func (s *PGStore) PersistRefresh(ctx context.Context, miners []MinerUpsert, dail
 				total_stake_flop = EXCLUDED.total_stake_flop,
 				canary_status = EXCLUDED.canary_status,
 				snapshot_json = EXCLUDED.snapshot_json,
-				updated_at = EXCLUDED.updated_at`,
+				updated_at = EXCLUDED.updated_at`, len(miners), func(i int) []any {
+		m := miners[i]
+		snapshot := m.SnapshotJSON
+		if len(snapshot) == 0 {
+			snapshot = []byte("{}")
+		}
+		return []any{
 			m.PubkeyHex, m.SS58Address, m.Handle, m.Model, m.IPGroupID, m.OrgClusterID,
 			m.BehindCDN, m.OptOut, m.WashStatus, m.Ready24h, m.Live7d, m.SettledCount,
 			m.TimeoutsCount, m.GNTotal, m.PaidFLOP, m.CapGflopsPerSec, m.TotalStakeFLOP,
-			m.CanaryStatus, string(m.SnapshotJSON), nowUTC,
-		); err != nil {
-			return err
+			m.CanaryStatus, string(snapshot), nowUTC,
 		}
+	}); err != nil {
+		return err
 	}
 
-	for _, d := range daily {
-		flagsJSON, _ := json.Marshal(d.AnomalyFlags)
-		if len(d.AnomalyFlags) == 0 {
-			flagsJSON = []byte("[]")
-		}
-		if _, err := tx.ExecContext(ctx, `
+	daily = dedupeKeepLast(daily, func(d DailySnapshotMetrics) string {
+		return d.PubkeyHex + "\x00" + d.EpochDay.UTC().Format("2006-01-02")
+	})
+	if err := execBatchedInsert(ctx, tx, `
 			INSERT INTO flop_miner_daily_snapshots (
 				pubkey_hex, epoch_day, poll_count, ready_poll_count, canary_passed_count,
 				settled_delta, timeouts_delta, gn_delta, paid_planck_delta, anomaly_flags, updated_at
-			) VALUES ($1,$2::date,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)
+			) VALUES `, dailyInsertCasts, `
 			ON CONFLICT (pubkey_hex, epoch_day) DO UPDATE SET
 				poll_count = EXCLUDED.poll_count,
 				ready_poll_count = EXCLUDED.ready_poll_count,
@@ -1346,25 +1355,33 @@ func (s *PGStore) PersistRefresh(ctx context.Context, miners []MinerUpsert, dail
 				gn_delta = EXCLUDED.gn_delta,
 				paid_planck_delta = EXCLUDED.paid_planck_delta,
 				anomaly_flags = EXCLUDED.anomaly_flags,
-				updated_at = EXCLUDED.updated_at`,
+				updated_at = EXCLUDED.updated_at`, len(daily), func(i int) []any {
+		d := daily[i]
+		flagsJSON, _ := json.Marshal(d.AnomalyFlags)
+		if len(d.AnomalyFlags) == 0 {
+			flagsJSON = []byte("[]")
+		}
+		return []any{
 			d.PubkeyHex, d.EpochDay.UTC().Format("2006-01-02"), d.PollCount, d.ReadyPollCount, d.CanaryPassedCount,
 			d.SettledDelta, d.TimeoutsDelta, d.GNDelta, d.PaidPlanckDelta, string(flagsJSON), nowUTC,
-		); err != nil {
-			return err
 		}
+	}); err != nil {
+		return err
 	}
 
-	for _, e := range ledger {
-		if _, err := tx.ExecContext(ctx, `
+	ledger = dedupeKeepFirst(ledger, func(e LedgerEntry) string { return e.IdempotencyKey })
+	if err := execBatchedInsert(ctx, tx, `
 			INSERT INTO flop_points_ledger (
 				pubkey_hex, epoch_day, track, points_micro, idempotency_key, source_ref, status, policy_version
-			) VALUES ($1,$2::date,$3,$4,$5,$6,$7,$8)
-			ON CONFLICT (idempotency_key) DO NOTHING`,
+			) VALUES `, ledgerInsertCasts, `
+			ON CONFLICT (idempotency_key) DO NOTHING`, len(ledger), func(i int) []any {
+		e := ledger[i]
+		return []any{
 			e.PubkeyHex, e.EpochDay.UTC().Format("2006-01-02"), e.Track, e.PointsMicro,
 			e.IdempotencyKey, e.SourceRef, e.Status, e.PolicyVersion,
-		); err != nil {
-			return err
 		}
+	}); err != nil {
+		return err
 	}
 
 	if projection != nil {
@@ -1726,4 +1743,103 @@ func (s *PGStore) UpdateLeaderboardProjection(ctx context.Context, projection *L
 		now.UTC(), string(payloadJSON),
 	)
 	return err
+}
+
+// persistBatchSize bounds rows per multi-row INSERT in PersistRefresh. At 20
+// columns (flop_miners_current) this is 4,000 bind parameters, far below
+// Postgres's 65,535 limit.
+const persistBatchSize = 200
+
+// Per-column placeholder casts ("" for none) for the batched PersistRefresh
+// inserts; len() is the column count.
+var (
+	minerInsertCasts  = []string{"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "::jsonb", ""}
+	dailyInsertCasts  = []string{"", "::date", "", "", "", "", "", "", "", "::jsonb", ""}
+	ledgerInsertCasts = []string{"", "::date", "", "", "", "", "", ""}
+)
+
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// buildBatchValues returns "($1,$2::date,...),($n+1,...)" for rows rows of
+// len(casts) columns each.
+func buildBatchValues(casts []string, rows int) string {
+	var b strings.Builder
+	n := 1
+	for r := 0; r < rows; r++ {
+		if r > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('(')
+		for c, cast := range casts {
+			if c > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(n))
+			b.WriteString(cast)
+			n++
+		}
+		b.WriteByte(')')
+	}
+	return b.String()
+}
+
+// execBatchedInsert runs prefix+VALUES+suffix once per persistBatchSize rows.
+// rowArgs(i) must return len(casts) values for row i.
+func execBatchedInsert(ctx context.Context, ex execer, prefix string, casts []string, suffix string, total int, rowArgs func(i int) []any) error {
+	for start := 0; start < total; start += persistBatchSize {
+		end := min(start+persistBatchSize, total)
+		args := make([]any, 0, (end-start)*len(casts))
+		for i := start; i < end; i++ {
+			row := rowArgs(i)
+			if len(row) != len(casts) {
+				return fmt.Errorf("flop: batched insert row %d has %d values, want %d", i, len(row), len(casts))
+			}
+			args = append(args, row...)
+		}
+		if _, err := ex.ExecContext(ctx, prefix+buildBatchValues(casts, end-start)+suffix, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dedupeKeepLast drops repeated keys, keeping the last value for each key at
+// the position of its first occurrence.
+func dedupeKeepLast[T any](rows []T, key func(T) string) []T {
+	if len(rows) < 2 {
+		return rows
+	}
+	idx := make(map[string]int, len(rows))
+	out := make([]T, 0, len(rows))
+	for _, r := range rows {
+		k := key(r)
+		if i, ok := idx[k]; ok {
+			out[i] = r
+			continue
+		}
+		idx[k] = len(out)
+		out = append(out, r)
+	}
+	return out
+}
+
+// dedupeKeepFirst drops repeated keys, keeping the first occurrence.
+func dedupeKeepFirst[T any](rows []T, key func(T) string) []T {
+	if len(rows) < 2 {
+		return rows
+	}
+	seen := make(map[string]struct{}, len(rows))
+	out := make([]T, 0, len(rows))
+	for _, r := range rows {
+		k := key(r)
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, r)
+	}
+	return out
 }

@@ -770,7 +770,7 @@ func (s *Server) signInHashes(identities []storage.AccountIdentity) []string {
 			continue
 		}
 		add(i.Provider, i.ProviderUserID)
-		if auth.DeliverableEmail(i.Email) && (i.Provider == "google" || i.Provider == "apple" || i.Provider == "email" || (i.Provider == "github" && i.ProviderEmailVerified)) {
+		if auth.DeliverableEmail(i.Email) {
 			add(emailProviderName, storage.CanonicalEmail(i.Email))
 		}
 	}
@@ -791,7 +791,7 @@ func (s *Server) applySignInHold(ctx context.Context, accountID, provider, provi
 	if !ok {
 		return false, nil
 	}
-	held, err := store.ApplySignInHold(ctx, s.signInHashes([]storage.AccountIdentity{{Provider: provider, ProviderUserID: providerUserID, Email: email, ProviderEmailVerified: true}}), accountID, s.now())
+	held, err := store.ApplySignInHold(ctx, s.signInHashes([]storage.AccountIdentity{{Provider: provider, ProviderUserID: providerUserID, Email: email}}), accountID, s.now())
 	if err != nil {
 		slog.Error("sign-in hold failed", "error", err)
 	}

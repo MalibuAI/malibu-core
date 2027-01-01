@@ -51,6 +51,14 @@ func (s *Server) accountSignInHashes(ctx context.Context, accountID string) (str
 	if err != nil {
 		return "", err
 	}
+	// Another account is refused over a shared address, so a GitHub address counts
+	// only once GitHub reported it as verified. The hold after an account deletion
+	// uses signInHashes as it is and keeps every address on record.
+	for i := range identities {
+		if identities[i].Provider == "github" && !identities[i].ProviderEmailVerified {
+			identities[i].Email = ""
+		}
+	}
 	hashes := s.signInHashes(identities)
 	return strings.Join(hashes[:min(len(hashes), maxSignInHashes)], ","), nil
 }

@@ -99,7 +99,8 @@ func TestSelfDeletionHoldsFreeOffers(t *testing.T) {
 	srv := New(e.cfg, e.store, nil, WithNow(fixedNow), WithHTTPClient(e.client))
 	defer srv.StopBackgroundLoops()
 	ctx := context.Background()
-	// Coming back with another sign-in on the same address is held as well.
+	// Coming back with another sign-in on the same address is held as well, also
+	// when the deleted GitHub sign-in predates provider_email_verified.
 	e.addAccount(t, "acct_byemail", "email", "owner@example.com", "owner@example.com")
 	if held, err := srv.applySignInHold(ctx, "acct_byemail", "email", "owner@example.com", "Owner@example.com"); err != nil || !held {
 		t.Fatalf("same address, other sign-in: held=%v err=%v", held, err)

@@ -67,9 +67,6 @@ func newDeletionEnv(t *testing.T) *deletionEnv {
 	t.Cleanup(func() { _ = db.Close() })
 	e.db = db
 	e.addAccount(t, deletionTestAccount, "github", "gh-1", "owner@example.com")
-	if _, err := e.db.Exec(`UPDATE account_identities SET provider_email_verified = 1 WHERE account_id = ? AND provider = 'github'`, deletionTestAccount); err != nil {
-		t.Fatal(err)
-	}
 	e.key, _ = issueKey(t, e.store, e.cfg, deletionTestAccount)
 	return e
 }

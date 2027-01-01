@@ -177,3 +177,11 @@ func TestAffiliateGoogleIdentityHeaderSyncAndValidation(t *testing.T) {
 		t.Fatalf("expected duplicate invalid_google_user_id 400, got %d %s", dupRec.Code, dupRec.Body.String())
 	}
 }
+
+func TestBuyerGiftsRoute(t *testing.T) {
+	h, _, _ := newProgramTestHandler(t, false)
+	rec := doProgramReq(h, "/internal/affiliate/gifts", "acct_buyer")
+	if got := strings.TrimSpace(rec.Body.String()); rec.Code != http.StatusOK || got != `{"gift":null,"offer":null}` {
+		t.Fatalf("gifts = %d %s", rec.Code, got)
+	}
+}

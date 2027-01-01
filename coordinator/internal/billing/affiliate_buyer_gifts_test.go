@@ -380,6 +380,72 @@ func TestBuyerGiftLateCardOrWalletReclaimsDuplicate(t *testing.T) {
 	bgPromo(t, s, "u4", 0, uMn(now, 13))
 }
 
+// A payer shared only after the gifts were given takes nothing back.
+func TestBuyerGiftLaterSharedPayerKeepsGifts(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	auAttr(t, s, "ref", "u2", now)
+	for _, a := range []string{"u1", "u2"} {
+		ok(t, e2(s.BindStripeCustomer(ctx, a, "cus_"+a, now)))
+		seedAdditionalPrepaidDeposit(t, s, a, "n_"+a, 100_000_000, now)
+		bgPromo(t, s, a, 10_000_000, uMn(now, 1))
+	}
+	pay := func(a, pi, fp string, at time.Time) {
+		ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + pi + fp, EventType: "payment_intent.succeeded", PaymentIntentID: pi,
+			AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 9_000_000, PaymentMethodID: "pm_" + pi, CardFingerprint: fp}, at)))
+	}
+	pay("u2", "pi_u2", "", uMn(now, 10))
+	pay("u1", "pi_u1", "", uMn(now, 20))
+	ok(t, s.RecordStripePayerWallet(ctx, "pi_u2", "alipay:both", uMn(now, 11)))
+	ok(t, s.RecordStripePayerWallet(ctx, "pi_u1", "alipay:both", uMn(now, 21)))
+	ok(t, s.FinishStripeCardLookup(ctx, "pi_u2", "fp_both", true, uMn(now, 22)))
+	ok(t, s.FinishStripeCardLookup(ctx, "pi_u1", "fp_both", true, uMn(now, 22)))
+	bgPromo(t, s, "u1", 10_000_000, uMn(now, 23))
+	bgPromo(t, s, "u2", 10_000_000, uMn(now, 23))
+}
+
+// Only what is left of the gift itself is taken back. The card comes with the
+// second webhook of a payment made before the gift, and the earlier gift is blocked.
+func TestBuyerGiftReclaimKeepsOtherPromoCredit(t *testing.T) {
+	for _, tc := range []struct{ spent, want, taken int64 }{{10_000_000, 15_000_000, 0}, {4_000_000, 9_000_000, 6_000_000}} {
+		s, ctx, now := bgSetup(t)
+		auAttr(t, s, "ref", "u2", now)
+		mx(t, s, `INSERT INTO account_card_fingerprints (account_id, card_fingerprint, source, updated_at_utc) VALUES ('u1', 'fp_dup', 'test', ?)`, now.Format(unlimTSFmt))
+		seedAdditionalPrepaidDeposit(t, s, "u1", "n1", 100_000_000, now)
+		bgPromo(t, s, "u1", 10_000_000, uMn(now, 1))
+		mx(t, s, `UPDATE affiliate_buyer_gifts SET status = 'blocked' WHERE account_id = 'u1'`)
+		ok(t, e2(s.BindStripeCustomer(ctx, "u2", "cus_u2", now)))
+		in := StripeDepositInput{EventID: "evt_a", EventType: "checkout.session.completed", PaymentIntentID: "pi_u2",
+			AccountID: "u2", StripeCustomerID: "cus_u2", AmountCredits: 9_000_000, PaymentMethodID: "pm_u2"}
+		ok(t, e2(s.CreditStripeDeposit(ctx, in, uMn(now, 2))))
+		seedAdditionalPrepaidDeposit(t, s, "u2", "n2", 100_000_000, uMn(now, 3))
+		bgPromo(t, s, "u2", 10_000_000, uMn(now, 3))
+		mx(t, s, `UPDATE promo_credit_balances SET spent_credits = ? WHERE account_id = 'u2'`, tc.spent)
+		ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			return e2(grantPromoCreditsTx(ctx, conn, "u2", "admin_grant", 5_000_000, "later", "{}", uMn(now, 4)))
+		}))
+		in.EventID, in.EventType, in.CardFingerprint = "evt_b", "payment_intent.succeeded", "fp_dup"
+		ok(t, e2(s.CreditStripeDeposit(ctx, in, uMn(now, 5))))
+		bgPromo(t, s, "u2", tc.want, uMn(now, 6))
+		if g := bgSummary(t, s, "u2", uMn(now, 6)).Gift; g == nil || g.TakenCredits != tc.taken || g.UsedCredits != tc.spent {
+			t.Fatalf("spent %d: gift %+v", tc.spent, g)
+		}
+	}
+}
+
+// No offer is shown that the self-referral check would refuse.
+func TestBuyerGiftNoOfferForSelfReferral(t *testing.T) {
+	s, _, now := bgSetup(t)
+	if bgSummary(t, s, "u1", now).Offer == nil {
+		t.Fatal("no offer before")
+	}
+	for _, a := range []string{"ref", "u1"} {
+		mx(t, s, `INSERT INTO account_card_fingerprints (account_id, card_fingerprint, source, updated_at_utc) VALUES (?, 'fp_self', 'test', ?)`, a, now.Format(unlimTSFmt))
+	}
+	if o := bgSummary(t, s, "u1", now).Offer; o != nil {
+		t.Fatalf("offer %+v", o)
+	}
+}
+
 func TestBuyerGiftUnnamedPayerDustCannotBypassCap(t *testing.T) {
 	s, ctx, now := bgSetup(t)
 	for i := range buyerGiftSharedPayerLimit + 1 {

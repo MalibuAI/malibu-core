@@ -109,6 +109,7 @@ func TestGatewayAffiliateAndPayoutProxy(t *testing.T) {
 		body   string
 	}{
 		{http.MethodGet, "/v1/affiliate/me", ""},
+		{http.MethodGet, "/v1/affiliate/gifts", ""},
 		{http.MethodPost, "/v1/affiliate/convert-to-credit", `{}`},
 		{http.MethodGet, "/v1/payout/summary", ""},
 		{http.MethodPost, "/v1/balance/deposit-tx", `{"tx_hash":"0x` + strings.Repeat("aa", 32) + `"}`},

@@ -17190,6 +17190,7 @@
         "coordinator/internal/billing/affiliate_queue.go:runAffiliateQueueTx",
         "coordinator/internal/billing/affiliate_buyer_gifts.go:settleBuyerGiftTx",
         "coordinator/internal/billing/affiliate_buyer_gifts.go:returnBuyerGiftsTx",
+        "coordinator/internal/billing/affiliate_buyer_gifts.go:reclaimDuplicateBuyerGiftsTx",
         "gateway/internal/router/affiliate.go:handlePublicAffiliateClick"
       ],
       "tests": [
@@ -17198,6 +17199,9 @@
         "coordinator/internal/billing/affiliate_returns_test.go:TestAffiliateBalancePeriodDisputeAfterItEnded",
         "coordinator/internal/billing/affiliate_payg_terms_test.go:TestAffiliatePaygMarginCap",
         "coordinator/internal/billing/affiliate_buyer_gifts_test.go:TestBuyerGiftOnceUpToCap",
+        "coordinator/internal/billing/affiliate_buyer_gifts_test.go:TestBuyerGiftLateCardOrWalletReclaimsDuplicate",
+        "coordinator/internal/billing/affiliate_buyer_gifts_test.go:TestBuyerGiftLaterSharedPayerKeepsGifts",
+        "coordinator/internal/billing/affiliate_buyer_gifts_test.go:TestBuyerGiftReclaimKeepsOtherPromoCredit",
         "coordinator/internal/billing/affiliate_buyer_gifts_test.go:TestAffiliateSharedPromoCodeKeepsReferral",
         "coordinator/internal/billing/affiliate_returns_test.go:TestBuyerGiftOnePerPayer",
         "gateway/internal/router/affiliate_test.go:TestGatewayAffiliateAndPayoutProxy"

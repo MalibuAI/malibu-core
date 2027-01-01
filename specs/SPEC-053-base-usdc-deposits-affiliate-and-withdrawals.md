@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.8
+**Version:** 0.3.9
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -216,6 +216,11 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   returned.
 - A top-up whose card or wallet is not known yet is tried again for 7 days and
   then brings no gift.
+- When a card, Alipay or WeChat Pay account becomes known only after its payment,
+  a gift that it would have ruled out is taken back: the earliest gift stays, and
+  a later one loses its unspent credit. Spent credit is not charged, and other
+  promo credit MUST NOT be touched. A gift stays when the payer paid for one of
+  the two accounts only after the gift was given.
 - `GET /v1/affiliate/gifts` tells a buyer what it got and can still get: `gift`
   (`credits`, `taken_credits`, `used_credits`, `granted_at_utc`) and `offer`
   (`max_credits`, optional `crypto_bps` and `card_bps`), each null when there is

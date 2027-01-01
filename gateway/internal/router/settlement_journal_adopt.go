@@ -108,6 +108,10 @@ type JournalAdoptionStatus struct {
 	RevalidateRemaining int64  `json:"revalidate_remaining"`
 	Quarantined         int64  `json:"quarantined"`
 	SourceDatabase      string `json:"source_database"`
+	// HeldMirror: a mirror held while this gateway was a standby exists;
+	// when it is not the one described here, it is shown blocked once this
+	// one is adopted or discarded.
+	HeldMirror bool `json:"held_mirror,omitempty"`
 	// LastError is the last failed pass of a pending adoption.
 	LastError string `json:"last_error,omitempty"`
 }

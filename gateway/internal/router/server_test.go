@@ -8037,7 +8037,7 @@ var gatewayEmittedErrorCodes = []string{
 	"replication_requests_in_flight", "replication_journal_not_empty", "replication_generation_mismatch",
 	"demote_reset_failed", "replication_forward_failed",
 	// SPEC-006 v0.9.230 journal adoption.
-	"invalid_adopt_confirmation", "adopt_journal_failed", "journal_replication_off", "journal_adoption_running", "journal_adoption_done", "journal_mirror_absent", "journal_mirror_source_unknown", "journal_mirror_planned_promote", "journal_mirror_source_mismatch", "replication_peer_answers", "journal_mirror_not_adoptable", "journal_adoption_not_blocked",
+	"invalid_adopt_confirmation", "adopt_journal_failed", "journal_replication_off", "journal_adoption_running", "journal_adoption_done", "journal_mirror_absent", "journal_mirror_source_unknown", "journal_mirror_planned_promote", "journal_mirror_source_mismatch", "replication_peer_answers", "journal_mirror_not_adoptable", "journal_adoption_not_blocked", "journal_adoption_needs_force",
 }
 
 // TestGatewayErrorCodeCompleteness closes L-R2-2 (round-2 3-lane re-audit):

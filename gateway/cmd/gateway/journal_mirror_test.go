@@ -1416,9 +1416,8 @@ func TestJournalMirrorDelay(t *testing.T) {
 	}
 }
 
-// A mirror holding a file the follower does not write is archived whole
-// (a torn tail in it is left as is, never cut; a hidden file is neither a
-// segment nor foreign).
+// A mirror holding a file the follower never writes (say a later binary's
+// state after a rollback) is archived whole, never resumed.
 func TestJournalMirrorForeignFilesAreArchived(t *testing.T) {
 	p := newMirrorPrimary(t, 4096)
 	parent := t.TempDir()
@@ -1430,6 +1429,8 @@ func TestJournalMirrorForeignFilesAreArchived(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(mirror, "later-binary.state"), []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A torn tail in it is left as is (archived, never cut), and a hidden
+	// file is neither a segment nor foreign.
 	for name, b := range mirrorSegments(t, mirror) {
 		if err := os.WriteFile(filepath.Join(mirror, name), append(b, `{"v":1,"ki`...), 0o600); err != nil {
 			t.Fatal(err)
@@ -1438,7 +1439,7 @@ func TestJournalMirrorForeignFilesAreArchived(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(mirror, ".DS_Store"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	kept := mirrorSegments(t, mirror)
+	held := mirrorSegments(t, mirror)
 	f = p.follower(mirror)
 	defer func() { _ = f.Close() }()
 	converge(t, f)
@@ -1447,9 +1448,9 @@ func TestJournalMirrorForeignFilesAreArchived(t *testing.T) {
 		t.Fatalf("archives %v, want one", archives)
 	}
 	if _, err := os.Stat(filepath.Join(archives[0], "later-binary.state")); err != nil {
-		t.Fatalf("foreign file not archived: %v", err)
+		t.Fatalf("marker not archived: %v", err)
 	}
-	for name, b := range kept {
+	for name, b := range held {
 		if got, err := os.ReadFile(filepath.Join(archives[0], name)); err != nil || !bytes.Equal(got, b) {
 			t.Fatalf("archive lost %s", name)
 		}
@@ -1495,9 +1496,17 @@ func TestJournalMirrorAdoptionMarkerIsHeldNotArchived(t *testing.T) {
 	}
 	assertMirrorEqual(t, p, mirror)
 	_ = f.Close()
+	// A restarted follower still reports the held mirror.
+	f = p.follower(mirror)
+	converge(t, f)
+	if !f.Status().Held {
+		t.Fatal("restarted follower does not show the held mirror")
+	}
+	_ = f.Close()
 
-	// A second marked mirror: the held slot is taken.
-	if err := os.WriteFile(filepath.Join(mirror, replica.JournalAdoptBlockedFile), []byte(`{"v":1}`+"\n"), 0o600); err != nil {
+	// A second pending mirror: the held slot is taken. It is still blocked
+	// at once, and a planned promote does not mark it.
+	if err := os.WriteFile(filepath.Join(mirror, replica.JournalAdoptPendingFile), []byte(`{"v":1}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	second := mirrorSegments(t, mirror)
@@ -1510,8 +1519,18 @@ func TestJournalMirrorAdoptionMarkerIsHeldNotArchived(t *testing.T) {
 		t.Fatalf("last error %q, want adoption_held", f.Status().LastError)
 	}
 	if _, err := os.Stat(filepath.Join(mirror, replica.JournalAdoptBlockedFile)); err != nil {
-		t.Fatal("second marked mirror lost its marker")
+		t.Fatal("second marked mirror was not blocked")
 	}
+	if _, err := os.Stat(filepath.Join(mirror, replica.JournalAdoptPendingFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("second marked mirror still pending while the slot is taken")
+	}
+	if err := f.MarkPlannedPromote(); err != nil {
+		t.Fatal(err)
+	}
+	if src, _, _ := replica.ReadJournalMirrorSource(mirror); src.Closed == replica.JournalClosedPlannedPromote {
+		t.Fatal("a planned-promote mark was put on a mirror awaiting adoption")
+	}
+	delete(second, replica.JournalAdoptPendingFile)
 	for name, b := range second {
 		if got, err := os.ReadFile(filepath.Join(mirror, name)); err != nil || !bytes.Equal(got, b) {
 			t.Fatalf("second marked mirror changed %s", name)

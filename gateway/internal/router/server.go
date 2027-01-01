@@ -4027,6 +4027,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"replication_peer_answers":       true,
 	"journal_mirror_not_adoptable":   true,
 	"journal_adoption_not_blocked":   true,
+	"journal_adoption_needs_force":   true,
 }
 
 func gatewayRetryable(code string) bool {

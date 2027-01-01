@@ -244,10 +244,27 @@ func TestJournalAdoptBlockedWhilePeerAnswers(t *testing.T) {
 			t.Fatalf("after the %s refusal: pending=%v blocked=%v status %+v", code, p, b, a.status())
 		}
 	}
+	// The promotion saw the former primary alive: a peer that does not
+	// answer now proves nothing, so only force adopts it.
+	a.peerAnswers = func(context.Context) (bool, error) { return false, nil }
+	if _, err := a.trigger(context.Background(), false); !isAdoptRefusal(err, "journal_adoption_needs_force") {
+		t.Fatalf("unforced trigger on a peer_answered mirror: %v", err)
+	}
+	unchanged("journal_adoption_needs_force")
+	if err := writeJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile, journalAdoptMarker{Reason: adoptBlockedNotAutomatic, SourceDatabase: m.SourceDatabase}); err != nil {
+		t.Fatal(err)
+	}
+	a.peerAnswers = func(context.Context) (bool, error) { return true, nil }
 	if _, err := a.trigger(context.Background(), false); !isAdoptRefusal(err, "replication_peer_answers") {
 		t.Fatalf("trigger with the peer answering: %v", err)
 	}
 	unchanged("replication_peer_answers")
+	a.peerAnswers = func(context.Context) (bool, error) { return false, errors.New("probe failed") }
+	if _, err := a.trigger(context.Background(), false); !isAdoptRefusal(err, "replication_peer_answers") {
+		t.Fatalf("trigger with a failed peer check: %v", err)
+	}
+	unchanged("replication_peer_answers (check failed)")
+	a.peerAnswers = func(context.Context) (bool, error) { return true, nil }
 	// A mirror of another database is never adopted, forced or not.
 	realID := a.mainID
 	a.mainID = func() (string, error) { return "ffffffffffff", nil }
@@ -358,32 +375,59 @@ func TestJournalAdoptMarkerGuards(t *testing.T) {
 		return m.Reason
 	}
 	for _, tc := range []struct {
-		name   string
-		mutate func(c *standbyController, mirror string, main *replica.PromoteResult)
-		want   string
+		name    string
+		mutate  func(c *standbyController, mirror string, main *replica.PromoteResult)
+		want    string
+		retried bool
 	}{
-		{"pending", func(*standbyController, string, *replica.PromoteResult) {}, "pending:"},
-		{"peer_answered", func(c *standbyController, _ string, _ *replica.PromoteResult) { c.adoptPeerGone = false }, adoptBlockedPeerAnswered},
-		{"not_automatic", func(c *standbyController, _ string, _ *replica.PromoteResult) { c.repl.Auto = false }, adoptBlockedNotAutomatic},
+		{"pending", func(*standbyController, string, *replica.PromoteResult) {}, "pending:", false},
+		{"peer_answered", func(c *standbyController, _ string, _ *replica.PromoteResult) { c.adoptPeerGone = false }, adoptBlockedPeerAnswered, false},
+		{"not_automatic", func(c *standbyController, _ string, _ *replica.PromoteResult) { c.repl.Auto = false }, adoptBlockedNotAutomatic, false},
 		{"archived_during_promote", func(_ *standbyController, mirror string, _ *replica.PromoteResult) {
 			if err := os.Mkdir(mirror+".1767225600", 0o700); err != nil {
 				t.Fatal(err)
 			}
-		}, adoptBlockedArchived},
-		{"source_mismatch", func(_ *standbyController, _ string, main *replica.PromoteResult) { main.Identity.ID[0] = 0xff }, adoptBlockedSourceMismatch},
+		}, adoptBlockedArchived, false},
+		{"source_mismatch", func(_ *standbyController, _ string, main *replica.PromoteResult) { main.Identity.ID[0] = 0xff }, adoptBlockedSourceMismatch, false},
 		{"source_unknown", func(_ *standbyController, mirror string, _ *replica.PromoteResult) {
 			_ = os.Remove(filepath.Join(mirror, replica.JournalMirrorSourceFile))
-		}, adoptBlockedSourceUnknown},
+		}, adoptBlockedSourceUnknown, false},
+		{"promote_retried", func(*standbyController, string, *replica.PromoteResult) {}, adoptBlockedPromoteRetried, true},
+		{"stale_pending", func(_ *standbyController, mirror string, _ *replica.PromoteResult) {
+			if err := writeJournalAdoptMarker(mirror, replica.JournalAdoptPendingFile, journalAdoptMarker{SourceDatabase: "0123456789ab"}); err != nil {
+				t.Fatal(err)
+			}
+		}, adoptBlockedStaleMarker, false},
+		{"stale_blocked", func(_ *standbyController, mirror string, _ *replica.PromoteResult) {
+			if err := writeJournalAdoptMarker(mirror, replica.JournalAdoptBlockedFile, journalAdoptMarker{Reason: adoptBlockedPeerAnswered, SourceDatabase: "0123456789ab"}); err != nil {
+				t.Fatal(err)
+			}
+		}, adoptBlockedStaleMarker, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, mirror, main := newCtrl(t)
 			tc.mutate(c, mirror, &main)
-			c.writeJournalAdoption(main)
+			c.writeJournalAdoption(main, tc.retried)
 			if got := reason(t, mirror); got != tc.want {
 				t.Fatalf("marker %q, want %q", got, tc.want)
 			}
 		})
 	}
+
+	t.Run("sync_final_retry_keeps_the_planned_mark", func(t *testing.T) {
+		c, mirror, main := newCtrl(t)
+		if err := os.WriteFile(filepath.Join(mirror, replica.JournalMirrorSourceFile), []byte(`{"v":1,"database_id":"0123456789ab","generation":3,"last_generation":3,"closed":"planned_promote"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c.adoptSyncFinalTried = true
+		c.writeJournalAdoption(main, true)
+		if src, _, _ := replica.ReadJournalMirrorSource(mirror); src.Closed != replica.JournalClosedPlannedPromote {
+			t.Fatalf("planned mark cleared after a sync_final attempt: %+v", src)
+		}
+		if got := reason(t, mirror); got == "pending:" || got == "none" {
+			t.Fatalf("marker %q after a sync_final attempt, want blocked", got)
+		}
+	})
 
 	t.Run("watermark_survives_restart", func(t *testing.T) {
 		c, mirror, main := newCtrl(t)
@@ -391,7 +435,7 @@ func TestJournalAdoptMarkerGuards(t *testing.T) {
 		if err := persistJournalWatermark(c.dbs[mainDatabase], wm, "0123456789ab"); err != nil {
 			t.Fatal(err)
 		}
-		c.writeJournalAdoption(main)
+		c.writeJournalAdoption(main, false)
 		m, ok, err := readJournalAdoptMarker(mirror, replica.JournalAdoptPendingFile)
 		if err != nil || !ok || m.DBWatermark == nil || !m.DBWatermark.Equal(wm) {
 			t.Fatalf("marker %+v: want the persisted watermark", m)
@@ -460,26 +504,37 @@ func heldAfterRoleFlip(t *testing.T, h *adoptHarness) string {
 
 // A blocked mirror held while this gateway was a standby stays
 // blocked (never archived, never adopted on its own) once it is primary
-// again, and the operator route still adopts it.
+// again; the operator route adopts it, and that adoption resumes after a
+// restart (still in journal_pending) and settles every effect once.
 func TestJournalAdoptHeldMirrorAfterRoleFlip(t *testing.T) {
 	h := newAdoptHarness(t)
 	held := heldAfterRoleFlip(t, h)
 	a, calls := h.primary(t)
 	a.startup(context.Background())
-	if st := a.status(); st.State != router.JournalAdoptionBlocked || st.Reason != adoptBlockedHeld || st.Pending() != 0 {
-		t.Fatalf("status %+v, want the held mirror blocked and outside journal_pending", st)
+	// Held, it keeps the reason it was blocked for: that reason decides.
+	if st := a.status(); st.State != router.JournalAdoptionBlocked || st.Reason != adoptBlockedPeerAnswered || !st.HeldMirror || st.Pending() != 0 {
+		t.Fatalf("status %+v, want the held mirror blocked as peer_answered and outside journal_pending", st)
 	}
 	if n := usageRows(t, h.db); n != 0 || *calls != 0 {
 		t.Fatalf("usage rows %d, calls %d: a held mirror was settled without an operator", n, *calls)
 	}
+	a.peerAnswers = func(context.Context) (bool, error) { return false, nil }
+	if _, err := a.trigger(context.Background(), false); !isAdoptRefusal(err, "journal_adoption_needs_force") {
+		t.Fatalf("unforced trigger on the held mirror: %v", err)
+	}
 	if st, err := a.trigger(context.Background(), true); err != nil || st.State != router.JournalAdoptionPending {
 		t.Fatalf("forced trigger on the held mirror %+v %v", st, err)
+	}
+	a.close()
+	a, calls = h.primary(t) // loads as startup does before its first pass
+	if st := a.status(); st.State != router.JournalAdoptionPending || st.Pending() == 0 || a.dir != held {
+		t.Fatalf("status %+v dir %s after restart, want the held adoption pending", st, filepath.Base(a.dir))
 	}
 	if _, err := a.pass(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if n := usageRows(t, h.db); n != int64(len(h.p.keys)) || a.status().State != router.JournalAdoptionDone {
-		t.Fatalf("usage rows %d state %s after adopting the held mirror", n, a.status().State)
+	if n := usageRows(t, h.db); n != int64(len(h.p.keys)) || a.status().State != router.JournalAdoptionDone || *calls != 0 {
+		t.Fatalf("usage rows %d state %s calls %d after adopting the held mirror", n, a.status().State, *calls)
 	}
 	if dirs := adoptedDirs(t, held); len(dirs) != 1 {
 		t.Fatalf("adopted dirs %v, want the held mirror renamed once", dirs)
@@ -489,32 +544,87 @@ func TestJournalAdoptHeldMirrorAfterRoleFlip(t *testing.T) {
 	}
 }
 
-// An operator may instead discard a blocked mirror: it becomes an ordinary
-// archive, nothing is settled, and only a blocked mirror is discarded.
+// An operator may instead discard a blocked mirror: it is renamed aside
+// (no archive slot), nothing is settled, and only a blocked mirror is
+// discarded. A held mirror behind the live one is noted, and is next.
 func TestJournalAdoptDiscardArchivesABlockedMirror(t *testing.T) {
 	h := newAdoptHarness(t)
 	held := heldAfterRoleFlip(t, h)
-	a, calls := h.primary(t)
-	if _, err := a.discard(context.Background()); err != nil {
+	src, _, _ := replica.ReadJournalMirrorSource(held)
+	if err := writeJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile, journalAdoptMarker{Reason: adoptBlockedNotAutomatic, SourceDatabase: src.DatabaseID}); err != nil {
 		t.Fatal(err)
 	}
-	if st := a.status(); st.State != router.JournalAdoptionNone {
-		t.Fatalf("status %+v after discard", st)
+	a, calls := h.primary(t)
+	if st := a.status(); st.State != router.JournalAdoptionBlocked || st.Reason != adoptBlockedNotAutomatic || !st.HeldMirror {
+		t.Fatalf("status %+v, want the live mirror blocked with a held one noted", st)
+	}
+	for i, want := range []string{adoptBlockedPeerAnswered, ""} {
+		if _, err := a.discard(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if st := a.status(); st.Reason != want || (want == "") != (st.State == router.JournalAdoptionNone) {
+			t.Fatalf("status %+v after discard %d, want reason %q", st, i+1, want)
+		}
 	}
 	if _, err := os.Lstat(held); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("held mirror still there after discard")
 	}
-	archives, _ := filepath.Glob(h.mirror + ".[0-9]*")
-	if n, _ := replica.CountJournalArchives(h.mirror); n != 1 || len(archives) != 1 {
-		t.Fatalf("archives %v (%d), want the discarded mirror as one archive", archives, n)
+	discarded, _ := filepath.Glob(h.mirror + journalDiscardedInfix + "*")
+	if n, _ := replica.CountJournalArchives(h.mirror); n != 0 || len(discarded) != 2 {
+		t.Fatalf("discarded %v, archives %d: want two discarded mirrors taking no archive slot", discarded, n)
 	}
-	if p, b := markerFiles(archives[0]); p || b {
-		t.Fatal("discarded archive keeps an adoption marker")
+	for _, d := range discarded {
+		if p, b := markerFiles(d); p || b {
+			t.Fatal("discarded mirror keeps an adoption marker")
+		}
 	}
 	if n := usageRows(t, h.db); n != 0 || *calls != 0 {
 		t.Fatalf("usage rows %d, calls %d: discard settled something", n, *calls)
 	}
 	if _, err := a.discard(context.Background()); !isAdoptRefusal(err, "journal_adoption_not_blocked") {
-		t.Fatalf("second discard: %v", err)
+		t.Fatalf("third discard: %v", err)
+	}
+}
+
+// A crash inside blockLocked leaves both markers: blocked wins and nothing
+// is adopted. An unreadable blocked marker is adopted only with force.
+func TestJournalAdoptBlockedMarkerWinsAndUnreadableNeedsForce(t *testing.T) {
+	h := newAdoptHarness(t)
+	h.promoteWith(t, `{"dry_run":false,"sync_final":false}`)
+	m, ok, err := readJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile)
+	if err != nil || !ok {
+		t.Fatalf("setup: %v %v", ok, err)
+	}
+	if err := writeJournalAdoptMarker(h.mirror, replica.JournalAdoptPendingFile, m); err != nil {
+		t.Fatal(err)
+	}
+	a, calls := h.primary(t)
+	a.startup(context.Background())
+	if st := a.status(); st.State != router.JournalAdoptionBlocked {
+		t.Fatalf("status %+v with both markers, want blocked", st)
+	}
+	if pending, blocked := markerFiles(h.mirror); pending || !blocked {
+		t.Fatalf("markers pending=%v blocked=%v, want the stale pending removed", pending, blocked)
+	}
+	if n := usageRows(t, h.db); n != 0 || *calls != 0 {
+		t.Fatalf("usage rows %d calls %d: adopted despite adopt.blocked", n, *calls)
+	}
+	if err := os.WriteFile(filepath.Join(h.mirror, replica.JournalAdoptBlockedFile), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.trigger(context.Background(), false); !isAdoptRefusal(err, "journal_mirror_not_adoptable") {
+		t.Fatalf("unforced trigger on an unreadable marker: %v", err)
+	}
+	if pending, _ := markerFiles(h.mirror); pending || usageRows(t, h.db) != 0 {
+		t.Fatal("the refused trigger changed the mirror")
+	}
+	// At start, an unreadable blocked marker loads as blocked, not none.
+	a2, _ := h.primary(t)
+	a2.load()
+	if st := a2.status(); st.State != router.JournalAdoptionBlocked || st.Reason != adoptBlockedUnreadable {
+		t.Fatalf("status %+v with an unreadable blocked marker, want blocked marker_unreadable", st)
+	}
+	if st, err := a.trigger(context.Background(), true); err != nil || st.State != router.JournalAdoptionPending {
+		t.Fatalf("forced trigger %+v %v", st, err)
 	}
 }

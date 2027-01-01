@@ -32,6 +32,9 @@ const (
 	journalAdoptMarkerMax     = 64 << 10
 	// journalAdoptedInfix names a mirror whose adoption finished.
 	journalAdoptedInfix = ".adopted."
+	// journalDiscardedInfix names a blocked mirror an operator discarded; not
+	// an archive, so it takes none of the follower's archive slots.
+	journalDiscardedInfix = ".discarded."
 	// journalWatermarkFile, beside the mirror, keeps the start of the last
 	// verified main-database pass across a standby restart.
 	journalWatermarkFile = replica.JournalMirrorDirName + "-watermark.json"
@@ -51,10 +54,21 @@ const (
 	adoptBlockedPlannedMark    = "planned_mark_present"
 	adoptBlockedArchived       = "archived_during_promote"
 	adoptBlockedUnreadable     = "marker_unreadable"
-	// adoptBlockedHeld: the mirror was kept aside by this gateway's
-	// follower (replica.JournalMirrorHeldDir) while it was a standby.
-	adoptBlockedHeld = "held_while_standby"
+	adoptBlockedHeld           = "held_while_standby" // pending when held
+	adoptBlockedStaleMarker    = "stale_marker"       // marker of an earlier promotion
+	adoptBlockedPromoteRetried = "promote_retried"    // retry or sync_final attempt
 )
+
+// adoptNeedsForce: the promotion saw the former primary alive, or the
+// marker is not this promotion's; a peer silent now does not prove it
+// stopped.
+func adoptNeedsForce(reason string) bool {
+	switch reason {
+	case "", adoptBlockedPeerAnswered, adoptBlockedHeld, adoptBlockedStaleMarker, adoptBlockedUnreadable, adoptBlockedPromoteRetried:
+		return true
+	}
+	return false
+}
 
 // journalAdoptMarker is adopt.pending / adopt.blocked.
 type journalAdoptMarker struct {
@@ -231,7 +245,7 @@ func (c *standbyController) journalDBWatermark(source string) *time.Time {
 
 // writeJournalAdoption writes the adoption marker after a promote without a
 // final sync. main is the promoted main database.
-func (c *standbyController) writeJournalAdoption(main replica.PromoteResult) {
+func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, retried bool) {
 	if c.journal == nil {
 		return
 	}
@@ -239,8 +253,11 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult) {
 	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
 		return // nothing was mirrored
 	}
-	// An older planned-promote mark must not stay beside adoption state.
-	c.clearJournalPlannedPromote()
+	// An older planned-promote mark must not stay beside adoption state,
+	// unless this promotion itself ran sync_final (the mark then blocks).
+	if !c.adoptSyncFinalTried {
+		c.clearJournalPlannedPromote()
+	}
 	m := journalAdoptMarker{
 		PromotedAt:              time.Now().UTC(),
 		RevalidateMarginSeconds: int64(journalRevalidateMargin(c.repl.Interval) / time.Second),
@@ -252,7 +269,12 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult) {
 	m.DBWatermark = c.journalDBWatermark(m.SourceDatabase)
 	mainID, _, idErr := replica.ParseGeneration(main.Identity.String())
 	archives, archErr := replica.CountJournalArchives(dir)
+	stale, staleErr := replica.HasJournalAdoptMarker(dir)
 	switch {
+	case stale || staleErr != nil:
+		m.Reason = adoptBlockedStaleMarker
+	case retried:
+		m.Reason = adoptBlockedPromoteRetried
 	case err != nil || !ok:
 		m.Reason = adoptBlockedSourceUnknown
 	case !c.repl.Auto:
@@ -271,8 +293,14 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult) {
 		name = replica.JournalAdoptBlockedFile
 	}
 	if err := writeJournalAdoptMarker(dir, name, m); err != nil {
-		slog.Error("CRITICAL replication standby: the journal adoption marker could not be written; adopt the mirror with POST /admin/replication/adopt-journal", "error", err)
+		slog.Error("CRITICAL replication standby: journal adoption marker not written; use POST /admin/replication/adopt-journal", "error", err)
 		return
+	}
+	if name == replica.JournalAdoptBlockedFile {
+		// A stale pending marker must not outlive this decision.
+		if err := removeJournalAdoptMarker(dir, replica.JournalAdoptPendingFile); err != nil {
+			slog.Error("replication standby: stale adopt.pending not removed beside adopt.blocked", "error", err)
+		}
 	}
 	slog.Warn("replication standby: settlement journal mirror marked for the new primary", "marker", name, "reason", m.Reason, "watermark_known", m.DBWatermark != nil)
 }
@@ -341,7 +369,15 @@ func newJournalAdopter(cfg config.Config, o replicationOptions, mainDBPath strin
 	return a
 }
 
-func (a *journalAdopter) set(st router.JournalAdoptionStatus) { a.st.Store(&st) }
+// set publishes st, noting a held mirror beside the one st describes.
+func (a *journalAdopter) set(st router.JournalAdoptionStatus) {
+	if held := replica.JournalMirrorHeldDir(a.base); a.base != "" {
+		if _, err := os.Lstat(held); err == nil {
+			st.HeldMirror = true
+		}
+	}
+	a.st.Store(&st)
+}
 
 // status is the router's JournalAdoption hook.
 func (a *journalAdopter) status() router.JournalAdoptionStatus { return *a.st.Load() }
@@ -350,10 +386,33 @@ func (a *journalAdopter) status() router.JournalAdoptionStatus { return *a.st.Lo
 func (a *journalAdopter) load() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if fi, err := os.Lstat(a.dir); err == nil && !fi.IsDir() {
+		slog.Error("replication: journal mirror path is not a directory", "dir", filepath.Base(a.dir))
+		return
+	}
+	// A blocked marker wins over a pending one: blockLocked writes blocked
+	// before it removes pending, so both exist only after a crash there.
+	if b, ok, err := readJournalAdoptMarker(a.dir, replica.JournalAdoptBlockedFile); (ok || err != nil) && a.enabled {
+		if err != nil {
+			src, _, _ := replica.ReadJournalMirrorSource(a.dir)
+			a.marker = journalAdoptMarker{SourceDatabase: src.DatabaseID}
+			_ = removeJournalAdoptMarker(a.dir, replica.JournalAdoptPendingFile)
+			_ = a.blockLocked(adoptBlockedUnreadable)
+			return
+		}
+		if rerr := removeJournalAdoptMarker(a.dir, replica.JournalAdoptPendingFile); rerr != nil {
+			slog.Warn("replication: stale adopt.pending beside adopt.blocked not removed", "error", rerr)
+		}
+		a.marker = b
+		a.set(router.JournalAdoptionStatus{State: router.JournalAdoptionBlocked, Reason: b.Reason, SourceDatabase: b.SourceDatabase})
+		return
+	}
 	m, ok, err := readJournalAdoptMarker(a.dir, replica.JournalAdoptPendingFile)
 	if !a.enabled {
-		if ok || err != nil {
-			slog.Warn("replication: the settlement journal mirror waits for adoption, but journal replication is off", "env", envJournalReplication)
+		_, bok, berr := readJournalAdoptMarker(a.dir, replica.JournalAdoptBlockedFile)
+		held, _ := os.Lstat(replica.JournalMirrorHeldDir(a.base))
+		if ok || err != nil || bok || berr != nil || held != nil {
+			slog.Warn("replication: a settlement journal mirror waits for adoption, but journal replication is off", "env", envJournalReplication)
 		}
 		return
 	}
@@ -368,10 +427,6 @@ func (a *journalAdopter) load() {
 		a.set(router.JournalAdoptionStatus{State: router.JournalAdoptionPending, SourceDatabase: m.SourceDatabase})
 		slog.Warn("replication: adopting the settlement journal mirror of the former primary", "source_database", m.SourceDatabase, "revalidate_since", m.sealedSince())
 	default:
-		if b, ok, _ := readJournalAdoptMarker(a.dir, replica.JournalAdoptBlockedFile); ok {
-			a.set(router.JournalAdoptionStatus{State: router.JournalAdoptionBlocked, Reason: b.Reason, SourceDatabase: b.SourceDatabase})
-			return
-		}
 		a.loadHeldLocked()
 	}
 }
@@ -381,9 +436,21 @@ func (a *journalAdopter) load() {
 // discards it.
 func (a *journalAdopter) loadHeldLocked() {
 	held := replica.JournalMirrorHeldDir(a.base)
+	if fi, err := os.Lstat(held); err != nil || !fi.IsDir() {
+		return
+	}
 	b, ok, err := readJournalAdoptMarker(held, replica.JournalAdoptBlockedFile)
 	if !ok && err == nil {
-		if p, pok, perr := readJournalAdoptMarker(held, replica.JournalAdoptPendingFile); pok || perr != nil {
+		p, pok, perr := readJournalAdoptMarker(held, replica.JournalAdoptPendingFile)
+		if pok && perr == nil {
+			// The follower blocks before it holds, so a readable pending
+			// marker here is an operator's adoption cut short: resume it.
+			a.dir, a.marker = held, p
+			a.set(router.JournalAdoptionStatus{State: router.JournalAdoptionPending, SourceDatabase: p.SourceDatabase})
+			slog.Warn("replication: resuming the adoption of the held settlement journal mirror", "source_database", p.SourceDatabase)
+			return
+		}
+		if perr != nil {
 			b, ok, err = p, true, perr
 		}
 	}
@@ -394,13 +461,15 @@ func (a *journalAdopter) loadHeldLocked() {
 	if err != nil {
 		b = journalAdoptMarker{SourceDatabase: src.DatabaseID}
 	}
-	b.Reason = adoptBlockedHeld
+	if b.Reason == "" {
+		b.Reason = adoptBlockedHeld // a pending marker the follower blocked
+	} // else the original reason stays: it decides force and refusal
 	a.dir, a.marker = held, b
 	if err := errors.Join(writeJournalAdoptMarker(held, replica.JournalAdoptBlockedFile, b), removeJournalAdoptMarker(held, replica.JournalAdoptPendingFile)); err != nil {
 		slog.Warn("replication: held settlement journal mirror marker not rewritten", "error", err)
 	}
-	a.set(router.JournalAdoptionStatus{State: router.JournalAdoptionBlocked, Reason: adoptBlockedHeld, SourceDatabase: b.SourceDatabase})
-	slog.Error("replication: a settlement journal mirror awaiting adoption was held while this gateway was a standby; an operator adopts or discards it", "source_database", b.SourceDatabase)
+	a.set(router.JournalAdoptionStatus{State: router.JournalAdoptionBlocked, Reason: b.Reason, SourceDatabase: b.SourceDatabase, HeldMirror: true})
+	slog.Error("replication: a journal mirror held while a standby awaits an operator (adopt or discard)", "source_database", b.SourceDatabase)
 }
 
 // blockLocked turns a pending adoption into a blocked one.
@@ -422,6 +491,9 @@ func (a *journalAdopter) blockLocked(reason string) error {
 // openLocked takes the mirror lock and opens it as an adopter journal,
 // after checking that it is the mirror the marker names.
 func (a *journalAdopter) openLocked() error {
+	if fi, err := os.Lstat(a.dir); err != nil || !fi.IsDir() {
+		return a.blockLocked(adoptBlockedSourceUnknown) // TryLock would create it
+	}
 	lock, err := instance.TryLock(a.dir)
 	if err != nil {
 		return fmt.Errorf("journal mirror lock: %w", err)
@@ -489,7 +561,9 @@ func (a *journalAdopter) failed(err error) error {
 }
 
 // finishLocked closes the mirror journal, renames the mirror to
-// <dir>.adopted.<ts>, then removes its marker.
+// <dir>.adopted.<ts>, then removes its marker. The instance lock is an
+// flock on an open descriptor: it follows the renamed directory and keeps
+// every other opener out until it is released after the rename.
 func (a *journalAdopter) finishLocked() error {
 	err := a.j.Close()
 	a.j = nil
@@ -517,6 +591,12 @@ func (a *journalAdopter) finishLocked() error {
 	}
 	a.set(router.JournalAdoptionStatus{State: router.JournalAdoptionDone, SourceDatabase: a.marker.SourceDatabase})
 	slog.Info("replication: the settlement journal mirror of the former primary is adopted", "dir", filepath.Base(dst))
+	if a.dir != replica.JournalMirrorHeldDir(a.base) {
+		a.dir = a.base
+		a.loadHeldLocked() // a held mirror is next, blocked
+	} else {
+		a.dir = a.base
+	}
 	return nil
 }
 
@@ -618,6 +698,10 @@ func (a *journalAdopter) trigger(ctx context.Context, force bool) (router.Journa
 	}
 	m, blocked, err := readJournalAdoptMarker(a.dir, replica.JournalAdoptBlockedFile)
 	switch {
+	case err != nil && !force:
+		// Its reason is unknown: only an operator who states the former
+		// primary is stopped adopts it.
+		return refuse("journal_mirror_not_adoptable", "The blocked marker is unreadable; adopt only with force once the former primary is stopped")
 	case err != nil:
 		m, blocked = journalAdoptMarker{}, false // no watermark: every sealed settle effect is re-checked
 	case blocked && m.SourceDatabase != src.DatabaseID:
@@ -630,6 +714,9 @@ func (a *journalAdopter) trigger(ctx context.Context, force bool) (router.Journa
 	if id, err := a.mainID(); err != nil || id != src.DatabaseID {
 		return refuse("journal_mirror_source_mismatch", "The mirror follows another database than this primary's")
 	}
+	if !force && blocked && adoptNeedsForce(m.Reason) {
+		return refuse("journal_adoption_needs_force", "Blocked as "+m.Reason+": adopt only with force, once the former primary is stopped")
+	}
 	if !blocked {
 		m = journalAdoptMarker{}
 	}
@@ -638,6 +725,7 @@ func (a *journalAdopter) trigger(ctx context.Context, force bool) (router.Journa
 		if answers, err := a.peerAnswers(ctx); err != nil || answers {
 			return refuse("replication_peer_answers", "The former primary still answers on the peer channel; stop it first, or send force")
 		}
+		slog.Warn("replication: unforced journal adoption rests on the peer not answering")
 	}
 	if err := writeJournalAdoptMarker(a.dir, replica.JournalAdoptPendingFile, m); err != nil {
 		return a.status(), err
@@ -669,13 +757,16 @@ func (a *journalAdopter) discard(ctx context.Context) (router.JournalAdoptionSta
 	if a.status().State != router.JournalAdoptionBlocked {
 		return refuse("journal_adoption_not_blocked", "Only a blocked journal mirror is discarded")
 	}
+	if fi, err := os.Lstat(a.dir); err != nil || !fi.IsDir() {
+		return refuse("journal_mirror_absent", "There is no settlement journal mirror to discard")
+	}
 	lock, err := instance.TryLock(a.dir)
 	if err != nil {
 		return a.status(), fmt.Errorf("journal mirror lock: %w", err)
 	}
 	dst := ""
 	for i := 0; ; i++ {
-		dst = a.base + "." + strconv.FormatInt(a.now().Unix(), 10)
+		dst = a.base + journalDiscardedInfix + strconv.FormatInt(a.now().Unix(), 10)
 		if i > 0 {
 			dst = fmt.Sprintf("%s-%d", dst, i)
 		}
@@ -694,9 +785,12 @@ func (a *journalAdopter) discard(ctx context.Context) (router.JournalAdoptionSta
 	if err := errors.Join(syncDir(filepath.Dir(a.base)), removeJournalAdoptMarker(dst, replica.JournalAdoptBlockedFile)); err != nil {
 		slog.Warn("replication: discarded settlement journal mirror archived; marker cleanup incomplete", "dir", filepath.Base(dst), "error", err)
 	}
-	source := a.marker.SourceDatabase
+	source, wasHeld := a.marker.SourceDatabase, a.dir == replica.JournalMirrorHeldDir(a.base)
 	a.dir, a.marker = a.base, journalAdoptMarker{}
 	a.set(router.JournalAdoptionStatus{State: router.JournalAdoptionNone})
+	if !wasHeld {
+		a.loadHeldLocked() // a held mirror is next, blocked
+	}
 	slog.Warn("replication: blocked settlement journal mirror discarded unadopted", "source_database", source, "archive", filepath.Base(dst))
 	return router.JournalAdoptionStatus{State: router.JournalAdoptionNone, SourceDatabase: source}, nil
 }

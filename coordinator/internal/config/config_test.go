@@ -2313,6 +2313,46 @@ func TestLedgerRollupAndRequestLogRetentionDefaultsAndValidation(t *testing.T) {
 	}
 }
 
+// SPEC-022 R-15.11a: the abandoned-payout rollup is off by default, waits 180
+// days, and refuses a wait under 120 days or inside the rollup and
+// request_log horizon.
+func TestLedgerRollupAbandonedPayoutsDefaultsAndValidation(t *testing.T) {
+	def := Default().Billing.LedgerRollup.AbandonedPayouts
+	if def.Enabled || def.AfterDays != 180 || def.MaxPayoutsPerRun != 200 {
+		t.Fatalf("defaults: %+v", def)
+	}
+	on := func(c *Config) { c.Billing.LedgerRollup.AbandonedPayouts.Enabled = true }
+	for name, tc := range map[string]struct {
+		mutate func(*Config)
+		want   string
+	}{
+		"below the floor":  {func(c *Config) { on(c); c.Billing.LedgerRollup.AbandonedPayouts.AfterDays = 119 }, "after_days must be >= 120"},
+		"inside horizon":   {func(c *Config) { on(c); c.Storage.RequestLogRetentionDays = 150 }, "after_days must exceed"},
+		"zero cap":         {func(c *Config) { on(c); c.Billing.LedgerRollup.AbandonedPayouts.MaxPayoutsPerRun = 0 }, "max_payouts_per_run"},
+		"cap above bound":  {func(c *Config) { on(c); c.Billing.LedgerRollup.AbandonedPayouts.MaxPayoutsPerRun = 10001 }, "max_payouts_per_run"},
+		"floor accepted":   {func(c *Config) { on(c); c.Billing.LedgerRollup.AbandonedPayouts.AfterDays = 120 }, ""},
+		"enabled accepted": {on, ""},
+		// Off: an existing configuration keeps loading.
+		"off ignores bounds": {func(c *Config) {
+			c.Storage.RequestLogRetentionDays = 150
+			c.Billing.LedgerRollup.AbandonedPayouts.AfterDays = 0
+		}, ""},
+	} {
+		cfg := validTestConfig()
+		tc.mutate(&cfg)
+		err := cfg.Validate()
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err=%v want %q", name, err, tc.want)
+		}
+	}
+}
+
 // SPEC-036 FR-26: reference operators default empty and must be valid,
 // distinct FR-19 operator keys.
 func TestComputeIntegrityReferenceOperatorsValidate(t *testing.T) {

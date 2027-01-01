@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -127,12 +128,25 @@ type LedgerRollupOptions struct {
 	// request_log may still hold rows of its window (plus a day), so no
 	// reconcile can see a request_log row whose credit was rolled up.
 	RequestLogRetention time.Duration
+	// AbandonedEnabled rolls up abandoned ready payouts (SPEC-022
+	// R-15.11a) whose window ended at least AbandonedAfter ago, at most
+	// AbandonedMaxPayouts of them per run. PayoutHotWallet is the payout
+	// runner's hot wallet; without it no payout counts as abandoned.
+	AbandonedEnabled    bool
+	AbandonedAfter      time.Duration
+	AbandonedMaxPayouts int
+	PayoutHotWallet     string
 }
 
 // LedgerRollupOptionsFromConfig derives the rollup options; the archive and
-// pacing settings are the evidence retention ones.
-func LedgerRollupOptionsFromConfig(lc config.LedgerRollupConfig, rc config.BillingRetentionConfig, sc config.SettlementConfig, requestLogRetentionDays int) LedgerRollupOptions {
+// pacing settings are the evidence retention ones. payoutHotWallet is
+// payout.security.hot_wallet_address.
+func LedgerRollupOptionsFromConfig(lc config.LedgerRollupConfig, rc config.BillingRetentionConfig, sc config.SettlementConfig, requestLogRetentionDays int, payoutHotWallet string) LedgerRollupOptions {
 	return LedgerRollupOptions{
+		AbandonedEnabled:      lc.AbandonedPayouts.Enabled,
+		AbandonedAfter:        time.Duration(lc.AbandonedPayouts.AfterDays) * 24 * time.Hour,
+		AbandonedMaxPayouts:   lc.AbandonedPayouts.MaxPayoutsPerRun,
+		PayoutHotWallet:       payoutHotWallet,
 		RequestLogRetention:   time.Duration(requestLogRetentionDays) * 24 * time.Hour,
 		Enabled:               lc.Enabled,
 		MinSettlementCycles:   lc.MinSettlementCycles,
@@ -163,6 +177,14 @@ func (o LedgerRollupOptions) normalized() (LedgerRollupOptions, error) {
 	if o.RunBudget <= 0 {
 		o.RunBudget = evidenceRetentionDefaultRunBudget
 	}
+	if o.AbandonedEnabled {
+		if o.AbandonedAfter < ledgerRollupAbandonedMinAfter {
+			return o, fmt.Errorf("ledger rollup abandoned_payouts.after_days must be >= %d", config.LedgerRollupAbandonedMinAfterDays)
+		}
+		if o.AbandonedMaxPayouts < 1 {
+			o.AbandonedMaxPayouts = 1
+		}
+	}
 	return o, nil
 }
 
@@ -184,6 +206,28 @@ type LedgerRollupReport struct {
 	LongestWriteHoldMS int64 `json:"longest_write_hold_ms"`
 	ContendedBatches   int   `json:"contended_batches"`
 	WALWaitMS          int64 `json:"wal_wait_ms"`
+	// What the payout walk passed over, each payout once per run, with the
+	// source credits its row counts: ready payouts (not abandoned, or the
+	// rule is off), payouts whose window is too recent, voided payouts.
+	SkippedReadyPayouts     int   `json:"skipped_ready_payouts"`
+	SkippedReadyCredits     int64 `json:"skipped_ready_credits"`
+	SkippedTooRecentPayouts int   `json:"skipped_too_recent_payouts"`
+	SkippedTooRecentCredits int64 `json:"skipped_too_recent_credits"`
+	SkippedVoidedPayouts    int   `json:"skipped_voided_payouts"`
+	SkippedVoidedCredits    int64 `json:"skipped_voided_credits"`
+	// SPEC-022 R-15.11a: the rule's state this run ("off", "on", or why it
+	// could not apply), abandoned payouts walked, those left for a later run
+	// by max_payouts_per_run, requests rolled up under the rule, and payouts
+	// newly recorded in ledger_rollup_abandoned_payouts.
+	AbandonedPolicy          string `json:"abandoned_policy"`
+	AbandonedPayouts         int    `json:"abandoned_payouts"`
+	AbandonedDeferredPayouts int    `json:"abandoned_deferred_payouts"`
+	AbandonedRolledRequests  int    `json:"abandoned_rolled_requests"`
+	AbandonedMarkedPayouts   int    `json:"abandoned_marked_payouts"`
+	// KeptReasons counts KeptRequests (the walks' skips; a held request is
+	// counted by each archive's walk that re-checks it) by reason. Skips
+	// found when applying an archive are held but not counted here.
+	KeptReasons map[string]int `json:"kept_reasons,omitempty"`
 }
 
 func (s *Store) ensureLedgerRollupTables(ctx context.Context) error {
@@ -266,7 +310,10 @@ WHEN EXISTS (SELECT 1 FROM ledger_request_credits c WHERE c.id = OLD.request_cre
 BEGIN
     SELECT RAISE(ABORT, 'settlement evidence archived credit is permanent');
 END;`)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.ensureLedgerRollupAbandonedTables(ctx)
 }
 
 // ledgerRollupCutoff is the end of the settlement window that has at least
@@ -332,14 +379,18 @@ type ledgerRollupBundle struct {
 	creditIDs []int64
 	rows      map[string][]archiveRow
 	payouts   []archiveRow
+	// abandoned are the ready payouts of the request that the abandoned rule
+	// (SPEC-022 R-15.11a) lets it roll up from.
+	abandoned []int64
 }
 
 // collectLedgerRollupBundle reads one request and reports why it must stay
 // hot ("" when it may roll up). A request rolls up only when every credit is
 // settled into a consumed payout whose window ended at or before
-// cutoff, is payable, unquarantined, with no quarantine resolution or ceiling
+// cutoff, or into a ready payout that abandoned (nil when the rule is off)
+// finds abandoned, is payable, unquarantined, with no quarantine resolution or ceiling
 // restatement, and is tombstoned by a deleted evidence archive.
-func collectLedgerRollupBundle(ctx context.Context, q evidenceQueryer, requestID string, cutoff time.Time) (ledgerRollupBundle, string, error) {
+func collectLedgerRollupBundle(ctx context.Context, q evidenceQueryer, requestID string, cutoff time.Time, abandoned *ledgerRollupAbandonedChecker) (ledgerRollupBundle, string, error) {
 	b := ledgerRollupBundle{requestID: requestID, rows: map[string][]archiveRow{}}
 	credits, err := queryArchiveRows(ctx, q, `SELECT * FROM ledger_request_credits WHERE request_id = ? ORDER BY id`, requestID)
 	if err != nil {
@@ -385,16 +436,30 @@ SELECT (SELECT COUNT(*) FROM ledger_quarantine_resolutions WHERE request_credit_
 		// Evidence retention either has not reached the request yet (it is
 		// held there, above the retention watermark, or in an archive still
 		// being deleted) or keeps it hot for good.
-		var pending int64
+		// The sub-reason says what it waits for: a retention hold (and
+		// its reason), a tombstone of a failed archive, a tombstone of an
+		// archive not yet deleted, or the retention watermark.
+		var holdReason string
+		var failedTombstone, tombstone, aboveWatermark bool
 		if err := q.QueryRowContext(ctx, `
-SELECT EXISTS (SELECT 1 FROM settlement_evidence_retention_holds WHERE request_id = ?)
-    OR EXISTS (SELECT 1 FROM settlement_evidence_archived_credits WHERE request_credit_id IN (`+ph+`))
-    OR ? > COALESCE((SELECT archived_low_watermark_credit_id FROM settlement_evidence_retention_state WHERE id = 1), 0)`,
-			append(append([]any{requestID}, args...), maxInt64(b.creditIDs))...).Scan(&pending); err != nil {
+SELECT COALESCE((SELECT reason FROM settlement_evidence_retention_holds WHERE request_id = ?), ''),
+       EXISTS (SELECT 1 FROM settlement_evidence_archived_credits a
+                 JOIN settlement_evidence_archives sea ON sea.id = a.archive_id
+                WHERE a.request_credit_id IN (`+ph+`) AND sea.status = 'failed'),
+       EXISTS (SELECT 1 FROM settlement_evidence_archived_credits WHERE request_credit_id IN (`+ph+`)),
+       ? > COALESCE((SELECT archived_low_watermark_credit_id FROM settlement_evidence_retention_state WHERE id = 1), 0)`,
+			append(append(append([]any{requestID}, args...), args...), maxInt64(b.creditIDs))...).Scan(&holdReason, &failedTombstone, &tombstone, &aboveWatermark); err != nil {
 			return b, "", err
 		}
-		if pending != 0 {
-			return b, "evidence_not_archived", nil
+		switch {
+		case holdReason != "":
+			return b, "evidence_not_archived:retention_hold:" + holdReason, nil
+		case failedTombstone:
+			return b, "evidence_not_archived:failed_archive_tombstone", nil
+		case tombstone:
+			return b, "evidence_not_archived:archive_pending", nil
+		case aboveWatermark:
+			return b, "evidence_not_archived:above_watermark", nil
 		}
 		return b, ledgerRollupSkipEvidenceKeptHot, nil
 	}
@@ -426,8 +491,19 @@ SELECT EXISTS (SELECT 1 FROM settlement_evidence_retention_holds WHERE request_i
 		status, _ := p.str("status")
 		if status == "ready" {
 			// The credits stay single until the payout is paid: until then
-			// some of them may have to be released from it (SPEC-005 §7.10).
-			return b, "payout_not_consumed", nil
+			// some of them may have to be released from it (SPEC-005
+			// §7.10), unless the payout is abandoned (R-15.11a).
+			reason, err := abandoned.payoutAbandoned(ctx, q, p, cutoff)
+			if err != nil {
+				return b, "", err
+			}
+			if reason != "" {
+				return b, reason, nil
+			}
+			if !slices.Contains(b.abandoned, sid) {
+				b.abandoned = append(b.abandoned, sid)
+			}
+			continue
 		}
 		if status != "consumed" {
 			return b, ledgerRollupSkipPayoutVoided, nil
@@ -436,6 +512,16 @@ SELECT EXISTS (SELECT 1 FROM settlement_evidence_retention_holds WHERE request_i
 		end, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(endText))
 		if err != nil || end.After(cutoff) {
 			return b, "settlement_window_too_recent", nil
+		}
+	}
+	if len(b.abandoned) > 0 {
+		// An unpaid card-funded credit may still have to be withheld.
+		held, err := requestCardFunded(ctx, q, ph, args)
+		if err != nil {
+			return b, "", err
+		}
+		if held {
+			return b, ledgerRollupSkipCardFunded, nil
 		}
 	}
 	if b.rows["ledger_operator_credits"], err = queryArchiveRows(ctx, q, `SELECT * FROM ledger_operator_credits WHERE request_credit_id IN (`+ph+`) ORDER BY id`, args...); err != nil {
@@ -482,7 +568,15 @@ func (s *Store) RunLedgerRollup(ctx context.Context, opts LedgerRollupOptions) (
 	}
 	opts.pacer = newRetentionPacer(ctx, s.db, "ledger_rollup", opts.MaxWriteHold, opts.BatchPause, opts.BatchSize)
 	report = LedgerRollupReport{Status: ledgerRollupStatusNothingDue}
+	stats := newLedgerRollupRunStats()
+	abandoned, policyState, err := s.ledgerRollupAbandonedPolicyFor(ctx, opts)
+	if err != nil {
+		return report, err
+	}
+	stats.policy = abandoned
+	report.AbandonedPolicy = policyState
 	defer func() {
+		stats.fill(&report)
 		report.Batches = opts.pacer.batches
 		report.LongestWriteHoldMS = opts.pacer.longestHold.Milliseconds()
 		report.ContendedBatches = opts.pacer.contendedBatches
@@ -507,6 +601,11 @@ func (s *Store) RunLedgerRollup(ctx context.Context, opts LedgerRollupOptions) (
 			report.Status = ledgerRollupStatusBudget
 			return report, nil
 		}
+		// A SIGHUP that turns the abandoned rule off also keeps the rest of
+		// the run's walks from exporting under it.
+		if abandoned != nil && !s.ledgerRollupAbandonedLive() {
+			abandoned = nil
+		}
 		archive, err := s.pendingLedgerRollupArchive(ctx)
 		if err != nil {
 			return report, err
@@ -525,7 +624,7 @@ func (s *Store) RunLedgerRollup(ctx context.Context, opts LedgerRollupOptions) (
 				return report, nil
 			}
 			var kept int
-			archive, kept, err = s.exportLedgerRollupArchive(ctx, opts, cutoff, deadline)
+			archive, kept, err = s.exportLedgerRollupArchive(ctx, opts, cutoff, deadline, abandoned, stats)
 			report.KeptRequests += kept
 			if errors.Is(err, errEvidenceArchiveDiskLow) {
 				report.Status = ledgerRollupStatusDiskLow
@@ -546,9 +645,11 @@ func (s *Store) RunLedgerRollup(ctx context.Context, opts LedgerRollupOptions) (
 			report.Status = ledgerRollupStatusInvalid
 			return report, errors.Join(verr, s.setLedgerRollupArchiveStatus(context.WithoutCancel(ctx), archive.id, "failed", verr.Error()))
 		}
-		rolled, credits, err := s.applyLedgerRollupArchive(ctx, opts, archive.id, verified, cutoff, deadline)
-		report.RolledRequests += rolled
-		report.RolledCredits += credits
+		applied, err := s.applyLedgerRollupArchive(ctx, opts, archive.id, verified, cutoff, deadline, abandoned)
+		report.RolledRequests += applied.rolled
+		report.RolledCredits += applied.credits
+		report.AbandonedRolledRequests += applied.abandonedRolled
+		report.AbandonedMarkedPayouts += applied.abandonedMarked
 		if errors.Is(err, errEvidenceRetentionBudgetSpent) {
 			report.Status = ledgerRollupStatusBudget
 			return report, s.fillLedgerRollupCursor(ctx, &report)
@@ -623,7 +724,11 @@ UPDATE ledger_rollup_archives SET status = ?, last_error = ?, updated_at_utc = ?
 // larger than one archive continues in the next. The archive record and the
 // cursor commit in one transaction, so a request is never written to two
 // pending archives.
-func (s *Store) exportLedgerRollupArchive(ctx context.Context, opts LedgerRollupOptions, cutoff, deadline time.Time) (*ledgerRollupArchiveRecord, int, error) {
+func (s *Store) exportLedgerRollupArchive(ctx context.Context, opts LedgerRollupOptions, cutoff, deadline time.Time, policy *ledgerRollupAbandonedPolicy, stats *ledgerRollupRunStats) (*ledgerRollupArchiveRecord, int, error) {
+	if stats == nil {
+		stats = newLedgerRollupRunStats()
+	}
+	abandoned := policy.checker()
 	var cursor, partialPayout int64
 	var partialRequest string
 	err := s.reader().QueryRowContext(ctx, `SELECT payout_cursor, partial_payout_id, partial_request_cursor FROM ledger_rollup_state WHERE id = 1`).Scan(&cursor, &partialPayout, &partialRequest)
@@ -662,7 +767,7 @@ func (s *Store) exportLedgerRollupArchive(ctx context.Context, opts LedgerRollup
 			return nil
 		}
 		seen[requestID] = true
-		b, reason, err := collectLedgerRollupBundle(ctx, s.reader(), requestID, cutoff)
+		b, reason, err := collectLedgerRollupBundle(ctx, s.reader(), requestID, cutoff, abandoned)
 		if err != nil {
 			return err
 		}
@@ -671,6 +776,7 @@ func (s *Store) exportLedgerRollupArchive(ctx context.Context, opts LedgerRollup
 		}
 		if reason != "" {
 			kept++
+			stats.kept[reason]++
 			skips = append(skips, [2]string{requestID, reason})
 			return nil
 		}
@@ -715,11 +821,12 @@ func (s *Store) exportLedgerRollupArchive(ctx context.Context, opts LedgerRollup
 		}
 	}
 	// Phase 2: walk payouts from the cursor. The cursor only passes payouts
-	// that can gain no more credits and are fully walked: consumed and voided
-	// ones in an unbroken run from the cursor. A ready payout (its credits
-	// roll up once it is consumed) or a too-recent one is looked at again by
-	// later runs, and the walk goes on past it to older-window payouts with
-	// larger ids.
+	// that are fully walked in an unbroken run from the cursor: consumed and
+	// voided ones, which can gain no more credits, and abandoned ready ones
+	// (R-15.11a), which only a rerun of their long-closed window could add
+	// to. A ready payout (its credits roll up once it is consumed) or a
+	// too-recent one is looked at again by later runs, and the walk goes on
+	// past it to older-window payouts with larger ids.
 	state := ledgerRollupWalk{cursor: cursor, partialPayout: partialPayout, partialRequest: partialRequest}
 	pos, advance := cursor, true
 walk:
@@ -732,7 +839,7 @@ walk:
 			break
 		}
 		payouts, err := queryArchiveRows(ctx, s.reader(), `
-SELECT id, provider_id, window_end_utc, status FROM ledger_payout_ready
+SELECT id, provider_id, window_end_utc, status, idempotency_key, source_credit_count, gross_credits, provider_credits, operator_credits FROM ledger_payout_ready
  WHERE id > ?
  ORDER BY id
  LIMIT ?`, pos, ledgerRollupPayoutChunk)
@@ -748,15 +855,38 @@ SELECT id, provider_id, window_end_utc, status FROM ledger_payout_ready
 			pos = id
 			status, _ := p.str("status")
 			endText, _ := p.str("window_end_utc")
+			sourceCredits, _ := p.int64("source_credit_count")
+			providerID, _ := p.str("provider_id")
 			end, perr := time.Parse(time.RFC3339Nano, strings.TrimSpace(endText))
 			if status == "voided" {
 				// A voided payout's credits never roll up; they stay hot.
+				stats.note(id, ledgerRollupPayoutVoided, sourceCredits)
 				if advance {
 					state.cursor = id
 				}
 				continue
 			}
-			if perr != nil || end.After(cutoff) || status != "consumed" {
+			if perr != nil || end.After(cutoff) {
+				stats.note(id, ledgerRollupPayoutTooRecent, sourceCredits)
+				advance = false
+				continue
+			}
+			if status == "ready" {
+				reason, err := abandoned.payoutAbandoned(ctx, s.reader(), p, cutoff)
+				if err != nil {
+					abort()
+					return nil, kept, err
+				}
+				if reason != "" {
+					kind := ledgerRollupPayoutReady
+					if reason == ledgerRollupSkipDeferred {
+						kind = ledgerRollupPayoutDeferred
+					}
+					stats.note(id, kind, sourceCredits)
+					advance = false
+					continue
+				}
+			} else if status != "consumed" {
 				advance = false
 				continue
 			}
@@ -765,7 +895,6 @@ SELECT id, provider_id, window_end_utc, status FROM ledger_payout_ready
 				after = state.partialRequest
 			}
 			limit := opts.MaxRequestsPerArchive - selected
-			providerID, _ := p.str("provider_id")
 			rows, err := s.reader().QueryContext(ctx, `
 SELECT DISTINCT request_id FROM ledger_request_credits
  WHERE provider_id = ? AND ts_utc < ? AND settlement_id = ? AND request_id > ?
@@ -902,8 +1031,8 @@ ON CONFLICT(id) DO UPDATE SET
 // sized by the pacer. Each request is re-checked inside the transaction and rolled up only when
 // every hot detail row equals its archived copy; its aggregates are added
 // for exactly the rows deleted, so a request is never counted twice.
-func (s *Store) applyLedgerRollupArchive(ctx context.Context, opts LedgerRollupOptions, archiveID int64, verified verifiedarchive.Verified, cutoff, deadline time.Time) (int, int64, error) {
-	rolled, credits := 0, int64(0)
+func (s *Store) applyLedgerRollupArchive(ctx context.Context, opts LedgerRollupOptions, archiveID int64, verified verifiedarchive.Verified, cutoff, deadline time.Time, abandoned *ledgerRollupAbandonedPolicy) (ledgerRollupApplied, error) {
+	var out ledgerRollupApplied
 	var batch []verifiedarchive.Group
 	mayApply := func() error {
 		if err := ctx.Err(); err != nil {
@@ -912,9 +1041,14 @@ func (s *Store) applyLedgerRollupArchive(ctx context.Context, opts LedgerRollupO
 		if !s.nowUTC().Before(deadline) {
 			return errEvidenceRetentionBudgetSpent
 		}
-		// A SIGHUP that disables the rollup stops it at the next batch.
+		// A SIGHUP that disables the rollup stops it at the next batch; one
+		// that disables the abandoned rule (R-15.11a) stops that rule at
+		// the next batch, and its requests stay hot, held for a re-check.
 		if current, ok := s.ledgerRollupOptions(); ok && !current.Enabled {
 			return ErrEvidenceRetentionDisabled
+		}
+		if !s.ledgerRollupAbandonedLive() {
+			abandoned = nil
 		}
 		return nil
 	}
@@ -932,12 +1066,14 @@ func (s *Store) applyLedgerRollupArchive(ctx context.Context, opts LedgerRollupO
 				return err
 			}
 			chunk := batch[:min(len(batch), opts.pacer.size)]
-			handled, n, c, err := s.applyLedgerRollupBatch(ctx, opts.pacer, archiveID, chunk, cutoff)
+			handled, got, err := s.applyLedgerRollupBatch(ctx, opts.pacer, archiveID, chunk, cutoff, abandoned)
 			if err != nil {
 				return err
 			}
-			rolled += n
-			credits += c
+			out.rolled += got.rolled
+			out.credits += got.credits
+			out.abandonedRolled += got.abandonedRolled
+			out.abandonedMarked += got.abandonedMarked
 			batch = batch[handled:]
 		}
 		batch = nil
@@ -954,26 +1090,34 @@ func (s *Store) applyLedgerRollupArchive(ctx context.Context, opts LedgerRollupO
 		return nil
 	})
 	if err != nil {
-		return rolled, credits, err
+		return out, err
 	}
-	return rolled, credits, run()
+	return out, run()
+}
+
+// ledgerRollupApplied is what applying (part of) an archive rolled up.
+type ledgerRollupApplied struct {
+	rolled                           int
+	credits                          int64
+	abandonedRolled, abandonedMarked int
 }
 
 // applyLedgerRollupBatch rolls up requests from the front of batch in one
 // transaction, which it commits early once the pacer's target duration is
 // spent. It returns how many requests it handled (at least one; the caller
 // passes the rest again), and the requests and credits it rolled up.
-func (s *Store) applyLedgerRollupBatch(ctx context.Context, pacer *retentionPacer, archiveID int64, batch []verifiedarchive.Group, cutoff time.Time) (int, int, int64, error) {
+func (s *Store) applyLedgerRollupBatch(ctx context.Context, pacer *retentionPacer, archiveID int64, batch []verifiedarchive.Group, cutoff time.Time, policy *ledgerRollupAbandonedPolicy) (int, ledgerRollupApplied, error) {
+	var out ledgerRollupApplied
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, out, err
 	}
 	defer conn.Close()
 	hold := pacer.begin()
 	handled := 0
 	defer func() { hold.end(handled) }()
 	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
-		return 0, 0, 0, err
+		return 0, out, err
 	}
 	committed := false
 	defer func() {
@@ -981,18 +1125,20 @@ func (s *Store) applyLedgerRollupBatch(ctx context.Context, pacer *retentionPace
 			sqliteutil.Rollback(conn)
 		}
 	}()
-	rolled := 0
-	var credits int64
-	floorRecorded := false
+	// The abandoned rule is re-checked under the write lock: the payout
+	// runner allocates an attempt, and an address is registered, under the
+	// same lock, so a payout that became payable since the export is kept.
+	abandoned := policy.txChecker()
+	floorRecorded, abandonedFloorRecorded := false, false
 	stamp := sqliteTimeText(s.nowUTC())
 	for _, g := range batch {
 		if hold.spent(handled) {
 			break
 		}
 		handled++
-		b, reason, err := collectLedgerRollupBundle(ctx, conn, g.ID, cutoff)
+		b, reason, err := collectLedgerRollupBundle(ctx, conn, g.ID, cutoff, abandoned)
 		if err != nil {
-			return 0, 0, 0, err
+			return 0, out, err
 		}
 		if reason == "" && !ledgerRollupRowsMatch(b, g) {
 			reason = ledgerRollupSkipChangedAfterCopy
@@ -1003,10 +1149,10 @@ func (s *Store) applyLedgerRollupBatch(ctx context.Context, pacer *retentionPace
 			// re-check when the reason can clear.
 			if reason == ledgerRollupSkipChangedAfterCopy {
 				if err := recordLedgerRollupSkip(ctx, conn, g.ID, "changed_since_export_recheck", stamp); err != nil {
-					return 0, 0, 0, err
+					return 0, out, err
 				}
 			} else if err := recordLedgerRollupSkip(ctx, conn, g.ID, reason, stamp); err != nil {
-				return 0, 0, 0, err
+				return 0, out, err
 			}
 			continue
 		}
@@ -1014,9 +1160,31 @@ func (s *Store) applyLedgerRollupBatch(ctx context.Context, pacer *retentionPace
 			// SPEC-022 R-15.9 contract 6: payable totals now include
 			// ledger_settled_rollups, which a contract-5 binary does not read.
 			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractLedgerRollup); err != nil {
-				return 0, 0, 0, err
+				return 0, out, err
 			}
 			floorRecorded = true
+		}
+		if len(b.abandoned) > 0 {
+			if !abandonedFloorRecorded {
+				// SPEC-022 R-15.11a contract 22: the credits of an unpaid
+				// ready payout leave the hot store for good.
+				if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractP15Retention); err != nil {
+					return 0, out, err
+				}
+				abandonedFloorRecorded = true
+			}
+			for _, payoutID := range b.abandoned {
+				res, err := conn.ExecContext(ctx, ledgerRollupAbandonedMarkSQL, policy.afterDays, stamp, payoutID)
+				if err != nil {
+					return 0, out, fmt.Errorf("record abandoned payout %d: %w", payoutID, err)
+				}
+				if n, err := res.RowsAffected(); err != nil {
+					return 0, out, err
+				} else if n > 0 {
+					out.abandonedMarked++
+				}
+			}
+			out.abandonedRolled++
 		}
 		operatorByCredit := map[int64]int64{}
 		for _, row := range b.rows["ledger_operator_credits"] {
@@ -1046,7 +1214,7 @@ ON CONFLICT(settlement_id, provider_id, hour_utc, model, fault_flag, pool_id) DO
         WHEN excluded.max_attestation_class IS NULL THEN max_attestation_class
         WHEN max_attestation_class IS NULL THEN excluded.max_attestation_class
         ELSE MAX(max_attestation_class, excluded.max_attestation_class) END`, operatorByCredit[id], id); err != nil {
-				return 0, 0, 0, fmt.Errorf("roll up credit %d: %w", id, err)
+				return 0, out, fmt.Errorf("roll up credit %d: %w", id, err)
 			}
 		}
 		ph, args := int64Placeholders(b.creditIDs)
@@ -1056,30 +1224,30 @@ ON CONFLICT(settlement_id, provider_id, hour_utc, model, fault_flag, pool_id) DO
 			`DELETE FROM settlement_evidence_archived_credits WHERE request_credit_id IN (` + ph + `)`,
 		} {
 			if _, err := conn.ExecContext(ctx, stmt, args...); err != nil {
-				return 0, 0, 0, err
+				return 0, out, err
 			}
 		}
 		if _, err := conn.ExecContext(ctx, `DELETE FROM ledger_provider_identity_snapshots WHERE request_id = ?`, g.ID); err != nil {
-			return 0, 0, 0, err
+			return 0, out, err
 		}
 		if _, err := conn.ExecContext(ctx, `DELETE FROM ledger_rollup_holds WHERE request_id = ?`, g.ID); err != nil {
-			return 0, 0, 0, err
+			return 0, out, err
 		}
-		rolled++
-		credits += int64(len(b.creditIDs))
+		out.rolled++
+		out.credits += int64(len(b.creditIDs))
 	}
-	if rolled > 0 {
+	if out.rolled > 0 {
 		if _, err := conn.ExecContext(ctx, `
 UPDATE ledger_rollup_archives SET deleted_requests = deleted_requests + ?, updated_at_utc = ? WHERE id = ?`,
-			rolled, sqliteTimeText(s.nowUTC()), archiveID); err != nil {
-			return 0, 0, 0, err
+			out.rolled, sqliteTimeText(s.nowUTC()), archiveID); err != nil {
+			return 0, out, err
 		}
 	}
 	if err := sqliteutil.Commit(ctx, conn); err != nil {
-		return 0, 0, 0, err
+		return 0, ledgerRollupApplied{}, err
 	}
 	committed = true
-	return handled, rolled, credits, nil
+	return handled, out, nil
 }
 
 // ledgerRollupRowsMatch reports whether the request's hot detail rows are

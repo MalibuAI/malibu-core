@@ -2481,6 +2481,31 @@ type LedgerRollupConfig struct {
 	// rolls up while storage.request_log_retention_days still holds its
 	// request_log row.
 	MinSettlementCycles int `yaml:"min_settlement_cycles"`
+	// AbandonedPayouts also rolls up the credits of a ready payout that can
+	// never be sent (SPEC-022 R-15.11a). Off by default.
+	AbandonedPayouts LedgerRollupAbandonedConfig `yaml:"abandoned_payouts"`
+}
+
+// LedgerRollupAbandonedMinAfterDays is the code floor of
+// billing.ledger_rollup.abandoned_payouts.after_days.
+const LedgerRollupAbandonedMinAfterDays = 120
+
+// LedgerRollupAbandonedConfig is billing.ledger_rollup.abandoned_payouts: a
+// ready payout whose window ended at least AfterDays ago and whose provider
+// has no payout address the runner can send to is rolled up like a consumed
+// one. The payout row stays ready with its totals, so it is still paid in
+// full once an address is registered.
+type LedgerRollupAbandonedConfig struct {
+	// Enabled (SIGHUP-reloadable) is the switch; default false. The first
+	// abandoned rollup records billing compat contract 22.
+	Enabled bool `yaml:"enabled"`
+	// AfterDays is how long after its window end a ready payout must be
+	// before it counts as abandoned. Default 180, at least 120 and at least
+	// the rollup span plus storage.request_log_retention_days plus one day.
+	AfterDays int `yaml:"after_days"`
+	// MaxPayoutsPerRun caps the abandoned payouts one run walks. Default
+	// 200, in [1, 10000].
+	MaxPayoutsPerRun int `yaml:"max_payouts_per_run"`
 }
 
 // BillingRetentionConfig moves settled SPEC-022 evidence rows out of the hot
@@ -2817,6 +2842,10 @@ func Default() Config {
 			LedgerRollup: LedgerRollupConfig{
 				Enabled:             true,
 				MinSettlementCycles: 5,
+				AbandonedPayouts: LedgerRollupAbandonedConfig{
+					AfterDays:        180,
+					MaxPayoutsPerRun: 200,
+				},
 			},
 			RoutedRetention: DefaultRoutedRetentionConfig(),
 			SlowStepWarnMS:  DefaultSlowStepWarnMS,
@@ -6050,6 +6079,21 @@ func (c Config) validateBillingRetention() error {
 	span := lr.MinSettlementCycles * c.Settlement.CadenceDays
 	if span < 31 {
 		return fmt.Errorf("billing.ledger_rollup.min_settlement_cycles x settlement.cadence_days must be >= 31 days")
+	}
+	// The abandoned-payout bounds apply only when the rule is on, so a
+	// deployment that never enables it keeps loading as before.
+	ab := lr.AbandonedPayouts
+	if !ab.Enabled {
+		return nil
+	}
+	if ab.AfterDays < LedgerRollupAbandonedMinAfterDays {
+		return fmt.Errorf("billing.ledger_rollup.abandoned_payouts.after_days must be >= %d", LedgerRollupAbandonedMinAfterDays)
+	}
+	if ab.AfterDays <= span+c.Storage.RequestLogRetentionDays {
+		return fmt.Errorf("billing.ledger_rollup.abandoned_payouts.after_days must exceed min_settlement_cycles x settlement.cadence_days + storage.request_log_retention_days")
+	}
+	if ab.MaxPayoutsPerRun < 1 || ab.MaxPayoutsPerRun > 10000 {
+		return fmt.Errorf("billing.ledger_rollup.abandoned_payouts.max_payouts_per_run must be in [1, 10000]")
 	}
 	return nil
 }

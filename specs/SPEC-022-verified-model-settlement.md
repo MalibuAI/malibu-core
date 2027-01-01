@@ -1,11 +1,27 @@
 # SPEC-022 - Verified model settlement
 
-Version: v0.4.26
+Version: v0.4.27
 Status: Draft, lock-ready after round-4 closure
 Date drafted: 2026-06-30
 Depends on: SPEC-001, SPEC-002, SPEC-005, SPEC-006, SPEC-008, SPEC-010, SPEC-011, SPEC-015, SPEC-016, SPEC-042, SPEC-046, SPEC-047
 
 ## Change log
+
+### v0.4.27 (2027-01-01)
+
+R-15.11a (new): abandoned-payout rollup, off by default
+(`billing.ledger_rollup.abandoned_payouts.enabled`). The credits of a `ready`
+payout may also roll up once its window ended at least `after_days` ago
+(default 180, at least 120) and its provider has no payout address that the
+payout runner can send to. The payout row stays `ready` with its totals. It
+is still paid in full once an address is registered, and it can no longer be
+voided. Each such payout is recorded in the append-only
+`ledger_rollup_abandoned_payouts`, and the first one records billing compat
+contract 22. Nothing is forfeited, and voided-payout and unsettled credits
+still never roll up. The rollup cursor may pass an abandoned payout once it
+is walked, and the run report counts the payouts the walk passed over. The
+rule runs only once the operator-built `idx_lrc_settlement_request` exists.
+No payable sum, payout amount, or settlement rule changes.
 
 ### v0.4.26 (2026-12-23)
 
@@ -2803,13 +2819,93 @@ free-space floor; `billing.ledger_rollup.enabled: false` (SIGHUP-reloadable)
 stops it at the next batch. It walks payouts from a persisted cursor and
 reads each payout's credits through the provider's time index, so it never
 walks the whole ledger. The cursor passes only payouts that can gain no more
-credits (consumed or voided) in an unbroken run; a `ready` payout and a
-too-recent one are looked at again by later runs.
+credits (consumed or voided), or abandoned payouts (R-15.11a) once walked,
+in an unbroken run; any other `ready` payout and a too-recent one are looked
+at again by later runs.
 
-Ledger growth (v0.4.25). The hot rows of a settled credit stay until its payout is
+Ledger growth (v0.4.25, v0.4.27). The hot rows of a settled credit stay until its payout is
 `consumed` and the window rule above is met. A payout that is never sent keeps its
-rows hot without a limit, so the hot ledger grows with the credits of unpaid
+rows hot until R-15.11a applies to it (or without a limit while R-15.11a is
+off), so the hot ledger grows with the credits of unpaid
 payouts, and shrinks again by the same rule once they are paid.
+
+R-15.11a. (v0.4.27) Abandoned-payout rollup. When
+`billing.ledger_rollup.abandoned_payouts.enabled` is true (default false,
+SIGHUP-reloadable), a credit settled into a `ready` payout also meets the
+payout condition of R-15.11 when all of these hold for that payout:
+
+- its `window_end_utc` is at or before the R-15.11 cutoff and at or before
+  now minus `abandoned_payouts.after_days` (default 180; at least 120 and
+  more than the R-15.11 span plus `storage.request_log_retention_days`;
+  configuration that is lower is refused);
+- its provider has no `provider_payout_addresses` row on `base-mainnet` with
+  `payout_allowed = 1` registered against the current hot wallet
+  (`payout.security.hot_wallet_address`, fixed at start; the case of the
+  stored wallet text is ignored), which is the row the payout runner selects
+  by (SPEC-016 §4.3 step 1). Without a configured hot wallet, without
+  the payout pipeline tables, or without the operator-built index
+  `idx_lrc_settlement_request` (SPEC-005 §7.8), no payout is abandoned;
+- it has no `payout_attempts` row that is not abandoned or that carries a
+  transaction (`tx_hash` or `broadcast_at_utc`), and no
+  `payout_source_checks` row;
+- it is not a SPEC-016 §9.5b.1 compensation row;
+- its provider has no `held` compute-integrity hold (R-16) whose window
+  starts before the payout's window end;
+- no hot source credit of it is card-funded, whatever its decision (a
+  `released` credit is held again when its buyer account gets a newer hold
+  reason, SPEC-005 §7.9, and that hold reaches the payout only through the
+  credit's row); and
+- its hot source credits plus its rollup rows pass the payout runner's source
+  check: every one payable and their totals equal to the row's.
+
+Every other condition of R-15.11 still applies to each request. The last two
+conditions read all of the payout's hot credits (through
+`idx_lrc_settlement_request`, and the source totals bounded by the span of
+those credits), so the walk reads
+them once per payout per run. Each delete transaction re-checks every
+condition, the last two included, under its write lock, the lock under which
+the payout runner allocates an attempt and an address is registered. A held
+request, or one reached through another payout, gets the same verdict. The rollup is then the R-15.11 rollup: aggregates land in
+`ledger_settled_rollups` under the payout's id.
+
+Nothing moves or is forfeited. The payout row stays `ready` with its totals,
+so pending payout sums do not change. Payout revalidation counts the
+rolled-up credits (R-15.11), so the payout is sent and claimed in full once
+its provider registers an address. A void refuses it (SPEC-005 §7.10 item
+4). In the transaction that rolls up its first request, the payout is
+recorded in the append-only `ledger_rollup_abandoned_payouts` (payout,
+provider, window end, source credit count, gross and provider credits at that
+time, `after_days`, time; no update or delete). This is the record of
+unclaimed liability: a recorded payout still `ready` is owed. A first such
+request also records billing compat contract 22, the contract shared by the
+Epic #355 P1.5 retention stages, so an older binary refuses the database.
+
+Because the rule matches addresses as the runner selects them, a payout
+whose only address is blocked (`payout_allowed = 0`) counts as having none,
+and a hot-wallet change makes every address registered against the old
+wallet count as none, so after `after_days` every such payout may roll up;
+each stays payable once its provider registers again.
+
+A payout usually rolls up only in part (a request whose evidence stays hot
+keeps its credits). The rollup itself never leaves such a payout failing the
+runner's source check. If a credit still hot in such a payout later stops being
+payable or goes on hold, the payout can be neither voided nor sent: the
+runner records the failed source check for operator review, as for a `ready`
+payout whose credits rolled up before v0.4.25. No tool releases part of it.
+
+Credits of a voided payout and unsettled credits never roll up. At most
+`abandoned_payouts.max_payouts_per_run` (default 200) abandoned payouts are
+taken per run, by any route; the rest wait for a later run. A payout counts
+against that limit once it passes the payout conditions, even if each of its
+requests is then kept for a request condition. Turning the rule off stops it
+at the next batch; requests already exported then stay hot and are held for
+a re-check. The run report counts the payouts the walk passed over (ready,
+too recent, voided, each with the source credits its row counts), the
+abandoned payouts walked, deferred, rolled-up requests, and newly recorded
+payouts. It also counts kept requests by reason. A request waiting for
+evidence retention names what it waits for: a retention hold and its reason,
+a tombstone of a failed archive, a tombstone of an archive not yet deleted,
+or the retention watermark.
 
 R-15.2 and R-15.4 apply to the outbox and journal rows that still exist: a
 row already pruned under items 1 or 2 is neither a reason to keep a request

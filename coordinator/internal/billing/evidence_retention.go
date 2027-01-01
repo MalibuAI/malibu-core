@@ -413,7 +413,10 @@ type evidenceRetentionRuntime struct {
 	mirrorWatermark LedgerRollupMirrorWatermark
 }
 
-// SetLedgerRollupOptions installs the effective ledger rollup settings.
+// SetLedgerRollupOptions installs the effective ledger rollup settings. The
+// payout hot wallet is kept from the first call that sets one: like the
+// payout runner's, it is fixed at start (SPEC-016 §6.5), so a reload cannot
+// make the abandoned rule match addresses against another wallet.
 func (s *Store) SetLedgerRollupOptions(opts LedgerRollupOptions) {
 	if s == nil {
 		return
@@ -421,6 +424,9 @@ func (s *Store) SetLedgerRollupOptions(opts LedgerRollupOptions) {
 	s.evidenceRetention.mu.Lock()
 	defer s.evidenceRetention.mu.Unlock()
 	copied := opts
+	if prev := s.evidenceRetention.rollup; prev != nil && prev.PayoutHotWallet != "" {
+		copied.PayoutHotWallet = prev.PayoutHotWallet
+	}
 	s.evidenceRetention.rollup = &copied
 }
 

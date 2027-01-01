@@ -248,7 +248,7 @@ func TestLedgerRollupKeepsRequestChangedAfterExport(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("cutoff %v %v", ok, err)
 	}
-	rec, _, err := f.store.exportLedgerRollupArchive(ctx, opts, cutoff, f.store.nowUTC().Add(time.Hour))
+	rec, _, err := f.store.exportLedgerRollupArchive(ctx, opts, cutoff, f.store.nowUTC().Add(time.Hour), nil, nil)
 	if err != nil || rec == nil {
 		t.Fatalf("export: %v %v", rec, err)
 	}

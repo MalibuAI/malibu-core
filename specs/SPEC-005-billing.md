@@ -1,7 +1,9 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.123 (2027-01-01, Subscription ban matching)
+**Version:** 0.6.124 (2027-01-01, Abandoned-payout ledger rollup)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.124 (2027-01-01):** §7.8 and §7.10 item 4: the ledger rollup may also roll up the credits of a `ready` payout that can never be sent, under SPEC-022 R-15.11a. This is off by default. It applies when the window ended at least `billing.ledger_rollup.abandoned_payouts.after_days` ago (default 180, at least 120) and the provider has no payout address the runner can use. The payout stays `ready` with its totals and is paid in full once an address is registered. It cannot be voided after that. The append-only `ledger_rollup_abandoned_payouts` records it as unclaimed liability, and the first one records `billing_compat_contract = 22`. No balance, price, payable sum or payout amount changes.
 
 **Change log v0.6.123 (2027-01-01):** §2.1k items 8 to 12 (new): a subscription ban also covers other accounts of the same customer. The gateway sends keyed hashes of an account's sign-ins on the plan routes, and the coordinator compares cards and sign-ins with those of banned accounts. An operator can release a wrong match. All of it is off unless `prepaid.subscription_ban_matching_enabled` is true (item 12). No balance or price changes.
 
@@ -2463,8 +2465,12 @@ process updating tokens/rates/credits remains forbidden.
 Settled ledger detail rows leave the hot store into per-payout aggregates
 (SPEC-022 R-15.11). A request rolls up only when every one of its credits:
 
-- settled into a `ready` or `consumed` payout (never `voided`) whose window
-  ended at or before the end of the window that has
+- settled into a `consumed` payout (never `voided`), or into a `ready` payout
+  that SPEC-022 R-15.11a finds abandoned (off by default: its window ended
+  at least `billing.ledger_rollup.abandoned_payouts.after_days` ago, default
+  180, its provider has no payout address the runner can send to, and the
+  operator-built `idx_lrc_settlement_request` exists), whose
+  window ended at or before the end of the window that has
   `billing.ledger_rollup.min_settlement_cycles` (default 5, at least 2, and at
   least 31 days at the configured cadence) completed windows after it, and
   before the `request_log` window minus a day;
@@ -2662,8 +2668,14 @@ once.
    A credit inside a held compute-integrity hold (SPEC-022 R-16) waits for that
    hold once it is unsettled; the void reports such credits separately.
 4. A row whose source credits were rolled up (SPEC-022 R-15.11) cannot be
-   voided. Therefore only the credits of a `consumed` row roll up. A `ready` row
-   whose credits were rolled up earlier is sent as before.
+   voided. Therefore the credits of a `ready` row roll up only when SPEC-022
+   R-15.11a finds the row abandoned (no usable payout address, long past its
+   window, no attempt, no card-funded source credit, no integrity hold, and
+   sources that pass the source check). The row then stays
+   `ready` with its totals and is recorded in `ledger_rollup_abandoned_payouts`.
+   A `ready` row whose credits were rolled up, earlier or under R-15.11a, is
+   sent as before once it can be, and its claim is accepted for the full
+   amount.
 5. The payout runner uses the same path for a `ready` row that has a source
    credit on hold or no longer payable and no transfer attempt (SPEC-016 §4.3
    step 5a), so that one such credit does not delay the others.

@@ -9,6 +9,8 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +38,8 @@ type mockTronRPCState struct {
 	infos         map[string]*tronTransactionInfo
 	recentByAddr  map[string][]string
 	recentErr     bool
+	recentValue   map[string]string // listed value per txid, when set
+	hangTx        map[string]bool   // lookups of these txids never answer
 	txLookupCalls map[string]int
 	seenAPIKey    string
 }
@@ -72,7 +76,12 @@ func newMockTronRPCServer(t *testing.T, state *mockTronRPCState) *httptest.Serve
 			}
 			state.txLookupCalls[key]++
 			tx := state.txs[key]
+			hang := state.hangTx[key]
 			state.mu.Unlock()
+			if hang {
+				<-r.Context().Done()
+				return
+			}
 			if tx == nil {
 				_, _ = w.Write([]byte(`{}`))
 				return
@@ -101,11 +110,18 @@ func newMockTronRPCServer(t *testing.T, state *mockTronRPCState) *httptest.Serve
 				return
 			}
 			ids := append([]string(nil), state.recentByAddr[addr]...)
-			state.mu.RUnlock()
+			if limit, _ := strconv.Atoi(r.URL.Query().Get("limit")); limit > 0 && len(ids) > limit {
+				ids = ids[:limit]
+			}
 			data := make([]map[string]any, 0, len(ids))
 			for _, id := range ids {
-				data = append(data, map[string]any{"transaction_id": id})
+				row := map[string]any{"transaction_id": id}
+				if v, ok := state.recentValue[id]; ok {
+					row["value"] = v
+				}
+				data = append(data, row)
 			}
+			state.mu.RUnlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": data})
 		default:
 			http.NotFound(w, r)
@@ -989,7 +1005,7 @@ func TestTronDeposits_PendingClearedOnPermanentRejectAndAbsence(t *testing.T) {
 		t.Fatal("pending_deposit cleared on transient discovery error")
 	}
 
-	// Disappearing from a successful listing clears it immediately.
+	// A list that lacks it is not enough while every endpoint still has it.
 	for _, st := range []*mockTronRPCState{s1, s2} {
 		st.mu.Lock()
 		st.recentErr = false
@@ -997,14 +1013,27 @@ func TestTronDeposits_PendingClearedOnPermanentRejectAndAbsence(t *testing.T) {
 		st.mu.Unlock()
 	}
 	svc.tick(context.Background())
+	if p := tronPendingFromBalance(t, svc, "acct_clear"); p == nil {
+		t.Fatal("pending_deposit cleared by one short listing")
+	}
+
+	// Gone from the list and from the network: cleared immediately.
+	for _, st := range []*mockTronRPCState{s1, s2} {
+		st.mu.Lock()
+		delete(st.txs, txid)
+		delete(st.infos, txid)
+		st.mu.Unlock()
+	}
+	svc.tick(context.Background())
 	if p := tronPendingFromBalance(t, svc, "acct_clear"); p != nil {
-		t.Fatalf("pending_deposit still shown after disappearing from listing: %v", p)
+		t.Fatalf("pending_deposit still shown after disappearing from the network: %v", p)
 	}
 
 	// Re-observe confirming, then permanently reject once final (contractRet=REVERT).
 	for _, st := range []*mockTronRPCState{s1, s2} {
 		st.mu.Lock()
 		st.recentByAddr[resp.DepositAddress] = []string{txid}
+		st.txs[txid], st.infos[txid] = tx, info
 		st.mu.Unlock()
 	}
 	svc.tick(context.Background())
@@ -1228,7 +1257,7 @@ func TestTronDeposits_FullPageEvictionDoesNotDropConfirmingDeposit(t *testing.T)
 		t.Fatal("expected pending_deposit before dust burst")
 	}
 
-	// Fill the 20-item discovery page with already-rejected dust so the real deposit is pushed off the page.
+	// Fill the discovery page with already-rejected dust so the real deposit is pushed off the page.
 	dust := make([]string, 0, tronDiscoverLimit)
 	for i := 0; i < tronDiscoverLimit; i++ {
 		id := fmt.Sprintf("e%063x", i+1)
@@ -1245,7 +1274,7 @@ func TestTronDeposits_FullPageEvictionDoesNotDropConfirmingDeposit(t *testing.T)
 
 	svc.tick(context.Background())
 	if p := tronPendingFromBalance(t, svc, "acct_evict"); p == nil {
-		t.Fatal("pending_deposit dropped when pushed off full 20-item page")
+		t.Fatal("pending_deposit dropped when pushed off a full page")
 	}
 
 	// Once final, the evicted deposit is verified directly and credited.
@@ -1275,7 +1304,7 @@ func TestListRecentTRC20To_SetsOrderOmitsOnlyConfirmedAndCapsLimit(t *testing.T)
 	}))
 	t.Cleanup(srv.Close)
 	client := newHTTPTronRPCClient(TronRPCEndpointConfig{URL: srv.URL})
-	got, err := client.ListRecentTRC20To(context.Background(), "TTest", testTronUSDTContract, 2)
+	got, _, err := client.ListRecentTRC20To(context.Background(), "TTest", testTronUSDTContract, 2, 5_000_000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1301,5 +1330,378 @@ func TestTronDeposits_PruneExpiredTronPending(t *testing.T) {
 	}
 	if _, ok := svc.tronPending.Load("fresh_acct"); !ok {
 		t.Fatal("fresh entry was wrongly pruned")
+	}
+}
+
+func TestListRecentTRC20To_LeavesOutTransactionsBelowMinimum(t *testing.T) {
+	id := func(n int) string { return fmt.Sprintf("%064x", n) }
+	rows := []map[string]any{
+		{"transaction_id": id(1), "value": "1"},
+		{"transaction_id": id(2), "value": "3000000"},
+		{"transaction_id": id(2), "value": "2000000"}, // 5 USDT in two transfers
+		{"transaction_id": id(3)},                     // no value: let verification decide
+		{"transaction_id": id(4), "value": "4999999"},
+		{"transaction_id": id(5), "value": "5000000"},
+		{"transaction_id": id(6), "value": "1", "block_timestamp": 7}, // last block of a full page: may continue
+		{"transaction_id": id(7), "value": "1", "block_timestamp": 7},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": rows})
+	}))
+	t.Cleanup(srv.Close)
+	client := newHTTPTronRPCClient(TronRPCEndpointConfig{URL: srv.URL})
+	for limit, want := range map[int][]string{
+		len(rows): {id(2), id(3), id(5), id(6), id(7)},
+		200:       {id(2), id(3), id(5)},
+	} {
+		got, full, err := client.ListRecentTRC20To(context.Background(), "TTest", testTronUSDTContract, limit, 5_000_000)
+		if err != nil || full != (limit == len(rows)) || !slices.Equal(got, want) {
+			t.Fatalf("limit %d: got %v, %v; want %v", limit, got, err, want)
+		}
+	}
+}
+
+// tronDepositSim drives background ticks 20 seconds apart.
+type tronDepositSim struct {
+	t      *testing.T
+	s1, s2 *mockTronRPCState
+	svc    *Service
+	store  *billing.Store
+	now    time.Time
+}
+
+func newTronDepositSim(t *testing.T) *tronDepositSim {
+	t.Helper()
+	newState := func() *mockTronRPCState {
+		return &mockTronRPCState{headBlock: 68_000_108, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}, recentValue: map[string]string{}, hangTx: map[string]bool{}}
+	}
+	sim := &tronDepositSim{t: t, s1: newState(), s2: newState(), now: time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)}
+	sim.svc, sim.store, _, _ = newTestTronService(t, sim.s1, sim.s2)
+	sim.svc.now = func() time.Time { return sim.now }
+	return sim
+}
+
+func (sim *tronDepositSim) open(account string) string {
+	sim.t.Helper()
+	rec := doTronReq(sim.svc, http.MethodPost, "deposit-intent", account, map[string]any{"rail": "tron_trc20"})
+	var resp struct {
+		DepositAddress string `json:"deposit_address"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.DepositAddress == "" {
+		sim.t.Fatalf("deposit-intent for %s: %d %s", account, rec.Code, rec.Body)
+	}
+	return resp.DepositAddress
+}
+
+// pay puts a 10 USDT transfer on the given endpoints and at the top of their lists.
+func (sim *tronDepositSim) pay(address, txid string, block uint64, states ...*mockTronRPCState) {
+	hex20, _ := TronAddressToHex20(address)
+	tx, info := makeTronTransferFixture(txid, testTronUSDTContractHex20, testTronSenderHex20, hex20, big.NewInt(10_000_000), block, "SUCCESS", "SUCCESS", true)
+	for _, st := range states {
+		st.mu.Lock()
+		st.txs[txid], st.infos[txid] = tx, info
+		if !slices.Contains(st.recentByAddr[address], txid) {
+			st.recentByAddr[address] = append([]string{txid}, st.recentByAddr[address]...)
+		}
+		st.mu.Unlock()
+	}
+}
+
+func (sim *tronDepositSim) tick() {
+	sim.svc.tick(context.Background())
+	sim.now = sim.now.Add(20 * time.Second)
+}
+
+func (sim *tronDepositSim) paid(account string) int64 {
+	bal, err := sim.store.PrepaidBalanceFor(context.Background(), account)
+	if err != nil {
+		sim.t.Fatal(err)
+	}
+	return bal.PaidCredits
+}
+
+func simTxID(prefix string, n int) string { return fmt.Sprintf("%s%0*x", prefix, 64-len(prefix), n) }
+
+const (
+	simFinalBlock      = 68_000_050
+	simConfirmingBlock = 68_000_100
+)
+
+func TestTronDeposits_SlowAddressDoesNotHoldUpOthers(t *testing.T) {
+	for _, age := range []time.Duration{0, 3 * time.Hour} {
+		sim := newTronDepositSim(t)
+		other := sim.open("acct_other")
+		sim.now = sim.now.Add(time.Second)
+		slow := sim.open("acct_slow") // viewed last, so checked first
+		sim.now = sim.now.Add(age)
+		hanging := simTxID("a", 1)
+		sim.pay(slow, hanging, simFinalBlock, sim.s1, sim.s2)
+		sim.s2.hangTx[hanging] = true
+		sim.pay(other, simTxID("b", 1), simFinalBlock, sim.s1, sim.s2)
+		sim.svc.tronTickBudget = 500 * time.Millisecond
+
+		sim.tick()
+		if got := sim.paid("acct_other"); got != 0 {
+			t.Fatalf("age %v: the slow address was not checked first", age)
+		}
+		sim.tick()
+		if got := sim.paid("acct_other"); got != 10_000_000 {
+			t.Fatalf("age %v: PaidCredits = %d after 2 ticks, want 10000000", age, got)
+		}
+	}
+}
+
+func TestTronDeposits_CutOffAddressGoesFirstNextTick(t *testing.T) {
+	sim := newTronDepositSim(t)
+	// Checked last in the first tick, with 2 of the 10 verifications left.
+	late := sim.open("acct_late")
+	for i := 0; i < 3; i++ {
+		sim.pay(late, simTxID("c", i+1), simConfirmingBlock, sim.s1, sim.s2)
+	}
+	sim.pay(late, simTxID("c", 9), simFinalBlock, sim.s1, sim.s2)
+	for a, account := range []string{"acct_busy_1", "acct_busy_2"} {
+		sim.now = sim.now.Add(time.Second)
+		address := sim.open(account)
+		for i := 0; i < 4; i++ {
+			sim.pay(address, simTxID(fmt.Sprintf("d%d", a), i+1), simConfirmingBlock, sim.s1, sim.s2)
+		}
+	}
+	sim.tick()
+	if got := sim.paid("acct_late"); got != 0 {
+		t.Fatal("the late address was not cut off")
+	}
+	sim.tick()
+	if got := sim.paid("acct_late"); got != 10_000_000 {
+		t.Fatalf("PaidCredits = %d after 2 ticks, want 10000000", got)
+	}
+}
+
+func TestTronDeposits_IdleAddressIsRecheckedSoonAfterAnIncompleteCheck(t *testing.T) {
+	// The recheck comes once more than a minute has passed: on tick 5.
+	const ticks = 5
+	t.Run("second endpoint lags", func(t *testing.T) {
+		sim := newTronDepositSim(t)
+		address := sim.open("acct_lag")
+		sim.now = sim.now.Add(3 * time.Hour)
+		sim.pay(address, simTxID("e", 1), simFinalBlock, sim.s1)
+		sim.tick()
+		sim.pay(address, simTxID("e", 1), simFinalBlock, sim.s2)
+		for i := 1; i < ticks; i++ {
+			sim.tick()
+		}
+		if got := sim.paid("acct_lag"); got != 10_000_000 {
+			t.Fatalf("PaidCredits = %d, want 10000000", got)
+		}
+	})
+	t.Run("lists fail", func(t *testing.T) {
+		sim := newTronDepositSim(t)
+		address := sim.open("acct_list")
+		sim.now = sim.now.Add(3 * time.Hour)
+		sim.pay(address, simTxID("e", 1), simFinalBlock, sim.s1, sim.s2)
+		sim.s1.recentErr, sim.s2.recentErr = true, true
+		sim.tick()
+		sim.s1.recentErr, sim.s2.recentErr = false, false
+		for i := 1; i < ticks; i++ {
+			sim.tick()
+		}
+		if got := sim.paid("acct_list"); got != 10_000_000 {
+			t.Fatalf("PaidCredits = %d, want 10000000", got)
+		}
+	})
+	t.Run("more transfers than one check allows", func(t *testing.T) {
+		sim := newTronDepositSim(t)
+		address := sim.open("acct_many")
+		sim.now = sim.now.Add(3 * time.Hour)
+		for i := 0; i < 6; i++ {
+			sim.pay(address, simTxID("e", i+1), simFinalBlock, sim.s1, sim.s2)
+		}
+		for i := 0; i < ticks; i++ {
+			sim.tick()
+		}
+		if got := sim.paid("acct_many"); got != 60_000_000 {
+			t.Fatalf("PaidCredits = %d, want 60000000", got)
+		}
+	})
+	t.Run("nothing to decide waits the full interval", func(t *testing.T) {
+		sim := newTronDepositSim(t)
+		address := sim.open("acct_quiet")
+		sim.now = sim.now.Add(3 * time.Hour)
+		sim.tick()
+		sim.pay(address, simTxID("e", 1), simFinalBlock, sim.s1, sim.s2)
+		for i := 0; i < 10; i++ {
+			sim.tick()
+		}
+		if got := sim.paid("acct_quiet"); got != 0 {
+			t.Fatalf("PaidCredits = %d, want 0 before the next idle check", got)
+		}
+	})
+}
+
+func TestTronDeposits_IdleConfirmingSurvivesOneShortList(t *testing.T) {
+	sim := newTronDepositSim(t)
+	address := sim.open("acct_short")
+	sim.now = sim.now.Add(3 * time.Hour)
+	txid := simTxID("f", 1)
+	sim.pay(address, txid, simConfirmingBlock, sim.s1, sim.s2)
+	sim.tick()
+	sim.s1.recentByAddr[address], sim.s2.recentByAddr[address] = nil, nil
+	sim.tick()
+	if p := tronPendingFromBalance(t, sim.svc, "acct_short"); p == nil {
+		t.Fatal("pending_deposit dropped by one short list")
+	}
+	sim.s1.headBlock, sim.s2.headBlock = 68_000_200, 68_000_200
+	sim.tick()
+	if got := sim.paid("acct_short"); got != 10_000_000 {
+		t.Fatalf("PaidCredits = %d, want 10000000", got)
+	}
+}
+
+func TestTronDeposits_DustDoesNotHideARealDeposit(t *testing.T) {
+	t.Run("before the deposit was seen", func(t *testing.T) {
+		sim := newTronDepositSim(t)
+		address := sim.open("acct_dust")
+		sim.pay(address, simTxID("1", 1), simFinalBlock, sim.s1, sim.s2)
+		var dust []string
+		for i := 0; i < 100; i++ {
+			id := simTxID("2", i+1)
+			sim.s1.recentValue[id] = "1"
+			dust = append(dust, id)
+		}
+		sim.s1.recentByAddr[address] = append(dust, sim.s1.recentByAddr[address]...)
+		sim.tick()
+		if got := sim.paid("acct_dust"); got != 10_000_000 {
+			t.Fatalf("PaidCredits = %d, want 10000000", got)
+		}
+		if n := sim.s1.txLookupCalls[dust[0]]; n != 0 {
+			t.Fatalf("dust was verified %d times, want 0", n)
+		}
+	})
+	t.Run("one transaction fills the page while confirming", func(t *testing.T) {
+		sim := newTronDepositSim(t)
+		address := sim.open("acct_page")
+		sim.pay(address, simTxID("1", 1), simConfirmingBlock, sim.s1, sim.s2)
+		sim.tick()
+		dust := simTxID("2", 1)
+		for _, st := range []*mockTronRPCState{sim.s1, sim.s2} {
+			st.recentValue[dust] = "1"
+			st.recentByAddr[address] = append(slices.Repeat([]string{dust}, tronDiscoverLimit), st.recentByAddr[address]...)
+			st.headBlock = 68_000_200
+		}
+		sim.tick()
+		if got := sim.paid("acct_page"); got != 10_000_000 {
+			t.Fatalf("PaidCredits = %d, want 10000000", got)
+		}
+	})
+}
+
+func TestTronDeposits_IncompleteChecksAreLogged(t *testing.T) {
+	sim := newTronDepositSim(t)
+	var out bytes.Buffer
+	sim.svc.cfg.Logger = zerolog.New(&out)
+	address := sim.open("acct_log")
+	sim.tick()
+	if strings.Contains(out.String(), "tron deposit check incomplete") {
+		t.Fatalf("a clean pass was logged as incomplete: %s", out.String())
+	}
+	sim.s1.recentErr, sim.s2.recentErr = true, true
+	sim.tick()
+	if !strings.Contains(out.String(), `"list_failed":1`) {
+		t.Fatalf("failed lists were not logged: %s", out.String())
+	}
+	sim.s1.recentErr, sim.s2.recentErr = false, false
+	sim.pay(address, simTxID("a", 1), simFinalBlock, sim.s1)
+	sim.tick()
+	if !strings.Contains(out.String(), `"missing_on_endpoint":1`) {
+		t.Fatalf("a transfer missing on one endpoint was not logged: %s", out.String())
+	}
+	if strings.Contains(out.String(), address) || strings.Contains(out.String(), "127.0.0.1") {
+		t.Fatalf("log names the address or the endpoint: %s", out.String())
+	}
+}
+
+func TestTronDeposits_ConfirmingIsFollowedAcrossTheActiveWindow(t *testing.T) {
+	sim := newTronDepositSim(t)
+	address := sim.open("acct_edge")
+	// The last active check, one tick before the 2-hour window ends.
+	sim.now = sim.now.Add(tronActiveWindow - 10*time.Second)
+	sim.pay(address, simTxID("a", 1), simConfirmingBlock, sim.s1, sim.s2)
+	sim.tick()
+	sim.s1.headBlock, sim.s2.headBlock = 68_000_200, 68_000_200
+	sim.tick()
+	if got := sim.paid("acct_edge"); got != 10_000_000 {
+		t.Fatalf("PaidCredits = %d, want 10000000", got)
+	}
+}
+
+func TestTronDeposits_ShownDepositSurvivesFullPageAndOneMiss(t *testing.T) {
+	sim := newTronDepositSim(t)
+	address := sim.open("acct_miss")
+	txid := simTxID("1", 1)
+	sim.pay(address, txid, simConfirmingBlock, sim.s1, sim.s2)
+	sim.tick()
+	dust := simTxID("2", 1)
+	for _, st := range []*mockTronRPCState{sim.s1, sim.s2} {
+		st.recentValue[dust] = "1"
+		st.recentByAddr[address] = slices.Repeat([]string{dust}, tronDiscoverLimit)
+	}
+	info := sim.s2.infos[txid]
+	delete(sim.s2.infos, txid)
+	sim.tick()
+	sim.s2.infos[txid] = info
+	sim.s1.headBlock, sim.s2.headBlock = 68_000_200, 68_000_200
+	sim.tick()
+	if got := sim.paid("acct_miss"); got != 10_000_000 {
+		t.Fatalf("PaidCredits = %d, want 10000000", got)
+	}
+}
+
+func TestTronDeposits_ShowsTheOlderTransferWhenItAppearsLate(t *testing.T) {
+	sim := newTronDepositSim(t)
+	address := sim.open("acct_late_older")
+	older, newer := simTxID("1", 1), simTxID("1", 2)
+	sim.pay(address, older, simConfirmingBlock-2, sim.s1)
+	sim.pay(address, newer, simConfirmingBlock, sim.s1, sim.s2)
+	sim.tick()
+	if p := tronPendingFromBalance(t, sim.svc, "acct_late_older"); p == nil || p["confirmations"] != float64(8) {
+		t.Fatalf("pending_deposit = %v, want the newer transfer with 8 confirmations", p)
+	}
+	sim.pay(address, older, simConfirmingBlock-2, sim.s2)
+	sim.tick()
+	if p := tronPendingFromBalance(t, sim.svc, "acct_late_older"); p == nil || p["confirmations"] != float64(10) {
+		t.Fatalf("pending_deposit = %v, want the older transfer with 10 confirmations", p)
+	}
+}
+
+func TestTronDeposits_SubmittedLookupsHaveOneHourlyLimit(t *testing.T) {
+	sim := newTronDepositSim(t)
+	address := sim.open("acct_paying")
+	sim.open("acct_flood")
+	submit := func(account, txid string) int {
+		return doTronReq(sim.svc, http.MethodPost, "deposit-tx", account, map[string]any{"rail": "tron_trc20", "tx_hash": txid}).Code
+	}
+	for i := range tronSubmitPerHour {
+		if code := submit("acct_flood", simTxID("a", i+1)); code != http.StatusAccepted {
+			t.Fatalf("submission %d: status %d", i+1, code)
+		}
+	}
+	over := simTxID("b", 1)
+	if code := submit("acct_flood", over); code != http.StatusServiceUnavailable {
+		t.Fatalf("over the limit: status %d, want 503", code)
+	}
+	sim.s1.mu.RLock()
+	n := sim.s1.txLookupCalls[over]
+	sim.s1.mu.RUnlock()
+	if n != 0 {
+		t.Fatalf("a refused submission was looked up %d times", n)
+	}
+	// Automatic crediting keeps working, and the limit ends with the hour.
+	sim.pay(address, simTxID("c", 1), simFinalBlock, sim.s1, sim.s2)
+	sim.tick()
+	if got := sim.paid("acct_paying"); got != 10_000_000 {
+		t.Fatalf("PaidCredits = %d, want 10000000", got)
+	}
+	sim.now = sim.now.Add(time.Hour)
+	if code := submit("acct_flood", over); code != http.StatusAccepted {
+		t.Fatalf("an hour later: status %d, want 202", code)
 	}
 }

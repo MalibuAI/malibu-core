@@ -139,7 +139,7 @@ WHERE account_scope = ?
   )`, want: []string{"(account_scope=? AND request_id=?"}},
 
 		{name: "tron deposit watch", class: "periodic", src: "prepaid_tron.go",
-			sql: `SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.created_at_utc
+			sql: `SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.created_at_utc, viewed_at_utc
   FROM (
         SELECT account_id, checked_at_utc, viewed_at_utc
           FROM prepaid_tron_watch

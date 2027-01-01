@@ -38,10 +38,48 @@ const (
 	prepaidTopUpTimeout = 75 * time.Second
 
 	prepaidAccountMaxBody = 4 << 10
+
+	// Each submitted transaction is looked up on every chain endpoint. Paying
+	// from a browser wallet submits up to 15 times in 40 seconds.
+	depositTxAccountRPM = 40
+	depositTxIPRPM      = 120
+	// The chain endpoints also have daily quotas that every buyer shares.
+	depositTxAccountPerDay = 300
+	depositTxIPPerDay      = 900
 )
 
 func isPrepaidAccount(accountID string) bool {
 	return strings.HasPrefix(accountID, prepaidAccountPrefix+"_")
+}
+
+// admitDepositTx limits how often one account and one address can make the
+// coordinator look up a transaction, per minute and per day.
+func (s *Server) admitDepositTx(w http.ResponseWriter, r *http.Request, accountID string) bool {
+	// A limiter drops its oldest entries when it is full. Accounts have their
+	// own, so changing addresses cannot push out an account's daily count.
+	s.depositTxLimitsOnce.Do(func() {
+		s.depositTxAccountLimits = newRequestRateLimiter()
+		s.depositTxIPLimits = newRequestRateLimiter()
+	})
+	ip := signupIPKey(s.clientIP(r))
+	for _, l := range []struct {
+		limiter *requestRateLimiter
+		key     string
+		limit   int
+		period  time.Duration
+	}{
+		{s.depositTxAccountLimits, "minute|" + accountID, depositTxAccountRPM, time.Minute},
+		{s.depositTxAccountLimits, "day|" + accountID, depositTxAccountPerDay, 24 * time.Hour},
+		{s.depositTxIPLimits, "minute|" + ip, depositTxIPRPM, time.Minute},
+		{s.depositTxIPLimits, "day|" + ip, depositTxIPPerDay, 24 * time.Hour},
+	} {
+		if d := l.limiter.allowWithRefillPeriod(l.key, l.limit, s.now(), l.period); !d.Admitted {
+			w.Header().Set("Retry-After", strconv.Itoa(max(d.RetryAfterSeconds, 1)))
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many deposit checks. Try again in a few minutes")
+			return false
+		}
+	}
+	return true
 }
 
 // handleBalance serves GET /v1/balance, POST /v1/balance/topup (x402),
@@ -97,6 +135,9 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 	}
 	unreachable := func() {
 		writeError(w, http.StatusBadGateway, "api_error", "balance_upstream_error", "Could not reach the balance service")
+	}
+	if route == "deposit-tx" && !s.admitDepositTx(w, r, validation.AccountID) {
+		return
 	}
 	var reqBody []byte
 	if forwardBody {

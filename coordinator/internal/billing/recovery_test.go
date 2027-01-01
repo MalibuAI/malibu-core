@@ -39,8 +39,11 @@ func (c *countingRecoveryQueryer) QueryContext(ctx context.Context, query string
 }
 
 // prefilterLedgerRequestRowsSerialForTest is the prefilter loop as it was
-// before the batch lookups (origin/main f87265e7), one read per row and
-// lookup, kept verbatim as the oracle the batched prefilter must match.
+// before the batch lookups (origin/main f87265e7): one single-row read per
+// row and lookup. It is the oracle for the batch's reads. It shares the
+// comparison helpers (inspectExistingCreditRow, resolveRecoverySnapshotFrom,
+// verifiedReceiptExpectedFromUsage) with the batch, so the comparison logic
+// itself is proven by the write-path recovery tests, not by this oracle.
 func prefilterLedgerRequestRowsSerialForTest(ctx context.Context, s *Store, tx settlementReceiptCreditSyncDB, in RecoverInput, ids []int64) (recoveryStats, []int64, error) {
 	_ = in
 	rows, err := queryRecoveryRequestRows(ctx, tx, ids)
@@ -314,6 +317,14 @@ func TestPrefilterLedgerRequestBatchMatchesSerialOracle(t *testing.T) {
 			exec(t, `UPDATE settlement_route_snapshots SET route_snapshot_json = '{' WHERE request_id = ?`, id)
 		}},
 		{name: "pool-model", hotPath: true, wantDirt: true},
+		{name: "account-row", hotPath: true},
+		{name: "dup-key-a", hotPath: true},
+		{name: "dup-key-b", mutate: func(t *testing.T, id string) {
+			// A second request_log row that resolves to dup-key-a's credit:
+			// same request, same attempt ordinal, same provider.
+			exec(t, `UPDATE request_log SET request_id = 'oracle-dup-key-a', attempt_n = 0 WHERE request_id = ?`, id)
+			exec(t, `UPDATE ledger_provider_identity_snapshots SET request_id = 'oracle-dup-key-a' WHERE request_id = ?`, id)
+		}},
 	}
 	var wantDirtyReq []string
 	for i, f := range fixtures {
@@ -324,6 +335,9 @@ func TestPrefilterLedgerRequestBatchMatchesSerialOracle(t *testing.T) {
 		input.ProviderAssignedID = row.ProviderAssignedID
 		row.TSUtc = base.Add(time.Duration(i) * time.Second)
 		input.TSUtc = row.TSUtc
+		if f.name == "account-row" {
+			row.AccountID = "buyer-a"
+		}
 		if f.name == "pool-model" {
 			row.Model = "pool/QpsclmzwdJaWJTk3zowcXQ/creator-mlx"
 			input.Model = row.Model
@@ -375,9 +389,53 @@ func TestPrefilterLedgerRequestBatchMatchesSerialOracle(t *testing.T) {
 	if clean := int64(len(fixtures) - len(wantDirtyReq)); batched.scanned != clean || batched.providerGross <= 0 {
 		t.Fatalf("clean stats=%+v want scanned=%d and positive gross", batched, clean)
 	}
-	// The dirty rows still recover through the authoritative write path.
-	if err := store.RecoverLedger(ctx, in); !errors.Is(err, nil) && !strings.Contains(err.Error(), "ledger mismatch on settled credit") {
+	// The dirty rows still recover through the authoritative write path
+	// (without the settled mismatch, which fails a run by design).
+	exec(t, `DELETE FROM request_log WHERE request_id = 'oracle-settled-mismatch'`)
+	if err := store.RecoverLedger(ctx, in); err != nil {
 		t.Fatalf("RecoverLedger: %v", err)
+	}
+	for _, c := range []struct {
+		query string
+		want  int64
+	}{
+		{`SELECT COUNT(*) FROM ledger_request_credits WHERE request_id = 'oracle-missing-credit' AND quarantined = 0 AND recovery_source = 'nightly_reconcile'`, 1},
+		{`SELECT COUNT(*) FROM ledger_request_credits WHERE request_id = 'oracle-missing-identity' AND quarantined = 1 AND quarantine_reason = 'missing_provider_identity'`, 1},
+		{`SELECT COUNT(*) FROM ledger_request_credits WHERE request_id = 'oracle-gross-mismatch' AND quarantined = 1 AND quarantine_reason = 'reconciliation_mismatch'`, 1},
+		{`SELECT COUNT(*) FROM ledger_request_credits WHERE request_id = 'oracle-clean-1' AND quarantined = 0`, 1},
+	} {
+		if got := scalar(t, store.db, c.query); got != c.want {
+			t.Fatalf("%s = %d want %d", c.query, got, c.want)
+		}
+	}
+}
+
+// The verified-receipt case end to end: a request_log row with an account,
+// an enforce credit and a closed receipt whose bound usage prices it. The
+// batched prefilter must agree with the per-row prefilter clean, and again
+// once the credit no longer matches its receipt.
+func TestPrefilterLedgerRequestBatchVerifiedReceiptMatchesSerialOracle(t *testing.T) {
+	reqStore, store := newRequestAndBillingStores(t)
+	requestID, ts := seedVerifiedReceiptRecoveryRow(t, reqStore, store)
+	in := RecoverInput{ScanFrom: ts.Add(-time.Minute), ScanTo: ts.Add(time.Minute), Source: "startup_scan"}
+	ids := recoveryRequestLogIDs(t, store.db, in)
+	creditID := scalar(t, store.db, `SELECT id FROM ledger_request_credits WHERE request_id = ?`, requestID)
+	if _, ok, err := queryVerifiedReceiptUsage(context.Background(), store.db, creditID); err != nil || !ok {
+		t.Fatalf("fixture has no receipt-bound usage: ok=%v err=%v", ok, err)
+	}
+	batched, serial, batchedDirty, serialDirty, batchedQueries, _ := prefilterBoth(t, store, in, ids)
+	if batched != serial || len(batchedDirty) != 0 || len(serialDirty) != 0 || batched.scanned != 1 || batched.providerGross != 4 || batched.buyerEquivalent != 4 {
+		t.Fatalf("receipt-bound credit batched=%+v/%v serial=%+v/%v want clean 4/4", batched, batchedDirty, serial, serialDirty)
+	}
+	if batchedQueries != 8 {
+		t.Fatalf("batched queries=%d want 8", batchedQueries)
+	}
+	if _, err := store.db.Exec(`UPDATE ledger_request_credits SET gross_credits = gross_credits + 1 WHERE id = ?`, creditID); err != nil {
+		t.Fatal(err)
+	}
+	batched, serial, batchedDirty, serialDirty, _, _ = prefilterBoth(t, store, in, ids)
+	if batched != serial || !reflect.DeepEqual(batchedDirty, serialDirty) || len(batchedDirty) != 1 {
+		t.Fatalf("mismatched receipt-bound credit batched=%+v/%v serial=%+v/%v want one dirty", batched, batchedDirty, serial, serialDirty)
 	}
 }
 
@@ -548,15 +606,6 @@ func TestRecoveryPrefilterBatchSQLMatchesSingleRowReads(t *testing.T) {
 		t.Errorf("batched receipt read drifted from the single-row read:\n got %s\nwant %s", got, receipt)
 	}
 
-	credit := get("recovery existing credit")
-	single := strings.TrimPrefix(credit[:strings.Index(credit, " FROM ledger_request_credits")], "SELECT ")
-	batched := normaliseSQL(recoveryPrefilterCreditSQL("(?, ?, ?)"))
-	batched = batched[strings.Index(batched, "SELECT ")+len("SELECT ") : strings.Index(batched, " FROM k")]
-	batched = strings.TrimPrefix(batched, "k.request_id, k.attempt_n, k.provider_id, ")
-	if got := strings.ReplaceAll(batched, "lrc.", ""); got != single {
-		t.Errorf("batched credit columns drifted from the single-row read:\n got %s\nwant %s", got, single)
-	}
-
 	operator := get("recovery existing credit operator rows")
 	if want := strings.Replace(strings.Replace(operator, "SELECT ", "SELECT request_credit_id, ", 1), "request_credit_id = ?", "request_credit_id IN (?) GROUP BY request_credit_id", 1); normaliseSQL(recoveryPrefilterOperatorSQL("?")) != want {
 		t.Errorf("batched operator read drifted: got %s want %s", normaliseSQL(recoveryPrefilterOperatorSQL("?")), want)
@@ -567,18 +616,150 @@ func TestRecoveryPrefilterBatchSQLMatchesSingleRowReads(t *testing.T) {
 		t.Errorf("snapshot-at id read drifted: got %s want %s", normaliseSQL(recoverySnapshotIDAtSQL), want)
 	}
 
-	identity := get("recovery provider identity")
-	for _, col := range []string{"provider_id", "config_snapshot_id", "provider_reported_prompt_tokens", "request_id = ?", "attempt_n = ?", "provider_assigned_id = ?"} {
-		if !strings.Contains(identity, col) {
-			t.Errorf("single-row identity read no longer has %q; review recoveryPrefilterIdentitySQL", col)
+	// The keyed reads: the batched read selects the single-row read's
+	// columns (less any the prefilter does not use), matches on exactly its
+	// WHERE keys, and drops only an ORDER BY/LIMIT that a UNIQUE key over
+	// those columns makes moot.
+	keyed := []struct {
+		entry, table string
+		batched      string
+		unused       []string
+	}{
+		{"recovery provider identity", "ledger_provider_identity_snapshots", recoveryPrefilterIdentitySQL("(?, ?, ?)"), []string{"runtime_source"}},
+		{"recovery settlement policy", "settlement_route_snapshots", recoveryPrefilterRouteSQL("(?, ?, ?, ?)"), nil},
+		{"recovery existing credit", "ledger_request_credits", recoveryPrefilterCreditSQL("(?, ?, ?)"), nil},
+	}
+	dbs := openPlanInventoryDBs(t)
+	for _, c := range keyed {
+		cols, table, keys, tail := parseSingleRowRead(t, get(c.entry))
+		if table != c.table {
+			t.Errorf("%s: table %q want %q", c.entry, table, c.table)
+		}
+		if tail != "" && tail != "LIMIT 1" && tail != "ORDER BY id DESC LIMIT 1" {
+			t.Errorf("%s: single-row read ends %q; the batched read does not reproduce it", c.entry, tail)
+		}
+		bcols, bkeys := parseBatchedRead(t, c.batched)
+		if !sameStringSet(keys, bkeys) {
+			t.Errorf("%s: single-row keys %v, batched keys %v", c.entry, keys, bkeys)
+		}
+		have := map[string]bool{}
+		for _, col := range append(bcols, c.unused...) {
+			have[col] = true
+		}
+		for _, col := range cols {
+			if !have[col] {
+				t.Errorf("%s: batched read lacks column %q", c.entry, col)
+			}
+		}
+		if !tableHasUniqueKey(t, dbs[""], table, keys) {
+			t.Errorf("%s: no UNIQUE key over %v on %s; the batched read cannot drop ORDER BY/LIMIT", c.entry, keys, table)
 		}
 	}
-	policy := get("recovery settlement policy")
-	for _, col := range []string{"account_scope, route_snapshot_mode, route_snapshot_policy_version", "account_scope = ?", "request_id = ?", "attempt_n = ?", "provider_id = ?"} {
-		if !strings.Contains(policy, col) {
-			t.Errorf("single-row settlement policy read no longer has %q; review recoveryPrefilterRouteSQL", col)
+}
+
+// parseSingleRowRead splits a normalised single-row keyed read
+// "SELECT cols FROM table WHERE a = ? AND b = ? [tail]".
+func parseSingleRowRead(t *testing.T, q string) (cols []string, table string, keys []string, tail string) {
+	t.Helper()
+	sel := strings.TrimPrefix(q, "SELECT ")
+	from := strings.Index(sel, " FROM ")
+	where := strings.Index(sel, " WHERE ")
+	if from < 0 || where < from {
+		t.Fatalf("unexpected single-row read %q", q)
+	}
+	for _, c := range strings.Split(sel[:from], ", ") {
+		cols = append(cols, strings.TrimSpace(c))
+	}
+	table = strings.TrimSpace(sel[from+len(" FROM ") : where])
+	pred := sel[where+len(" WHERE "):]
+	for _, cut := range []string{" ORDER BY ", " LIMIT "} {
+		if i := strings.Index(pred, cut); i >= 0 {
+			tail = strings.TrimSpace(pred[i:])
+			pred = pred[:i]
+			break
 		}
 	}
+	for _, term := range strings.Split(pred, " AND ") {
+		term = strings.TrimSpace(term)
+		if !strings.HasSuffix(term, " = ?") {
+			t.Fatalf("single-row read %q has a non-key predicate %q; the batched read does not reproduce it", q, term)
+		}
+		keys = append(keys, strings.TrimSuffix(term, " = ?"))
+	}
+	return cols, table, keys, tail
+}
+
+// parseBatchedRead returns the table columns a VALUES-keyed batched read
+// selects (alias stripped, k.* key echo dropped) and the columns its ON
+// clause matches to k.
+func parseBatchedRead(t *testing.T, q string) (cols, keys []string) {
+	t.Helper()
+	q = normaliseSQL(q)
+	sel := q[strings.Index(q, " SELECT ")+len(" SELECT "):]
+	from := strings.Index(sel, " FROM k ")
+	on := strings.Index(sel, " ON ")
+	if from < 0 || on < from {
+		t.Fatalf("unexpected batched read %q", q)
+	}
+	for _, c := range strings.Split(sel[:from], ", ") {
+		c = strings.TrimSpace(c)
+		if strings.HasPrefix(c, "k.") {
+			continue
+		}
+		if i := strings.Index(c, "."); i >= 0 && !strings.Contains(c[:i], "(") {
+			c = c[i+1:]
+		}
+		c = strings.ReplaceAll(c, "lrc.", "")
+		cols = append(cols, c)
+	}
+	for _, term := range strings.Split(sel[on+len(" ON "):], " AND ") {
+		parts := strings.Split(strings.TrimSpace(term), " = ")
+		if len(parts) != 2 || !strings.HasPrefix(parts[1], "k.") {
+			t.Fatalf("batched read %q has a non-key ON term %q", q, term)
+		}
+		col := parts[0][strings.Index(parts[0], ".")+1:]
+		if "k."+col != parts[1] {
+			t.Fatalf("batched read %q matches %s to %s", q, parts[0], parts[1])
+		}
+		keys = append(keys, col)
+	}
+	return cols, keys
+}
+
+func tableHasUniqueKey(t *testing.T, db *sql.DB, table string, cols []string) bool {
+	t.Helper()
+	rows, err := db.Query(`SELECT name FROM pragma_index_list(?) WHERE "unique" = 1`, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, name)
+	}
+	_ = rows.Close()
+	for _, name := range names {
+		var idxCols []string
+		r, err := db.Query(`SELECT name FROM pragma_index_info(?)`, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for r.Next() {
+			var c string
+			if err := r.Scan(&c); err != nil {
+				t.Fatal(err)
+			}
+			idxCols = append(idxCols, c)
+		}
+		_ = r.Close()
+		if sameStringSet(idxCols, cols) {
+			return true
+		}
+	}
+	return false
 }
 
 // #766 item 1: raising request_log_retention_days moves the retention floor
@@ -649,10 +830,38 @@ func TestOrphanScanInputFloorSources(t *testing.T) {
 	if _, err := store.db.Exec(`UPDATE request_log SET ts_utc = '0000-bad' WHERE request_id = 'floor-1'`); err != nil {
 		t.Fatal(err)
 	}
-	byLog := oldest.Add(recoverOrphanRetentionMargin)
+	byLog := oldest
 	got, floor, err := store.orphanScanInput(ctx, in, now, time.Time{})
 	if err != nil || !floor.clamped || floor.source != orphanFloorSourceOldestLog || !got.ScanFrom.Equal(byLog) {
 		t.Fatalf("oldest-row floor got %v floor=%+v err=%v want %v", got.ScanFrom, floor, err, byLog)
+	}
+	// A whitespace-padded value sorts first and would parse to any time: it
+	// counts as malformed.
+	if _, err := store.db.Exec(`UPDATE request_log SET ts_utc = ' 2099-01-01T00:00:00Z' WHERE request_id = 'floor-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if got, floor, err := store.orphanScanInput(ctx, in, now, time.Time{}); err != nil || floor.source != orphanFloorSourceOldestLog || !got.ScanFrom.Equal(byLog) {
+		t.Fatalf("padded value got %v floor=%+v err=%v want %v", got.ScanFrom, floor, err, byLog)
+	}
+	// More malformed values than the probe budget in front of a valid one:
+	// the retention floor alone, with a Warn.
+	for i := 0; i < recoverOrphanOldestLogProbes; i++ {
+		row.RequestID = fmt.Sprintf("floor-bad-%d", i)
+		input.RequestID = row.RequestID
+		row.TSUtc, input.TSUtc = oldest, oldest
+		if err := store.WriteRequestLogWithIdentity(ctx, reqStore, row, input); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`UPDATE request_log SET ts_utc = ? WHERE request_id = ?`, fmt.Sprintf("0000-bad-%02d", i), row.RequestID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buf := captureSlog(t)
+	if got, floor, err := store.orphanScanInput(ctx, in, now, time.Time{}); err != nil || floor.source != orphanFloorSourceRetention || !got.ScanFrom.Equal(retentionFloor) {
+		t.Fatalf("probe budget exhausted got %v floor=%+v err=%v want retention floor", got.ScanFrom, floor, err)
+	}
+	if !strings.Contains(buf.String(), "level=WARN") || !strings.Contains(buf.String(), "do not parse") {
+		t.Fatalf("probe exhaustion not logged: %q", buf.String())
 	}
 	// Only malformed values: the retention floor alone.
 	if _, err := store.db.Exec(`UPDATE request_log SET ts_utc = '0000-bad-' || id`); err != nil {
@@ -741,4 +950,291 @@ func TestOrphanScanFloorLogLevel(t *testing.T) {
 	}
 }
 
-var _ = requestlog.Row{}
+func newRecoveryPrefilterLookupsForTest(q snapshotQueryer) *recoveryPrefilterLookups {
+	return &recoveryPrefilterLookups{
+		identities:        map[recoveryIdentityKey]recoveryIdentity{},
+		identitiesQueried: map[recoveryIdentityKey]bool{},
+		routes:            map[SettlementReceiptIdentity]recoveryRouteRow{},
+		routesQueried:     map[SettlementReceiptIdentity]bool{},
+		credits:           map[recoveryCreditKey]existingCreditRow{},
+		creditsQueried:    map[recoveryCreditKey]bool{},
+		operatorSums:      map[int64]recoveryOperatorSum{},
+		receipts:          map[int64]string{},
+		receiptAmbiguous:  map[int64]bool{},
+		archived:          map[int64]bool{},
+		evidenceQueried:   map[int64]bool{},
+		snapshots:         newCachedRecoverySnapshots(q),
+	}
+}
+
+// An enforce credit with a closed receipt-bound verdict: the batched
+// receipt read must return the usage the single-row read returns, the
+// batched inspection must price from it exactly as the write path's
+// inspection does, and two differing payable outputs route the row to the
+// write path through the real statements.
+func TestRecoveryPrefilterBatchVerifiedReceiptMatchesSingleRowRead(t *testing.T) {
+	ctx := context.Background()
+	f := seedRelayBlindAttempt(t, nil)
+	f.ingest(t, f.input.Envelope)
+	db := f.store.db
+	creditID := scalar(t, db, `SELECT id FROM ledger_request_credits WHERE request_id = ?`, f.identity.RequestID)
+	single, ok, err := queryVerifiedReceiptUsage(ctx, db, creditID)
+	if err != nil || !ok || single == "" {
+		t.Fatalf("fixture has no receipt-bound usage: ok=%v err=%v", ok, err)
+	}
+
+	input := HotPathInput{RequestID: f.identity.RequestID, AttemptN: int(f.identity.AttemptN), ProviderID: f.identity.ProviderID, Model: f.input.RouteSnapshot.ModelID}
+	prompt, completion := int64(37), int64(9)
+	input.PromptTokens, input.CompletionTokens = &prompt, &completion
+	input.RateEntry = RateCardEntry{PromptCreditsPerMtok: 1, CompletionCreditsPerMtok: 1}
+	input.MultiplierPPM, input.ProviderShareBps = 1000000, 10000
+	expected := ComputeCreditsWithCache(input.PromptTokens, nil, input.CompletionTokens, nil, UsageProviderReported, FaultNone, input.RateEntry, input.MultiplierPPM, input.ProviderShareBps)
+	type inspected struct {
+		id, gross, expectedGross int64
+		exists, mismatch         bool
+		settledErr, err          string
+	}
+	pack := func(id, gross, expectedGross int64, exists, mismatch bool, settledErr, err error) inspected {
+		s := func(e error) string {
+			if e == nil {
+				return ""
+			}
+			return e.Error()
+		}
+		return inspected{id, gross, expectedGross, exists, mismatch, s(settledErr), s(err)}
+	}
+	want := pack(inspectExistingCreditQueryer(ctx, db, input, expected))
+	if !want.exists || want.err != "" {
+		t.Fatalf("single-row inspection=%+v", want)
+	}
+
+	load := func() *recoveryPrefilterLookups {
+		t.Helper()
+		l := newRecoveryPrefilterLookupsForTest(db)
+		key := recoveryCreditKey{input.RequestID, input.AttemptN, input.ProviderID}
+		l.creditsQueried[key] = true
+		if err := l.loadCredits(ctx, db, []recoveryCreditKey{key}); err != nil {
+			t.Fatal(err)
+		}
+		l.evidenceQueried[creditID] = true
+		if err := l.loadEvidence(ctx, db, []int64{creditID}); err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	l := load()
+	if got := l.receipts[creditID]; got != single || l.receiptAmbiguous[creditID] {
+		t.Fatalf("batched receipt usage=%q ambiguous=%v want %q", got, l.receiptAmbiguous[creditID], single)
+	}
+	if got := pack(l.inspectExistingCredit(ctx, input, expected)); got != want {
+		t.Fatalf("batched inspection=%+v want %+v", got, want)
+	}
+	// The receipt decides the result: without it the same credit compares
+	// differently, so the equality above is not vacuous.
+	delete(l.receipts, creditID)
+	if got := pack(l.inspectExistingCredit(ctx, input, expected)); got == want {
+		t.Fatalf("inspection without the receipt still %+v; fixture does not exercise the receipt path", got)
+	}
+
+	// A second payable output with different usage for the same credit
+	// (another account scope, same snapshot digest): the single-row read's
+	// LIMIT 1 would pick one arbitrarily, so the batch sends it to the write
+	// path.
+	for _, stmt := range []string{
+		`DROP TRIGGER IF EXISTS trg_srs_immutable`,
+		`CREATE TEMP TABLE dup_srs AS SELECT * FROM settlement_route_snapshots`,
+		`UPDATE dup_srs SET id = NULL, account_scope = 'acct_sha256:other'`,
+		`INSERT INTO settlement_route_snapshots SELECT * FROM dup_srs`,
+		`CREATE TEMP TABLE dup_sao AS SELECT * FROM settlement_attempt_outputs`,
+		`UPDATE dup_sao SET id = NULL, account_scope = 'acct_sha256:other', usage_canonical_json = replace(usage_canonical_json, '37', '38')`,
+		`INSERT INTO settlement_attempt_outputs SELECT * FROM dup_sao`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	l = load()
+	if !l.receiptAmbiguous[creditID] {
+		t.Fatalf("two differing payable outputs not marked ambiguous: receipts=%v", l.receipts)
+	}
+	if _, _, _, _, _, _, err := l.inspectExistingCredit(ctx, input, expected); !errors.Is(err, errRecoveryPrefilterUnresolved) {
+		t.Fatalf("ambiguous receipt inspection err=%v want unresolved", err)
+	}
+}
+
+func TestRecoveryPrefilterBindArgsBounded(t *testing.T) {
+	if recoveryPrefilterMaxBindArgs > 999 {
+		t.Fatalf("a full batch binds %d values in one statement; SQLite's historical limit is 999: chunk the batch reads", recoveryPrefilterMaxBindArgs)
+	}
+	for width, sql := range map[int]string{
+		3: recoveryPrefilterIdentitySQL(recoveryValuesRows(recoverLedgerBatchRows, 3)),
+		4: recoveryPrefilterRouteSQL(recoveryValuesRows(recoverLedgerBatchRows, 4)),
+	} {
+		if got := strings.Count(sql, "?"); got != width*recoverLedgerBatchRows || got > recoveryPrefilterMaxBindArgs {
+			t.Errorf("width %d: %d placeholders", width, got)
+		}
+	}
+}
+
+// The oldest-row floor must not switch the orphan scan off on a young
+// request_log: an orphan planted next to the only request_log rows is still
+// quarantined (the integration crash-recovery journey).
+func TestRecoverLedger_OrphanFloorKeepsYoungOrphansInScope(t *testing.T) {
+	ctx := context.Background()
+	reqStore, store := newRequestAndBillingStores(t)
+	store.SetRequestLogRetention(30 * 24 * time.Hour)
+	now := time.Now().UTC()
+	planted := now.Add(-2 * time.Minute)
+	input, row := testHotPathInput(t, store)
+	row.RequestID, input.RequestID = "young-log", "young-log"
+	row.TSUtc, input.TSUtc = planted, planted
+	if err := store.WriteHotPath(ctx, reqStore, row, input); err != nil {
+		t.Fatal(err)
+	}
+	insertCredit(t, store.db, "provider-young-orphan", planted, 500)
+	in := RecoverInput{ScanFrom: now.Add(-24 * time.Hour), ScanTo: now, Source: "startup_scan"}
+	if err := store.RecoverLedger(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE provider_id = 'provider-young-orphan' AND quarantined = 1 AND quarantine_reason = 'missing_request_log'`); got != 1 {
+		t.Fatalf("young orphan quarantined=%d want 1", got)
+	}
+}
+
+// seedVerifiedReceiptRecoveryRow plants the fixture of
+// TestRecoverLedger_AcceptsVerifiedReceiptSyncedCompletionAboveEstimate: a
+// request_log row with an account, its identity, an enforce credit and a
+// closed verified receipt whose bound usage prices the credit. It returns
+// the request id and timestamp.
+func seedVerifiedReceiptRecoveryRow(t *testing.T, reqStore *requestlog.Store, store *Store) (string, time.Time) {
+	t.Helper()
+	cfg := RewardsConfig{
+		GlobalMultiplier: 1.0,
+		ProviderShare:    0.90,
+		RateCard: map[string]RateCardEntry{
+			"default": {PromptCreditsPerMtok: 500000, CompletionCreditsPerMtok: 1000000},
+			"qwen3-8b": {
+				PromptCreditsPerMtok:     13500,
+				CompletionCreditsPerMtok: 27000,
+			},
+		},
+	}
+	ts := time.Date(2026, 8, 5, 9, 21, 42, 0, time.UTC)
+	snapshotID, err := store.InsertConfigSnapshot(context.Background(), cfg, ts.Add(-time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := testRouteSnapshot()
+	route.RequestID = "verified-receipt-recovery"
+	route.ProviderID = "provider-qwen"
+	route.ModelID = "mlx-community/Qwen3-8B-4bit"
+	route.RouteSnapshotMode = RouteSnapshotModeEnforce
+	route.RouteSnapshotPolicyVersion = RouteSnapshotPolicyVersion
+	route.RouteDecisionTSUnixMS = ts.UnixMilli()
+	route.RequestStartTSUnixMS = ts.UnixMilli()
+	route.PendingDeadlineSeconds = 30
+	route.AccountScope = "acct_sha256:" + strings.Repeat("7", 64)
+	routeDigest, err := store.InsertRouteSnapshot(context.Background(), route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt, completion, estimate := int64(20), int64(120), int64(65)
+	if err := reqStore.Insert(context.Background(), requestlog.Row{
+		TSUtc:               ts,
+		RequestID:           route.RequestID,
+		AccountID:           "buyer-a",
+		Model:               route.ModelID,
+		ProviderAssignedID:  "assigned-qwen",
+		PromptTokens:        &prompt,
+		CompletionTokens:    &completion,
+		EstimatedCompTokens: &estimate,
+		Status:              200,
+		BuyerIP:             "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	input := HotPathInput{
+		RequestID:                  route.RequestID,
+		ProviderAssignedID:         "assigned-qwen",
+		ProviderID:                 route.ProviderID,
+		Model:                      route.ModelID,
+		Status:                     200,
+		TSUtc:                      ts,
+		PromptTokens:               &prompt,
+		CompletionTokens:           &completion,
+		ConfigSnapshotID:           snapshotID,
+		RateEntry:                  RateFor(cfg.RateCard, route.ModelID),
+		RateCard:                   cfg.RateCard,
+		MultiplierPPM:              ParseMultiplierPPM(cfg.GlobalMultiplier),
+		ProviderShareBps:           ParseShareBps(cfg.ProviderShare),
+		SettlementAccountScopeHash: SettlementAccountScopeHash(route.AccountScope),
+		SettlementPolicyMode:       RouteSnapshotModeEnforce,
+		SettlementPolicyVersion:    RouteSnapshotPolicyVersion,
+	}
+	result := ComputeCreditsWithCache(&prompt, nil, &completion, nil, UsageProviderReported, FaultNone, input.RateEntry, input.MultiplierPPM, input.ProviderShareBps)
+	if result.GrossCredits != 4 || result.ProviderCredits != 4 {
+		t.Fatalf("fixture credits=%d/%d want 4/4", result.GrossCredits, result.ProviderCredits)
+	}
+	requestCreditID, err := insertRequestCreditTx(context.Background(), store.db, input, result, "hot_path", ts.Format(time.RFC3339Nano), false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := insertOperatorCreditTx(context.Background(), store.db, requestCreditID, input, result, ts.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if err := insertProviderIdentitySnapshotTx(context.Background(), store.db, input, ts.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	usage := SettlementUsage{
+		BillableInputTokens:  prompt,
+		BillableOutputTokens: completion,
+		DeliveredOutputBytes: 603,
+		ObservedInputTokens:  prompt,
+		ObservedOutputTokens: completion,
+	}
+	usageHash, usageCanonical, err := usage.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputHash := strings.Repeat("8", 64)
+	if _, err := store.db.Exec(`
+INSERT INTO settlement_attempt_outputs (
+    account_scope, request_id, attempt_n, provider_id, terminal_state, terminal_state_ts_unix_ms,
+    output_available, output_prefix_start_byte, output_prefix_end_byte,
+    output_hash, usage_hash, usage_canonical_json, usage_source,
+    overlapping_or_duplicate, created_at_utc
+) VALUES (?, ?, 0, ?, ?, ?, 1, 0, 603, ?, ?, ?, ?, 0, ?)`,
+		route.AccountScope, route.RequestID, route.ProviderID, TerminalStateNormalDone, ts.UnixMilli(),
+		outputHash, usageHash, string(usageCanonical), UsageSourceCoordinatorObserved, ts.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := ts.Add(time.Duration(route.PendingDeadlineSeconds) * time.Second).UnixMilli()
+	if _, err := store.db.Exec(`
+INSERT INTO settlement_receipt_verdicts (
+    account_scope_hash, request_id, attempt_n, provider_id,
+    receipt_present, receipt_version, receipt_result, settlement_outcome,
+    reason, idempotency_status, closed, terminal_state, terminal_state_ts_unix_ms,
+    pending_deadline_unix_ms, received_at_unix_ms, route_snapshot_digest,
+    route_snapshot_policy_version, route_snapshot_mode, paid_entrypoint,
+    spec008_hash_status, provider_reported_model_hash, provider_receipt_key_fingerprint,
+    catalog_id, catalog_body_digest, expected_catalog_model_hash, model_id, model_hash,
+    receipt_profile, buyer_debit_outcome, provider_settlement_outcome,
+    payout_exclusion_outcome, prompt_hash, output_hash, usage_digest,
+    receipt_tuple_canonical_sha256, checks_json, verifier_diagnostics_json,
+    facts_json, created_at_utc
+) VALUES (?, ?, 0, ?, 1, 'spec015-v0.4', 'valid', 'verified',
+          'verified_settlement', 'first_terminal', 1, ?, ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?, ?, NULL, 'spec015-v0.4', 'no_money_movement_step5',
+          'no_money_movement_step5', 'excluded_until_spec022_verified',
+          ?, ?, ?, NULL, '{}', '{}', NULL, ?)`,
+		SettlementAccountScopeHash(route.AccountScope), route.RequestID, route.ProviderID,
+		TerminalStateNormalDone, ts.UnixMilli(), deadline, ts.UnixMilli(), routeDigest,
+		RouteSnapshotPolicyVersion, RouteSnapshotModeEnforce, route.PaidEntrypoint,
+		route.Spec008HashStatus, route.ProviderReportedModelHash, route.ProviderReceiptKeyID,
+		route.CatalogID, route.CatalogBodyDigest, route.ExpectedCatalogModelHash, route.ModelID,
+		route.PromptHash, outputHash, usageHash, ts.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+
+	return route.RequestID, ts
+}

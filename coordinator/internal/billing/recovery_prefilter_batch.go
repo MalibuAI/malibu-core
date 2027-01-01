@@ -87,6 +87,12 @@ func recoveryValuesRows(n, width int) string {
 	return strings.Join(rows, ", ")
 }
 
+// recoveryPrefilterMaxBindArgs is the most bound values one batch statement
+// takes: recoverLedgerBatchRows keys of at most 4 columns. It stays below
+// SQLite's historical SQLITE_MAX_VARIABLE_NUMBER (999), so no statement can
+// fail on the bind limit (TestRecoveryPrefilterBindArgsBounded).
+const recoveryPrefilterMaxBindArgs = 4 * recoverLedgerBatchRows
+
 // The batch reads below drive each lookup from the batch's keys (the VALUES
 // CTE k, CROSS JOIN keeps it the outer loop) into the table's UNIQUE key, so
 // every key costs one index seek, as the single-row reads do. They return the
@@ -380,8 +386,10 @@ func (l *recoveryPrefilterLookups) loadEvidence(ctx context.Context, q settlemen
 			return err
 		}
 		if prior, seen := l.receipts[id]; seen && prior != usageJSON {
-			// The single-row read takes LIMIT 1 of these without an order;
-			// leave the choice to the write path.
+			// Defensive: one verdict per credit key and the digest-bound
+			// route join make this unreachable today. The single-row read
+			// would take LIMIT 1 of these without an order; leave the choice
+			// to the write path.
 			l.receiptAmbiguous[id] = true
 		}
 		l.receipts[id] = usageJSON
@@ -427,10 +435,9 @@ func (l *recoveryPrefilterLookups) settlementPolicy(id SettlementReceiptIdentity
 	if !l.routesQueried[id] {
 		return "", "", "", false
 	}
-	if route, ok := l.routes[id]; ok {
-		return SettlementAccountScopeHash(route.accountScope), settlementPolicyModeOrLegacy(route.mode), route.version, true
-	}
-	return SettlementAccountScopeHashForAccountID(accountID), "legacy", "", true
+	route, ok := l.routes[id]
+	hash, mode, version := settlementPolicyFromRoute(ok, route.accountScope, route.mode, route.version, accountID)
+	return hash, mode, version, true
 }
 
 // poolManifestRoute is recoveredPoolManifestRouteQueryer for a batch row. It

@@ -368,14 +368,20 @@ const (
 // quarantined as missing_request_log. Unknown retention (zero) leaves the
 // window as it is.
 //
-// The floor is also kept recoverOrphanRetentionMargin after the oldest
-// request_log row actually present. Raising request_log_retention_days moves
-// the retention floor back across rows the shorter retention already pruned;
-// the oldest surviving row still marks how far the pruner reached, so those
-// credits are not read as orphans. An empty request_log carries no such mark
-// and leaves the retention floor alone. prev is the floor an earlier batch of
-// the same run applied: the floor never moves back within a run, even if an
-// older request_log row appears later.
+// The floor is also never before the oldest request_log row actually
+// present: a credit older than every surviving request_log row cannot have
+// one, so it is not read as an orphan. This covers raising
+// request_log_retention_days, which moves the retention floor back across
+// rows the shorter retention already pruned. The pruner (and the wholesale
+// fold, with the same cutoff) deletes oldest-first, so after a raise nothing
+// near the oldest row is still being deleted and no margin is needed. The
+// bound holds only while no row older than the last prune cutoff survives
+// (a straggler, e.g. a restored row, lowers the minimum); then the floor
+// falls back toward the retention floor, never below it. An empty
+// request_log carries no such mark and leaves the retention floor alone.
+// prev is the floor an earlier batch of the same run applied: the floor
+// never moves back within a run, even if an older request_log row appears
+// later.
 func (s *Store) orphanScanInput(ctx context.Context, in RecoverInput, now, prev time.Time) (RecoverInput, orphanScanFloor, error) {
 	keep := time.Duration(s.requestLogRetention.Load())
 	if keep <= recoverOrphanRetentionMargin {
@@ -387,8 +393,8 @@ func (s *Store) orphanScanInput(ctx context.Context, in RecoverInput, now, prev 
 		return in, orphanScanFloor{}, err
 	}
 	if ok {
-		if byLog := oldest.Add(recoverOrphanRetentionMargin); byLog.After(floor.at) {
-			floor.at, floor.source = byLog, orphanFloorSourceOldestLog
+		if oldest.After(floor.at) {
+			floor.at, floor.source = oldest, orphanFloorSourceOldestLog
 		}
 	}
 	if prev.After(floor.at) {
@@ -408,19 +414,25 @@ const recoverOrphanOldestLogProbes = 8
 
 // oldestRequestLogTS returns the ts_utc of the oldest request_log row, read
 // as an index min-seek on idx_request_log_ts_utc. A value that does not parse
-// (legacy or corrupt rows, which sort lexically) is stepped over, up to
-// recoverOrphanOldestLogProbes values; ok is false when the table is empty
-// or no parseable value was found, and the caller then keeps the retention
-// floor alone, as before this bound existed. Timestamps with a UTC offset
-// can sort a few hours out of order; recoverOrphanRetentionMargin (24h)
-// exceeds any offset.
+// as written (legacy or corrupt rows, which sort lexically; surrounding
+// whitespace counts as corrupt, since it would sort first yet parse to any
+// time) is stepped over, up to recoverOrphanOldestLogProbes values; ok is
+// false when the table is empty or no parseable value was found, and the
+// caller then keeps the retention floor alone, as before this bound existed.
+// request_log writes fixed-width UTC text, which sorts in time order; a
+// legacy value that sorts out of order can only raise the floor.
 func (s *Store) oldestRequestLogTS(ctx context.Context) (time.Time, bool, error) {
 	var raw sql.NullString
 	if err := s.reader().QueryRowContext(ctx, oldestRequestLogTSSQL).Scan(&raw); err != nil {
 		return time.Time{}, false, err
 	}
-	for probe := 0; raw.Valid && probe < recoverOrphanOldestLogProbes; probe++ {
-		if ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw.String)); err == nil {
+	for probe := 0; raw.Valid; probe++ {
+		if probe == recoverOrphanOldestLogProbes {
+			slog.Warn("ledger recovery orphan floor: oldest request_log timestamps do not parse; keeping the retention floor",
+				"probes", recoverOrphanOldestLogProbes)
+			break
+		}
+		if ts, err := time.Parse(time.RFC3339Nano, raw.String); err == nil {
 			return ts.UTC(), true, nil
 		}
 		prev := raw.String
@@ -1922,13 +1934,21 @@ SELECT account_scope, route_snapshot_mode, route_snapshot_policy_version
    AND request_id = ? AND attempt_n = ? AND provider_id = ?
  ORDER BY id DESC
  LIMIT 1`, AccountScopeForSettlement(accountID), requestID, attemptN, providerID).Scan(&accountScope, &mode, &version)
-	if err == nil {
-		return SettlementAccountScopeHash(accountScope), settlementPolicyModeOrLegacy(mode), version, nil
-	}
-	if err != sql.ErrNoRows {
+	if err != nil && err != sql.ErrNoRows {
 		return "", "", "", err
 	}
-	return SettlementAccountScopeHashForAccountID(accountID), "legacy", "", nil
+	hash, policyMode, policyVersion := settlementPolicyFromRoute(err == nil, accountScope, mode, version, accountID)
+	return hash, policyMode, policyVersion, nil
+}
+
+// settlementPolicyFromRoute maps an attempt's settlement route snapshot
+// columns (found false: it has none) to its settlement policy, for
+// recoveredSettlementPolicyTx and the prefilter's batch.
+func settlementPolicyFromRoute(found bool, accountScope, mode, version, accountID string) (string, string, string) {
+	if found {
+		return SettlementAccountScopeHash(accountScope), settlementPolicyModeOrLegacy(mode), version
+	}
+	return SettlementAccountScopeHashForAccountID(accountID), "legacy", ""
 }
 
 func (s *Store) StartNightlyReconcile(ctx context.Context, cfg SettlementConfig) {

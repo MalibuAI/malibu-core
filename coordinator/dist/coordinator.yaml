@@ -692,13 +692,13 @@ billing:
       prompt_cache_hit_credits_per_mtok: 60000
       completion_credits_per_mtok: 5600000
     gpt-6.2-astra:
-      prompt_credits_per_mtok: 3890000
-      prompt_cache_hit_credits_per_mtok: 290000
-      completion_credits_per_mtok: 19490000
+      prompt_credits_per_mtok: 4990000
+      prompt_cache_hit_credits_per_mtok: 250000
+      completion_credits_per_mtok: 24990000
     gpt-6.3-astra:
-      prompt_credits_per_mtok: 3300000
-      prompt_cache_hit_credits_per_mtok: 170000
-      completion_credits_per_mtok: 16500000
+      prompt_credits_per_mtok: 4990000
+      prompt_cache_hit_credits_per_mtok: 250000
+      completion_credits_per_mtok: 24990000
     gpt-6.2-sol:
       prompt_credits_per_mtok: 1150000
       prompt_cache_hit_credits_per_mtok: 100000

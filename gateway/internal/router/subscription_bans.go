@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -81,6 +82,9 @@ func (s *Server) RunSubscriptionBanSignIns(ctx context.Context) {
 	if !s.cfg.Features.SubscriptionBanMatchingEnabled || strings.TrimSpace(s.coordinatorBuyerURL()) == "" || s.cfg.Coordinator.UpstreamCoordinatorBearer() == "" {
 		return
 	}
+	if s.cfg.Auth.KeyHashSecret == "" {
+		slog.Warn("subscription ban matching enabled without auth.key_hash_secret; no sign-in hashes will be sent")
+	}
 	tick := time.NewTicker(subscriptionBanSignInsPoll)
 	defer tick.Stop()
 	for {
@@ -95,25 +99,48 @@ func (s *Server) RunSubscriptionBanSignIns(ctx context.Context) {
 	}
 }
 
+const subscriptionBanSignInsMaxPages = 20
+
 func (s *Server) sendSubscriptionBanSignIns(ctx context.Context) error {
-	var list struct {
-		AccountIDs []string `json:"account_ids"`
-	}
-	if err := s.fetchUnlimitedMailPage(ctx, subscriptionBanSignInsPath, url.Values{}, 0, 500, &list); err != nil {
-		return err
-	}
 	var failed error
-	for _, accountID := range list.AccountIDs {
-		hashes, err := s.accountSignInHashes(ctx, accountID)
-		if err == nil && hashes != "" {
-			err = s.postSubscriptionBanSignIns(ctx, accountID, hashes)
+	var beforeID int64
+	for page := 0; page < subscriptionBanSignInsMaxPages; page++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		failed = errors.Join(failed, err)
+		q := url.Values{}
+		if beforeID > 0 {
+			q.Set("before_id", strconv.FormatInt(beforeID, 10))
+		}
+		var list struct {
+			AccountIDs   []string `json:"account_ids"`
+			NextBeforeID int64    `json:"next_before_id"`
+		}
+		if err := s.fetchUnlimitedMailPage(ctx, subscriptionBanSignInsPath, q, 0, 500, &list); err != nil {
+			return errors.Join(failed, err)
+		}
+		for _, accountID := range list.AccountIDs {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			hashes, err := s.accountSignInHashes(ctx, accountID)
+			if err == nil && hashes != "" {
+				err = s.postSubscriptionBanSignIns(ctx, accountID, hashes)
+			}
+			failed = errors.Join(failed, err)
+		}
+		if list.NextBeforeID <= 0 || (beforeID > 0 && list.NextBeforeID >= beforeID) {
+			break
+		}
+		beforeID = list.NextBeforeID
 	}
 	return failed
 }
 
 func (s *Server) postSubscriptionBanSignIns(ctx context.Context, accountID, hashes string) error {
+	if s.client == nil {
+		return errors.New("coordinator " + subscriptionBanSignInsPath + " unavailable")
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
 	defer cancel()
 	req, err := newInternalUpstreamRequest(reqCtx, http.MethodPost, strings.TrimRight(s.coordinatorBuyerURL(), "/")+subscriptionBanSignInsPath, subscriptionBanSignInsPath, nil)
@@ -140,6 +167,6 @@ func planPaymentRequested(body []byte) bool {
 	var peek struct {
 		Plan string `json:"plan"`
 	}
-	_ = json.Unmarshal(body, &peek)
-	return peek.Plan != ""
+	err := json.Unmarshal(body, &peek)
+	return err == nil && peek.Plan != ""
 }

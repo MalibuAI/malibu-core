@@ -41,8 +41,9 @@ func TestPlanRoutesSendSignInHashes(t *testing.T) {
 	h := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client)).Handler()
 	ctx := context.Background()
 	identities := map[string]storage.AccountIdentity{
-		"acct_a": {Provider: "github", ProviderUserID: "gh_a", Email: "Same@example.com"},
-		"acct_b": {Provider: "google", ProviderUserID: "g_b", Email: "same@example.com"},
+		"acct_a":             {Provider: "github", ProviderUserID: "gh_a", Email: "Same@example.com"},
+		"acct_b":             {Provider: "google", ProviderUserID: "g_b", Email: "same@example.com"},
+		"acct_unverified_gh": {Provider: "github", ProviderUserID: "gh_u", Email: "Same@example.com"},
 	}
 	keys := map[string]string{"acct_none": createAccountAndKey(t, store, cfg, "acct_none")}
 	for acct, id := range identities {
@@ -51,6 +52,9 @@ func TestPlanRoutesSendSignInHashes(t *testing.T) {
 		if err := store.AddAccountIdentity(ctx, id); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if changed, err := store.MarkGitHubIdentityEmailVerified(ctx, "gh_a", []string{"same@example.com"}); err != nil || !changed {
+		t.Fatalf("mark github verified: changed=%v err=%v", changed, err)
 	}
 	call := func(h http.Handler, method, acct, path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -90,6 +94,11 @@ func TestPlanRoutesSendSignInHashes(t *testing.T) {
 	a, b := strings.Split(got["POST /internal/plans/subscribe acct_a"], ","), strings.Split(got["GET /internal/plans/me acct_b"], ",")
 	if len(b) != 2 || a[0] == b[0] || a[1] != b[1] {
 		t.Fatalf("the shared address must give one shared hash: %v %v", a, b)
+	}
+	// An unverified legacy GitHub email must not produce the shared email hash.
+	call(h, http.MethodGet, "acct_unverified_gh", "/v1/plans/me", "")
+	if u := strings.Split(got["GET /internal/plans/me acct_unverified_gh"], ","); len(u) != 1 || u[0] == a[1] {
+		t.Fatalf("unverified github email must not hash email: %v (shared %q)", u, a[1])
 	}
 	if v := strings.Join(append(a, b...), ","); strings.Contains(v, "example") || strings.Contains(v, "gh_a") || strings.Contains(v, "spoof") {
 		t.Fatalf("header %q", v)

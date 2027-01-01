@@ -4410,6 +4410,11 @@ func (c Config) Validate() error {
 	if err := c.validatePassPlan(); err != nil {
 		return err
 	}
+	if v := strings.TrimSpace(c.Prepaid.Stripe.SubscriptionBanCardListID); v != "" {
+		if v == strings.TrimSpace(c.PassPlan.Radar.ActiveCardListID) || v == strings.TrimSpace(c.PassPlan.Radar.BannedCardListID) {
+			return fmt.Errorf("prepaid.stripe.subscription_ban_card_list_id must differ from pass_plan.radar list ids")
+		}
+	}
 	if err := c.validateFreeAccess(); err != nil {
 		return err
 	}

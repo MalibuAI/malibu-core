@@ -94,13 +94,14 @@ type AffiliateCommissionEntry struct {
 	MatureAtUTC       string `json:"mature_at_utc"`
 }
 
-// settleAffiliateCommissions reverses, settles new purchases, matures and
-// collects, in that order. It runs every few seconds, so each step is a bounded
+// settleAffiliateCommissions reverses, takes gifts back, settles new purchases,
+// matures and collects, in that order. It runs every few seconds, so each step is a bounded
 // batch in its own short transaction. A conversion in between is safe: it checks
 // returns and debts of its referrer itself.
 func (s *Store) settleAffiliateCommissions(ctx context.Context, cfg config.AffiliateConfig, now time.Time) (matured int64, err error) {
 	for _, step := range []func(conn *sql.Conn) error{
 		func(conn *sql.Conn) error { return reverseAffiliateCommissionsTx(ctx, conn, now) },
+		func(conn *sql.Conn) error { return returnBuyerGiftsTx(ctx, conn, now) },
 		func(conn *sql.Conn) error { return runAffiliateQueueTx(ctx, conn, cfg, now) },
 		func(conn *sql.Conn) error {
 			res, err := conn.ExecContext(ctx, affiliateMatureSQL, now.Format(unlimTSFmt), affiliateBatchRows)

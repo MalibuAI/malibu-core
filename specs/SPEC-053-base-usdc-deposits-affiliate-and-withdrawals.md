@@ -194,6 +194,34 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   Returned payments are found in bounded batches too, so an affiliate's available
   commission MUST be checked again in the transaction that converts it.
   `new_terms_since_utc` MUST NOT be moved once it has passed.
+- An account on the limited-term program gets one buyer gift as non-withdrawable
+  credit: a share of its first top-up (`first_deposit_bonus_bps` by crypto,
+  `buyer_card_topup_bps` by card), up to `buyer_topup_bonus_cap_credits` (default
+  15,000,000). Older referrals keep `first_deposit_bonus_cap_credits`. An
+  Unlimited payment is no top-up and brings no gift. A top-up with a promo code
+  gets no gift, and only the first card top-up counts. An account that shares a
+  card, Alipay or WeChat Pay account, or verified wallet with one that already
+  got the gift MUST NOT get it. A sender that several people can share (deposits
+  to a personal address), or a payment that names no payer, brings at most 5
+  gifts in 30 days to the buyers of one affiliate. Like card fingerprints, the
+  Alipay and WeChat Pay account references behind this check stay when an account
+  is closed.
+- A promo code without a partner MUST NOT add, replace or block an affiliate
+  attribution. Commission on a discounted Unlimited fee is a share of the amount
+  paid.
+- When the top-up behind a gift is refunded or disputed, its unused credit is
+  removed. Used credit is charged to the paid balance, then owed, once the refund
+  or lost dispute is final. A won dispute gives the gift back. A blocked referral
+  loses its unused gift credit, and used credit is still charged if the top-up is
+  returned.
+- A top-up whose card or wallet is not known yet is tried again for 7 days and
+  then brings no gift.
+- `GET /v1/affiliate/gifts` tells a buyer what it got and can still get: `gift`
+  (`credits`, `taken_credits`, `used_credits`, `granted_at_utc`) and `offer`
+  (`max_credits`, optional `crypto_bps` and `card_bps`), each null when there is
+  none. When the program is off, the endpoint still returns `200` with an existing
+  `gift` and no `offer`. It MUST NOT offer a gift or rate the next top-up would not
+  bring.
 
 ### SPEC-053-R004 - Account payout wallet binding (EIP-712)
 

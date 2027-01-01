@@ -21,6 +21,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 const (
@@ -85,6 +86,8 @@ type StripeStore interface {
 	EndUnresolvedAutoRecharge(ctx context.Context, accountID, attemptID string, unpaid bool, retryAfter time.Duration, now time.Time) error
 	PendingStripeCardLookups(ctx context.Context, limit int, now time.Time) ([]billing.StripeCardLookup, error)
 	FinishStripeCardLookup(ctx context.Context, paymentIntentID, fingerprint string, final bool, now time.Time) error
+	AffiliateConfig() config.AffiliateConfig
+	RecordStripePayerWallet(ctx context.Context, paymentIntentID, walletKey string, now time.Time) error
 	CompleteAutoRechargeAttempt(ctx context.Context, accountID, attemptID string, succeeded, hardDecline, advanceSeq bool, errCode string, rechargedCredits int64, now time.Time) error
 }
 
@@ -794,13 +797,31 @@ func (s *Service) reconcileCardLookups(ctx context.Context, ss StripeStore) {
 		if ctx.Err() != nil {
 			return
 		}
+		walletLookup := false
+		if err == nil && fingerprint == "" && strings.TrimSpace(ss.AffiliateConfig().NewTermsSinceUTC) != "" {
+			// Paid without a card: note the Alipay or WeChat Pay account instead.
+			walletLookup = true
+			var wallet string
+			if wallet, err = s.stripeClient.RetrievePayerWallet(callCtx, p.PaymentIntentID); err == nil && wallet != "" {
+				err = ss.RecordStripePayerWallet(ctx, p.PaymentIntentID, wallet, s.now().UTC())
+			}
+			if ctx.Err() != nil {
+				return
+			}
+		}
 		// A payment method that answers without a card fingerprint has none.
 		if fErr := ss.FinishStripeCardLookup(ctx, p.PaymentIntentID, fingerprint, err == nil || isPermanentStripeError(err), s.now().UTC()); fErr != nil {
 			s.cfg.Logger.Warn().Err(fErr).Str("payment_intent_id", p.PaymentIntentID).Msg("stripe card lookup not recorded")
 		} else if fingerprint != "" {
 			s.noteDisputedCard(ctx, ss, p.AccountID, p.PaymentIntentID)
+		} else if walletLookup && err != nil && isPermanentStripeError(err) {
+			s.cfg.Logger.Warn().Err(err).Str("payment_intent_id", p.PaymentIntentID).Msg("stripe payer wallet lookup failed permanently; the payment keeps no payer wallet")
 		} else if err != nil && !isPermanentStripeError(err) && p.Tries+1 >= billing.StripeCardLookupMaxTries {
-			s.cfg.Logger.Warn().Err(err).Str("payment_intent_id", p.PaymentIntentID).Int("tries", p.Tries+1).Msg("stripe card lookup given up; the payment keeps no card")
+			msg := "stripe card lookup given up; the payment keeps no card"
+			if walletLookup {
+				msg = "stripe payer wallet lookup given up; the payment keeps no payer wallet"
+			}
+			s.cfg.Logger.Warn().Err(err).Str("payment_intent_id", p.PaymentIntentID).Int("tries", p.Tries+1).Msg(msg)
 		}
 		if callCtx.Err() != nil {
 			return

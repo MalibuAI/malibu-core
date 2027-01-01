@@ -282,6 +282,7 @@ type AffiliateDashboard struct {
 	NewTermsMonths   int                        `json:"new_terms_months"`
 	CardHoldDays     int                        `json:"card_hold_days"`
 	CommissionLedger []AffiliateCommissionEntry `json:"commission_ledger"`
+	BuyerGifts       BuyerGiftSummary           `json:"buyer_gifts"`
 }
 
 // AccountPayoutWallet stores an account's verified EIP-712 Base USDC destination.
@@ -340,7 +341,7 @@ func (s *Store) AffiliateConfig() config.AffiliateConfig {
 }
 
 func (s *Store) ensureAffiliateTables(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, affiliateSchema+affiliateCommissionSchema+affiliateQueueSchema); err != nil {
+	if _, err := s.db.ExecContext(ctx, affiliateSchema+affiliateCommissionSchema+affiliateQueueSchema+affiliateBuyerGiftSchema); err != nil {
 		return fmt.Errorf("affiliate schema: %w", err)
 	}
 	return nil
@@ -679,7 +680,9 @@ SELECT DISTINCT lower(payer) FROM prepaid_payments
 UNION
 SELECT DISTINCT lower(wallet_address) FROM account_payout_wallets WHERE account_id = ?
 UNION
-SELECT DISTINCT wallet_key FROM account_wallet_links WHERE account_id = ?`, accountID, accountID, accountID)
+SELECT DISTINCT wallet_key FROM account_wallet_links WHERE account_id = ?
+UNION
+SELECT wallet_key FROM account_payer_wallets WHERE account_id = ?`, accountID, accountID, accountID, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("affiliate: query account wallets: %w", err)
 	}
@@ -1118,16 +1121,16 @@ UPDATE affiliate_profiles
 	return prof, err
 }
 
-func previewReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64) (bonus int64, hasEligibleAttr bool, err error) {
-	if !cfg.Enabled || cfg.FirstDepositBonusBps <= 0 || cfg.FirstDepositBonusCap <= 0 || depositCredits <= 0 {
+func previewReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64, now time.Time) (bonus int64, hasEligibleAttr bool, err error) {
+	if !cfg.Enabled || cfg.FirstDepositBonusBps <= 0 || depositCredits <= 0 {
 		return 0, false, nil
 	}
-	var referrerID, blockedReason string
+	var referrerID, blockedReason, attributedAt string
 	var granted int
 	err = conn.QueryRowContext(ctx, `
-SELECT referrer_account_id, blocked_reason, first_deposit_bonus_granted
+SELECT referrer_account_id, blocked_reason, attributed_at_utc, first_deposit_bonus_granted
   FROM affiliate_attributions
- WHERE referred_account_id = ?`, accountID).Scan(&referrerID, &blockedReason, &granted)
+ WHERE referred_account_id = ?`, accountID).Scan(&referrerID, &blockedReason, &attributedAt, &granted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -1175,9 +1178,18 @@ SELECT EXISTS(
 	}
 
 	bonus = mulDivInt64(depositCredits, cfg.FirstDepositBonusBps, 10_000)
-	if bonus > cfg.FirstDepositBonusCap {
-		bonus = cfg.FirstDepositBonusCap
+	limit := cfg.FirstDepositBonusCap
+	newTerms, _, err := affiliateNewTermsTx(ctx, conn, cfg, referrerID, accountID, attributedAt, now.UTC())
+	if err != nil {
+		return 0, false, err
 	}
+	if newTerms {
+		if payer, err := buyerGiftPayerQ(ctx, conn, accountID, referrerID, now); err != nil || payer.refused {
+			return 0, false, err
+		}
+		limit = cfg.BuyerTopupBonusCap
+	}
+	bonus = min(bonus, limit)
 	if bonus <= 0 {
 		return 0, false, nil
 	}
@@ -1190,12 +1202,12 @@ func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, 
 	} else if isReseller {
 		return 0, nil
 	}
-	bonus, eligible, err := previewReferralFirstDepositBonusTx(ctx, conn, cfg, accountID, payer, depositCredits)
+	bonus, eligible, err := previewReferralFirstDepositBonusTx(ctx, conn, cfg, accountID, payer, depositCredits, now)
 	if err != nil || !eligible || bonus <= 0 {
 		return 0, err
 	}
-	var code string
-	if err := conn.QueryRowContext(ctx, `SELECT referral_code FROM affiliate_attributions WHERE referred_account_id = ?`, accountID).Scan(&code); err != nil {
+	var code, referrerID, attributedAt string
+	if err := conn.QueryRowContext(ctx, `SELECT referral_code, referrer_account_id, attributed_at_utc FROM affiliate_attributions WHERE referred_account_id = ?`, accountID).Scan(&code, &referrerID, &attributedAt); err != nil {
 		return 0, fmt.Errorf("affiliate: deposit bonus code lookup: %w", err)
 	}
 	metaBytes, _ := json.Marshal(map[string]any{
@@ -1210,6 +1222,17 @@ func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, 
 		if _, err := conn.ExecContext(ctx, `UPDATE affiliate_attributions SET first_deposit_bonus_granted = 1 WHERE referred_account_id = ?`, accountID); err != nil {
 			return 0, fmt.Errorf("affiliate: mark deposit bonus granted: %w", err)
 		}
+		if newTerms, _, err := affiliateNewTermsTx(ctx, conn, cfg, referrerID, accountID, attributedAt, now.UTC()); err != nil {
+			return 0, err
+		} else if newTerms {
+			payer, err := buyerGiftPayerQ(ctx, conn, accountID, referrerID, now)
+			if err != nil {
+				return 0, err
+			}
+			if err := insertBuyerGiftTx(ctx, conn, accountID, bonus, cfg.FirstDepositBonusBps, "", payer.sharedRef, now); err != nil {
+				return 0, err
+			}
+		}
 		return bonus, nil
 	}
 	return 0, nil
@@ -1218,8 +1241,9 @@ func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, 
 func blockAttributionTx(ctx context.Context, conn *sql.Conn, referredAccountID, reason string) error {
 	res, err := conn.ExecContext(ctx, `
 UPDATE affiliate_attributions
-   SET blocked_reason = ?
- WHERE referred_account_id = ? AND blocked_reason = ''`, reason, referredAccountID)
+   SET blocked_reason = ?1
+ WHERE referred_account_id = ?2
+   AND (blocked_reason = '' OR (blocked_reason = ?3 AND ?1 <> ?3))`, reason, referredAccountID, affiliateBlockedReferrerClosed)
 	if err != nil {
 		return fmt.Errorf("affiliate: block attribution: %w", err)
 	}
@@ -1243,9 +1267,10 @@ UPDATE affiliate_ledger
 		return fmt.Errorf("affiliate: clamp partially settled ledger: %w", err)
 	}
 	if newlyBlocked > 0 {
-		var grantedBonus int64
+		var grantedBonus, clawback int64
 		bonusErr := conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT amount_credits FROM promo_credit_events WHERE account_id = ? AND idempotency_key = ?), 0)`,
+SELECT MAX(COALESCE((SELECT amount_credits FROM promo_credit_events WHERE account_id = ?1 AND idempotency_key = ?2), 0)
+         - COALESCE((SELECT taken_credits + collected_credits FROM affiliate_buyer_gifts WHERE account_id = ?1), 0), 0)`,
 			referredAccountID, "ref_first_deposit:"+referredAccountID).Scan(&grantedBonus)
 		if bonusErr != nil {
 			return fmt.Errorf("affiliate: lookup referral deposit bonus: %w", bonusErr)
@@ -1255,7 +1280,7 @@ SELECT COALESCE((SELECT amount_credits FROM promo_credit_events WHERE account_id
 			if balErr != nil {
 				return balErr
 			}
-			clawback := min(grantedBonus, bal.Available())
+			clawback = min(grantedBonus, bal.Available())
 			if clawback > 0 {
 				if _, err := conn.ExecContext(ctx, `
 UPDATE promo_credit_balances
@@ -1266,6 +1291,9 @@ UPDATE promo_credit_balances
 					return fmt.Errorf("affiliate: clawback unspent referral bonus: %w", err)
 				}
 			}
+		}
+		if err := blockBuyerGiftTx(ctx, conn, referredAccountID, clawback); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1739,7 +1767,7 @@ SELECT account_id, code, is_vanity, created_at_utc, updated_at_utc
 	return prof, true, nil
 }
 
-func loadAffiliateDashboard(ctx context.Context, q allowanceDB, cfg config.AffiliateConfig, prof AffiliateProfile, accountID string, limit int) (AffiliateDashboard, error) {
+func loadAffiliateDashboard(ctx context.Context, q allowanceDB, cfg config.AffiliateConfig, prof AffiliateProfile, accountID string, limit int, now time.Time) (AffiliateDashboard, error) {
 	paying, err := activePayingReferralsTx(ctx, q, cfg, accountID)
 	if err != nil {
 		return AffiliateDashboard{}, err
@@ -1835,6 +1863,11 @@ SELECT id, commission_credits, promo_credits_granted, created_at_utc
 	available += unlimited.available
 	lifetime += unlimited.earned
 
+	gifts, err := loadBuyerGiftSummary(ctx, q, cfg, accountID, now)
+	if err != nil {
+		return AffiliateDashboard{}, err
+	}
+
 	shareBase := strings.TrimRight(cfg.PublicBaseURL, "/")
 	convertPreview := available + mulDivInt64(available, cfg.CreditConversionBonusBps, 10_000)
 	return AffiliateDashboard{
@@ -1871,6 +1904,7 @@ SELECT id, commission_credits, promo_credits_granted, created_at_utc
 		NewTermsMonths:           cfg.NewTermsMonths,
 		CardHoldDays:             cfg.CardHoldDays,
 		CommissionLedger:         unlimited.entries,
+		BuyerGifts:               gifts,
 		Conversions:              conversions,
 	}, nil
 }
@@ -1891,7 +1925,7 @@ func (s *Store) GetAffiliateDashboard(ctx context.Context, accountID string, git
 	}
 
 	if prof, found, err := loadAffiliateProfile(ctx, s.db, accountID); err == nil && found && accountGitHubMatches(ctx, s.db, accountID, githubUserID) {
-		return loadAffiliateDashboard(ctx, s.db, cfg, prof, accountID, limit)
+		return loadAffiliateDashboard(ctx, s.db, cfg, prof, accountID, limit, utcNow(now))
 	}
 
 	var out AffiliateDashboard
@@ -1903,7 +1937,7 @@ func (s *Store) GetAffiliateDashboard(ctx context.Context, accountID string, git
 		if err != nil {
 			return err
 		}
-		out, err = loadAffiliateDashboard(ctx, conn, cfg, prof, accountID, limit)
+		out, err = loadAffiliateDashboard(ctx, conn, cfg, prof, accountID, limit, utcNow(now))
 		return err
 	})
 	return out, err

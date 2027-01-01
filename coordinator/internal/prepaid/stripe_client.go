@@ -439,6 +439,33 @@ func (c *stripeAPIClient) CreateOffSessionPaymentIntent(ctx context.Context, r s
 	return resp, apiErr, err
 }
 
+// RetrievePayerWallet returns "alipay:<fingerprint>" or "wechat_pay:<fingerprint>"
+// of the account that paid a payment intent, or "" for any other payment.
+func (c *stripeAPIClient) RetrievePayerWallet(ctx context.Context, paymentIntentID string) (string, error) {
+	type wallet struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	var resp struct {
+		LatestCharge struct {
+			PaymentMethodDetails struct {
+				Alipay    wallet `json:"alipay"`
+				WeChatPay wallet `json:"wechat_pay"`
+			} `json:"payment_method_details"`
+		} `json:"latest_charge"`
+	}
+	if _, err := c.doForm(ctx, http.MethodGet, "/v1/payment_intents/"+url.PathEscape(paymentIntentID)+"?expand[]=latest_charge", nil, "", &resp); err != nil {
+		return "", err
+	}
+	d := resp.LatestCharge.PaymentMethodDetails
+	if fp := strings.TrimSpace(d.Alipay.Fingerprint); fp != "" {
+		return "alipay:" + fp, nil
+	}
+	if fp := strings.TrimSpace(d.WeChatPay.Fingerprint); fp != "" {
+		return "wechat_pay:" + fp, nil
+	}
+	return "", nil
+}
+
 func (c *stripeAPIClient) RetrievePaymentMethodCard(ctx context.Context, pmID string) (brand, last4, fingerprint string, err error) {
 	pmID = strings.TrimSpace(pmID)
 	if pmID == "" {

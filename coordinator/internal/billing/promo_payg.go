@@ -525,7 +525,7 @@ func settleCryptoDepositBonusesTx(
 	priorPurchase bool,
 	now time.Time,
 ) (int64, error) {
-	refBonus, hasRefAttr, err := previewReferralFirstDepositBonusTx(ctx, conn, affCfg, accountID, payer, depositCredits)
+	refBonus, hasRefAttr, err := previewReferralFirstDepositBonusTx(ctx, conn, affCfg, accountID, payer, depositCredits, now)
 	if err != nil {
 		return 0, err
 	}

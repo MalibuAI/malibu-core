@@ -157,6 +157,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handleDashboard(w, r, accountID, ghID)
 		case route == "claim-code" && r.Method == http.MethodPost:
 			h.handleClaimCode(w, r, accountID, ghID)
+		case route == "gifts" && r.Method == http.MethodGet:
+			gifts, err := h.deps.Store.BuyerGiftsFor(r.Context(), accountID, h.deps.Now())
+			if err != nil {
+				h.deps.Logger.Warn().Err(err).Msg("buyer gifts failed")
+				writeError(w, http.StatusServiceUnavailable, "server_error", "gifts_unavailable", "Gifts unavailable")
+				return
+			}
+			writeJSON(w, http.StatusOK, gifts)
 		case route == "convert-to-credit" && r.Method == http.MethodPost:
 			h.handleConvertToCredit(w, r, accountID)
 		case route == "program/me" && r.Method == http.MethodGet:
@@ -395,6 +403,7 @@ func (h *Handler) handleDashboard(w http.ResponseWriter, r *http.Request, accoun
 		"new_terms_months":             dash.NewTermsMonths,
 		"card_hold_days":               dash.CardHoldDays,
 		"commission_ledger":            dash.CommissionLedger,
+		"buyer_gifts":                  dash.BuyerGifts,
 		"conversions":                  dash.Conversions,
 	})
 }

@@ -324,3 +324,117 @@ func TestBuyerGiftSharedSolanaWallet(t *testing.T) {
 		}
 	}
 }
+
+func TestBuyerGiftReferrerClosedThenSelfReferral(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	apCard(t, s, "u1", "pi1", 100_000_000, now)
+	bgPromo(t, s, "u1", 5_000_000, uMn(now, 1))
+	mx(t, s, `UPDATE affiliate_attributions SET blocked_reason = ? WHERE referred_account_id = 'u1'`, affiliateBlockedReferrerClosed)
+	for _, a := range []string{"ref", "u1"} {
+		mx(t, s, `INSERT INTO account_google_links (account_id, google_user_id, updated_at_utc) VALUES (?, 'g1', 'x')`, a)
+	}
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", uDy(now, 1)), uDy(now, 1))
+	bgPromo(t, s, "u1", 0, uDy(now, 1))
+	var reason, status string
+	ok(t, s.db.QueryRowContext(ctx, `SELECT blocked_reason FROM affiliate_attributions WHERE referred_account_id = 'u1'`).Scan(&reason))
+	ok(t, s.db.QueryRowContext(ctx, `SELECT status FROM affiliate_buyer_gifts WHERE account_id = 'u1' AND kind = 'topup'`).Scan(&status))
+	if reason == affiliateBlockedReferrerClosed || status != "blocked" {
+		t.Fatalf("reason=%q status=%q", reason, status)
+	}
+	if g := bgSummary(t, s, "u1", uDy(now, 1)); len(g.Offers) != 0 {
+		t.Fatalf("offers %+v", g.Offers)
+	}
+}
+
+func TestBuyerGiftSharedPayerDustCannotBypassCap(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	for i := range buyerGiftSharedPayerLimit + 1 {
+		a := fmt.Sprintf("d%d", i)
+		auAttr(t, s, "ref", a, now)
+		ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			if _, err := conn.ExecContext(ctx, `INSERT INTO prepaid_payments (nonce, account_id, payer, pay_to, amount_credits, from_block, valid_before, status, created_at_utc) VALUES (?, ?, '0xfeed', 'x', 100000000, 0, 0, 'credited', ?)`,
+				fmt.Sprintf("tx:base_hd:main:%d", i), a, now.Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			// A lexicographically smaller dust deposit must not displace or bypass the cap.
+			if _, err := conn.ExecContext(ctx, `INSERT INTO prepaid_payments (nonce, account_id, payer, pay_to, amount_credits, from_block, valid_before, status, created_at_utc) VALUES (?, ?, ?, 'x', 1, 0, 0, 'credited', ?)`,
+				fmt.Sprintf("tx:base_hd:dust:%d", i), a, fmt.Sprintf("0x000%d", i), now.Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			got, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), a, "0xfeed", 100_000_000, now)
+			if want := i < buyerGiftSharedPayerLimit; (got > 0) != want {
+				t.Errorf("buyer %d got %d", i, got)
+			}
+			return err
+		}))
+	}
+}
+
+func TestBuyerGiftCollectUsedWithoutStripeCustomer(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	apCard(t, s, "u1", "pi1", 100_000_000, now)
+	bgPromo(t, s, "u1", 5_000_000, uMn(now, 1))
+	apSpendPromo(t, s, "u1", "r1", 5_000_000, uMn(now, 2))
+	mx(t, s, `DELETE FROM prepaid_stripe_customers WHERE account_id = 'u1'`)
+	ok(t, e2(s.ApplyStripeRefund(ctx, "ev1", "pi1", 100_000_000, uDy(now, 1))))
+	bgPromo(t, s, "u1", 5_000_000, uDy(now, 1))
+	var returned int64
+	var final bool
+	ok(t, s.db.QueryRowContext(ctx, `SELECT returned_credits, returned_final FROM affiliate_buyer_gifts WHERE account_id = 'u1' AND kind = 'topup'`).Scan(&returned, &final))
+	if returned != 0 || final {
+		t.Fatalf("missing customer row finalized return: returned=%d final=%v", returned, final)
+	}
+	ok(t, e2(s.BindStripeCustomer(ctx, "u1", "cus_u1", uDy(now, 2))))
+	bgPromo(t, s, "u1", 5_000_000, uDy(now, 2))
+	b, err := s.PrepaidBalanceFor(ctx, "u1")
+	ok(t, err)
+	if b.StripeClawbackOwed != 5_000_000 {
+		t.Fatalf("owed %d, want 5000000", b.StripeClawbackOwed)
+	}
+	ok(t, s.db.QueryRowContext(ctx, `SELECT returned_credits, returned_final FROM affiliate_buyer_gifts WHERE account_id = 'u1' AND kind = 'topup'`).Scan(&returned, &final))
+	if returned != 5_000_000 || !final {
+		t.Fatalf("after restore: returned=%d final=%v", returned, final)
+	}
+}
+
+func TestBuyerGiftLateCardOrWalletReclaimsDuplicate(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	auAttr(t, s, "ref", "u2", now)
+	// u1 receives top-up gift first using card fp_dup and Alipay wallet alipay:dup1.
+	mx(t, s, `INSERT INTO account_card_fingerprints (account_id, card_fingerprint, source, updated_at_utc) VALUES ('u1', 'fp_dup', 'test', ?)`, now.Format(unlimTSFmt))
+	seedAdditionalPrepaidDeposit(t, s, "u1", "n1", 100_000_000, now)
+	bgPromo(t, s, "u1", 10_000_000, uMn(now, 1))
+	// u2 has a pending card lookup, takes a crypto gift from a fresh wallet, and then resolves to fp_dup.
+	ok(t, e2(s.BindStripeCustomer(ctx, "u2", "cus_u2", now)))
+	ok(t, e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_u2", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_u2",
+		AccountID: "u2", StripeCustomerID: "cus_u2", AmountCredits: 9_000_000, PaymentMethodID: "pm_u2"}, uMn(now, 2))))
+	seedAdditionalPrepaidDeposit(t, s, "u2", "n2", 100_000_000, uMn(now, 2))
+	bgPromo(t, s, "u2", 10_000_000, uMn(now, 3))
+	ok(t, s.FinishStripeCardLookup(ctx, "pi_u2", "fp_dup", true, uMn(now, 4)))
+	bgPromo(t, s, "u2", 0, uMn(now, 5))
+	bgPromo(t, s, "u1", 10_000_000, uMn(now, 5))
+}
+
+func TestBuyerGiftRoomUnparseableStampFailsClosed(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	mx(t, s, `INSERT INTO affiliate_buyer_gifts (account_id, kind, credits, paid_at_utc, granted_at_utc, updated_at_utc) VALUES ('u1', 'unlimited', 5000000, 'not-a-timestamp', ?, ?)`, now.Format(unlimTSFmt), now.Format(unlimTSFmt))
+	room, _, open, err := buyerGiftRoomQ(ctx, s.db, s.AffiliateConfig(), "u1", buyerGiftTopup, now)
+	ok(t, err)
+	if open || room != 0 {
+		t.Fatalf("room=%d open=%v, want 0 false", room, open)
+	}
+}
+
+func TestBuyerGiftsDisabledStillReturnsHistory(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	apCard(t, s, "u1", "pi1", 100_000_000, now)
+	bgPromo(t, s, "u1", 5_000_000, uMn(now, 1))
+	cfg := s.AffiliateConfig()
+	cfg.Enabled = false
+	s.SetAffiliateConfig(cfg)
+	g, err := s.BuyerGiftsFor(ctx, "u1", uMn(now, 2))
+	ok(t, err)
+	if len(g.Gifts) != 1 || len(g.Offers) != 0 {
+		t.Fatalf("summary %+v", g)
+	}
+}

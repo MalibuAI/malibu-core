@@ -658,10 +658,15 @@ SELECT kind, CASE WHEN returned_final = 1 THEN credits - taken_credits - collect
 			sql: `
 SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ? AND card_fingerprint = ''
                AND ((card_lookup_method_id <> '' AND card_lookup_tries < ?) OR created_at_utc > ?))`, want: []string{"(account_id=?"}},
-		{name: "buyer gift shared payer", class: "periodic", src: "affiliate_buyer_gifts.go",
+		{name: "buyer gift payer reused earlier", src: "code", class: "periodic", sql: buyerGiftPayerReusedEarlierSQL, args: []any{"a", "[]", "topup", "2026-01-01T00:00:00Z"},
+			allowScan: []string{"mine", "others", "json_each"}},
+		{name: "buyer gift shared payers", src: "code", class: "periodic", sql: buyerGiftSharedPayersSQL, want: []string{"(account_id=?"}},
+		{name: "buyer gift list granted for dedupe", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
-SELECT COALESCE(MIN(lower(payer)), '') FROM prepaid_payments
- WHERE account_id = ? AND COALESCE(payer, '') <> '' AND (nonce LIKE 'tx:base_hd:%' OR nonce LIKE 'tx:tron_trc20:%')`, want: []string{"(account_id=?"}},
+SELECT kind, credits - taken_credits - collected_credits, granted_at_utc FROM affiliate_buyer_gifts WHERE account_id = ? AND status = 'granted'`, want: []string{"(account_id=?"}},
+		{name: "buyer gift block duplicate", class: "periodic", src: "affiliate_buyer_gifts.go",
+			sql: `
+UPDATE affiliate_buyer_gifts SET status = 'blocked', taken_credits = taken_credits + ?, updated_at_utc = ? WHERE account_id = ? AND kind = ?`, want: []string{"(account_id=? AND kind=?)"}},
 		{name: "buyer gifts of a shared payer", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
 SELECT COUNT(*) FROM affiliate_buyer_gifts g JOIN affiliate_attributions aa ON aa.referred_account_id = g.account_id

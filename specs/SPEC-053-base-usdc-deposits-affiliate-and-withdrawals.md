@@ -219,8 +219,16 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   used credit of a top-up gift is still charged if that top-up is returned.
 - A purchase whose card or wallet is not known yet is tried again for 7 days and
   then brings no gift.
-- `GET /v1/affiliate/gifts` tells a buyer which gifts it got and can still get.
-  It MUST NOT offer a gift or rate the next purchase would not bring.
+- `GET /v1/affiliate/gifts` tells a buyer which gifts it got and can still get:
+  `limit_credits` (shared cap), `gifts` (each with `kind`, `credits`,
+  `taken_credits`, `used_credits`, `granted_at_utc`), and `offers` (each with
+  `kind`, `max_credits`, optional `crypto_bps`/`card_bps`, and optional
+  `expires_at_utc`). `used_credits` is a standalone per-gift value (how much of
+  that gift is not covered by the current unused promo balance if its purchase
+  is refunded next) and is not additive across two active gifts. When the
+  program is off, the endpoint still returns `200` with existing `gifts` and an
+  empty `offers` list. It MUST NOT offer a gift or rate the next purchase would
+  not bring.
 
 ### SPEC-053-R004 - Account payout wallet binding (EIP-712)
 

@@ -1245,8 +1245,9 @@ func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, 
 func blockAttributionTx(ctx context.Context, conn *sql.Conn, referredAccountID, reason string) error {
 	res, err := conn.ExecContext(ctx, `
 UPDATE affiliate_attributions
-   SET blocked_reason = ?
- WHERE referred_account_id = ? AND blocked_reason = ''`, reason, referredAccountID)
+   SET blocked_reason = ?1
+ WHERE referred_account_id = ?2
+   AND (blocked_reason = '' OR (blocked_reason = ?3 AND ?1 <> ?3))`, reason, referredAccountID, affiliateBlockedReferrerClosed)
 	if err != nil {
 		return fmt.Errorf("affiliate: block attribution: %w", err)
 	}
@@ -1272,8 +1273,8 @@ UPDATE affiliate_ledger
 	if newlyBlocked > 0 {
 		var grantedBonus, clawback int64
 		bonusErr := conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT amount_credits FROM promo_credit_events WHERE account_id = ?1 AND idempotency_key = ?2), 0)
-     - COALESCE((SELECT taken_credits + collected_credits FROM affiliate_buyer_gifts WHERE account_id = ?1 AND kind = 'topup'), 0)
+SELECT MAX(COALESCE((SELECT amount_credits FROM promo_credit_events WHERE account_id = ?1 AND idempotency_key = ?2), 0)
+         - COALESCE((SELECT taken_credits + collected_credits FROM affiliate_buyer_gifts WHERE account_id = ?1 AND kind = 'topup'), 0), 0)
      + COALESCE((SELECT credits - taken_credits - collected_credits FROM affiliate_buyer_gifts WHERE account_id = ?1 AND kind = 'unlimited'), 0)`,
 			referredAccountID, "ref_first_deposit:"+referredAccountID).Scan(&grantedBonus)
 		if bonusErr != nil {

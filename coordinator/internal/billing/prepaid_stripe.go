@@ -679,8 +679,10 @@ UPDATE prepaid_stripe_auto_recharge
 			}
 		}
 
-		if err := enqueueTopupGiftTx(ctx, conn, s.AffiliateConfig(), in.AccountID, in.PaymentIntentID, now); err != nil {
-			return err
+		if in.UnlimitedSeats == 0 || res.UnlimitedRefusal != nil {
+			if err := enqueueTopupGiftTx(ctx, conn, s.AffiliateConfig(), in.AccountID, in.PaymentIntentID, now); err != nil {
+				return err
+			}
 		}
 
 		res.NetPaidCredits = netPaid

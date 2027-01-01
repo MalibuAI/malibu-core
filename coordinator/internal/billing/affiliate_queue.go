@@ -62,7 +62,7 @@ INSERT OR IGNORE INTO affiliate_queue (kind, ref, account_id, due_ms, first_due_
 SELECT 'commission', p.id, p.account_id, p.period_start_ms, p.period_start_ms` + affiliateChargesFrom
 	affiliateEnqueueGiftsSQL = `
 INSERT OR IGNORE INTO affiliate_queue (kind, ref, account_id, due_ms, first_due_ms)
-SELECT 'gift_unlimited', p.id, p.account_id, ` + affiliateDueMsSQL + `, ` + affiliateDueMsSQL + affiliateChargesFrom + ` AND instr(p.idempotency_key, ':seat:') = 0`
+SELECT 'gift_unlimited', p.id, p.account_id, ` + affiliateDueMsSQL + `, ` + affiliateDueMsSQL + affiliateChargesFrom + ` AND instr(p.idempotency_key, ':seat:') = 0 AND strftime('%s', p.created_at_utc) IS NOT NULL`
 	affiliateDueSQL = `SELECT id, kind, ref, first_due_ms FROM affiliate_queue WHERE due_ms <= ? ORDER BY due_ms, id LIMIT ?`
 )
 

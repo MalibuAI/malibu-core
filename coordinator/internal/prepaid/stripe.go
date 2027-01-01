@@ -797,8 +797,10 @@ func (s *Service) reconcileCardLookups(ctx context.Context, ss StripeStore) {
 		if ctx.Err() != nil {
 			return
 		}
+		walletLookup := false
 		if err == nil && fingerprint == "" && strings.TrimSpace(ss.AffiliateConfig().NewTermsSinceUTC) != "" {
 			// Paid without a card: note the Alipay or WeChat Pay account instead.
+			walletLookup = true
 			var wallet string
 			if wallet, err = s.stripeClient.RetrievePayerWallet(callCtx, p.PaymentIntentID); err == nil && wallet != "" {
 				err = ss.RecordStripePayerWallet(ctx, p.PaymentIntentID, wallet, s.now().UTC())
@@ -812,8 +814,14 @@ func (s *Service) reconcileCardLookups(ctx context.Context, ss StripeStore) {
 			s.cfg.Logger.Warn().Err(fErr).Str("payment_intent_id", p.PaymentIntentID).Msg("stripe card lookup not recorded")
 		} else if fingerprint != "" {
 			s.noteDisputedCard(ctx, ss, p.AccountID, p.PaymentIntentID)
+		} else if walletLookup && err != nil && isPermanentStripeError(err) {
+			s.cfg.Logger.Warn().Err(err).Str("payment_intent_id", p.PaymentIntentID).Msg("stripe payer wallet lookup failed permanently; the payment keeps no payer wallet")
 		} else if err != nil && !isPermanentStripeError(err) && p.Tries+1 >= billing.StripeCardLookupMaxTries {
-			s.cfg.Logger.Warn().Err(err).Str("payment_intent_id", p.PaymentIntentID).Int("tries", p.Tries+1).Msg("stripe card lookup given up; the payment keeps no card")
+			msg := "stripe card lookup given up; the payment keeps no card"
+			if walletLookup {
+				msg = "stripe payer wallet lookup given up; the payment keeps no payer wallet"
+			}
+			s.cfg.Logger.Warn().Err(err).Str("payment_intent_id", p.PaymentIntentID).Int("tries", p.Tries+1).Msg(msg)
 		}
 		if callCtx.Err() != nil {
 			return

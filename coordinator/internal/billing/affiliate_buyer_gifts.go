@@ -57,8 +57,9 @@ const (
 	buyerGiftTopup     = "topup"
 )
 
-// BuyerGift is one gift an account received. UsedCredits is the part already
-// spent: what a refund of its purchase must be reduced by.
+// BuyerGift is one gift an account received. UsedCredits is the standalone part
+// already spent (not covered by the current unused promo balance if this gift's
+// purchase is refunded next); it is not additive across two active gifts.
 type BuyerGift struct {
 	Kind         string `json:"kind"`
 	Credits      int64  `json:"credits"`
@@ -102,7 +103,12 @@ SELECT kind, CASE WHEN returned_final = 1 THEN credits - taken_credits - collect
 			return 0, time.Time{}, false, err
 		}
 		first, ok := parseStamp(paid)
-		if !ok || k == kind {
+		if !ok {
+			open = false
+			room = 0
+			continue
+		}
+		if k == kind {
 			open = false
 			continue
 		}
@@ -271,8 +277,7 @@ type buyerGiftPayer struct {
 	sharedRef string // set when the limit for shared payers applies
 }
 
-const buyerGiftPayerReusedSQL = `
-SELECT EXISTS(
+const buyerGiftPayerOthersCTE = `
     WITH mine(k) AS (SELECT value FROM json_each(?2)),
     others(account_id) AS (
         SELECT f.account_id FROM mine CROSS JOIN account_card_fingerprints f ON f.card_fingerprint = mine.k
@@ -281,9 +286,18 @@ SELECT EXISTS(
         UNION SELECT w.account_id FROM mine CROSS JOIN account_payout_wallets w ON lower(w.wallet_address) = mine.k
         UNION SELECT w.account_id FROM mine CROSS JOIN account_wallet_links w ON lower(w.wallet_key) = mine.k
         UNION SELECT pp.account_id FROM mine CROSS JOIN prepaid_payments pp ON lower(pp.payer) = mine.k
-               WHERE pp.nonce NOT LIKE 'tx:base_hd:%' AND pp.nonce NOT LIKE 'tx:tron_trc20:%')
+               WHERE pp.nonce NOT LIKE 'tx:base_hd:%' AND pp.nonce NOT LIKE 'tx:tron_trc20:%')`
+
+const buyerGiftPayerReusedSQL = `
+SELECT EXISTS(` + buyerGiftPayerOthersCTE + `
     SELECT 1 FROM others CROSS JOIN affiliate_buyer_gifts g ON g.account_id = others.account_id AND g.kind = ?3
      WHERE others.account_id <> ?1)`
+
+const buyerGiftPayerReusedEarlierSQL = `
+SELECT EXISTS(` + buyerGiftPayerOthersCTE + `
+    SELECT 1 FROM others CROSS JOIN affiliate_buyer_gifts g ON g.account_id = others.account_id AND g.kind = ?3
+     WHERE others.account_id <> ?1
+       AND (g.granted_at_utc < ?4 OR (g.granted_at_utc = ?4 AND g.account_id < ?1)))`
 
 // buyerGiftUnnamedPayerSQL reports whether a payment of the account names nobody.
 // A wallet that is only linked to the account paid for nothing, so it does not
@@ -294,18 +308,21 @@ SELECT NOT EXISTS (SELECT 1 FROM account_payer_wallets WHERE account_id = ?1)
         OR (NOT ?2 AND NOT EXISTS (SELECT 1 FROM prepaid_payments
                                     WHERE account_id = ?1 AND COALESCE(payer, '') <> '' AND lower(payer) <> 'stripe' AND status = 'credited')))`
 
-// buyerGiftPayerQ checks who paid. A card, Alipay or WeChat Pay account or wallet
-// brings each gift to one account only. The sender of a deposit to a personal
-// address can be an exchange that many buyers use, so those are only limited.
-func buyerGiftPayerQ(ctx context.Context, q allowanceDB, accountID, referrerID, kind string, now time.Time) (buyerGiftPayer, error) {
-	var out buyerGiftPayer
+const buyerGiftSharedPayersSQL = `
+SELECT lower(payer) FROM prepaid_payments
+ WHERE account_id = ? AND COALESCE(payer, '') <> '' AND status = 'credited'
+   AND (nonce LIKE 'tx:base_hd:%' OR nonce LIKE 'tx:tron_trc20:%')
+ GROUP BY lower(payer)
+ ORDER BY SUM(amount_credits) DESC, lower(payer)`
+
+func buyerGiftPayerKeysQ(ctx context.Context, q allowanceDB, accountID string) (string, bool, error) {
 	known, err := accountCardFingerprintsTx(ctx, q, accountID)
 	if err != nil {
-		return out, err
+		return "", false, err
 	}
 	wallets, err := accountVerifiedWalletsTx(ctx, q, accountID)
 	if err != nil {
-		return out, err
+		return "", false, err
 	}
 	keys := make([]string, 0, len(known)+len(wallets))
 	for k := range known {
@@ -316,9 +333,21 @@ func buyerGiftPayerQ(ctx context.Context, q allowanceDB, accountID, referrerID, 
 	}
 	list, err := json.Marshal(keys)
 	if err != nil {
+		return "", false, err
+	}
+	return string(list), len(known) > 0, nil
+}
+
+// buyerGiftPayerQ checks who paid. A card, Alipay or WeChat Pay account or wallet
+// brings each gift to one account only. The sender of a deposit to a personal
+// address can be an exchange that many buyers use, so those are only limited.
+func buyerGiftPayerQ(ctx context.Context, q allowanceDB, accountID, referrerID, kind string, now time.Time) (buyerGiftPayer, error) {
+	var out buyerGiftPayer
+	list, hasCard, err := buyerGiftPayerKeysQ(ctx, q, accountID)
+	if err != nil {
 		return out, err
 	}
-	if out.refused, err = hasRow(ctx, q, "buyer gift payer", buyerGiftPayerReusedSQL, accountID, string(list), kind); err != nil || out.refused {
+	if out.refused, err = hasRow(ctx, q, "buyer gift payer", buyerGiftPayerReusedSQL, accountID, list, kind); err != nil || out.refused {
 		return out, err
 	}
 	if out.unknown, err = hasRow(ctx, q, "buyer gift payer lookup", `
@@ -329,30 +358,117 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ? AND car
 	}
 	// The limit below also holds while a payer is unknown: a crypto top-up gets its
 	// gift at once and does not wait for the card of another payment.
-	var shared string
-	if err := q.QueryRowContext(ctx, `
-SELECT COALESCE(MIN(lower(payer)), '') FROM prepaid_payments
- WHERE account_id = ? AND COALESCE(payer, '') <> '' AND (nonce LIKE 'tx:base_hd:%' OR nonce LIKE 'tx:tron_trc20:%')`, accountID).Scan(&shared); err != nil {
+	rows, err := q.QueryContext(ctx, buyerGiftSharedPayersSQL, accountID)
+	if err != nil {
 		return out, fmt.Errorf("buyer gift: shared payer: %w", err)
 	}
-	if shared != "" {
-		out.sharedRef = "shared:" + shared
-	} else if unnamed, err := hasRow(ctx, q, "buyer gift unnamed payer", buyerGiftUnnamedPayerSQL, accountID, len(known) > 0); err != nil {
-		return out, err
-	} else if unnamed {
-		out.sharedRef = buyerGiftUnknownPayer
-	} else {
-		return out, nil
+	var sharedRefs []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			_ = rows.Close()
+			return out, fmt.Errorf("buyer gift: scan shared payer: %w", err)
+		}
+		if p != "" {
+			sharedRefs = append(sharedRefs, "shared:"+p)
+		}
 	}
-	var n int
-	if err := q.QueryRowContext(ctx, `
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return out, fmt.Errorf("buyer gift: iterate shared payer: %w", err)
+	}
+	if len(sharedRefs) == 0 {
+		unnamed, err := hasRow(ctx, q, "buyer gift unnamed payer", buyerGiftUnnamedPayerSQL, accountID, hasCard)
+		if err != nil {
+			return out, err
+		}
+		if !unnamed {
+			return out, nil
+		}
+		sharedRefs = []string{buyerGiftUnknownPayer}
+	}
+	since := now.UTC().AddDate(0, 0, -buyerGiftSharedPayerDays).Format(affiliateSinceLayout)
+	bestCount := -1
+	for _, ref := range sharedRefs {
+		var n int
+		if err := q.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM affiliate_buyer_gifts g JOIN affiliate_attributions aa ON aa.referred_account_id = g.account_id
  WHERE g.payer_ref = ?1 AND g.payer_ref <> '' AND g.granted_at_utc >= ?2 AND g.kind = ?3 AND aa.referrer_account_id = ?4 AND g.account_id <> ?5`,
-		out.sharedRef, now.UTC().AddDate(0, 0, -buyerGiftSharedPayerDays).Format(affiliateSinceLayout), kind, referrerID, accountID).Scan(&n); err != nil {
-		return out, fmt.Errorf("buyer gift: count shared payer: %w", err)
+			ref, since, kind, referrerID, accountID).Scan(&n); err != nil {
+			return out, fmt.Errorf("buyer gift: count shared payer: %w", err)
+		}
+		if n >= buyerGiftSharedPayerLimit {
+			out.sharedRef = ref
+			out.refused = true
+			return out, nil
+		}
+		if n > bestCount {
+			bestCount = n
+			out.sharedRef = ref
+		}
 	}
-	out.refused = n >= buyerGiftSharedPayerLimit
 	return out, nil
+}
+
+// reclaimDuplicateBuyerGiftsTx removes unused credit from a gift when a late
+// card or payer-wallet lookup reveals another account got the same gift earlier
+// with that payer.
+func reclaimDuplicateBuyerGiftsTx(ctx context.Context, conn *sql.Conn, accountID string, now time.Time) error {
+	rows, err := conn.QueryContext(ctx, `
+SELECT kind, credits - taken_credits - collected_credits, granted_at_utc FROM affiliate_buyer_gifts WHERE account_id = ? AND status = 'granted'`, accountID)
+	if err != nil {
+		return fmt.Errorf("buyer gift: list granted for dedupe: %w", err)
+	}
+	type gift struct {
+		kind, granted string
+		kept          int64
+	}
+	var gifts []gift
+	for rows.Next() {
+		var g gift
+		if err := rows.Scan(&g.kind, &g.kept, &g.granted); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		gifts = append(gifts, g)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return fmt.Errorf("buyer gift: iterate granted for dedupe: %w", err)
+	}
+	if len(gifts) == 0 {
+		return nil
+	}
+	list, _, err := buyerGiftPayerKeysQ(ctx, conn, accountID)
+	if err != nil {
+		return err
+	}
+	stamp := now.UTC().Format(unlimTSFmt)
+	for _, g := range gifts {
+		reused, err := hasRow(ctx, conn, "buyer gift payer reused earlier", buyerGiftPayerReusedEarlierSQL, accountID, list, g.kind, g.granted)
+		if err != nil {
+			return err
+		}
+		if !reused {
+			continue
+		}
+		take := int64(0)
+		if g.kept > 0 {
+			bal, err := promoBalance(ctx, conn, accountID)
+			if err != nil {
+				return err
+			}
+			take = min(g.kept, bal.Available())
+			if take > 0 {
+				if _, err := conn.ExecContext(ctx, `UPDATE promo_credit_balances SET granted_credits = granted_credits - ? WHERE account_id = ?`, take, accountID); err != nil {
+					return fmt.Errorf("buyer gift: reclaim duplicate promo: %w", err)
+				}
+			}
+		}
+		if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_buyer_gifts SET status = 'blocked', taken_credits = taken_credits + ?, updated_at_utc = ? WHERE account_id = ? AND kind = ?`, take, stamp, accountID, g.kind); err != nil {
+			return fmt.Errorf("buyer gift: block duplicate: %w", err)
+		}
+	}
+	return nil
 }
 
 // RecordStripePayerWallet notes the Alipay or WeChat Pay account behind a payment.
@@ -374,7 +490,10 @@ INSERT OR IGNORE INTO account_payer_wallets (account_id, wallet_key, updated_at_
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
 		}
-		return reconcileAccountSelfReferralsTx(ctx, conn, accountID)
+		if err := reconcileAccountSelfReferralsTx(ctx, conn, accountID); err != nil {
+			return err
+		}
+		return reclaimDuplicateBuyerGiftsTx(ctx, conn, accountID, now)
 	})
 }
 
@@ -386,7 +505,7 @@ SELECT g.rowid, g.account_id, g.kind, g.status = 'blocked', g.credits, g.rate_bp
        EXISTS (SELECT 1 FROM prepaid_stripe_disputes d WHERE d.account_id = g.account_id AND g.payment_intent_id <> '' AND d.payment_intent_id = g.payment_intent_id AND d.status = 'lost')
   FROM affiliate_buyer_gifts g
   LEFT JOIN plan_fee_charges p ON p.id = g.charge_id
-  LEFT JOIN prepaid_stripe_payments pay ON pay.payment_intent_id = g.payment_intent_id
+  LEFT JOIN prepaid_stripe_payments pay ON g.payment_intent_id <> '' AND pay.payment_intent_id = g.payment_intent_id
  WHERE g.rowid > ?
  ORDER BY g.rowid LIMIT ?`
 
@@ -445,6 +564,7 @@ func returnBuyerGiftsTx(ctx context.Context, conn *sql.Conn, now time.Time) erro
 	}
 	for _, c := range changes {
 		promoDelta := int64(0)
+		recordedTarget, recordedFinal := c.target, c.final
 		if have := c.taken + c.collected; have > c.target {
 			if !c.blocked {
 				promoDelta = min(c.taken, have-c.target)
@@ -462,11 +582,14 @@ func returnBuyerGiftsTx(ctx context.Context, conn *sql.Conn, now time.Time) erro
 			promoDelta = -take
 			c.taken += take
 			if used := due - take; used > 0 && c.final && c.kind == buyerGiftTopup {
-				got, err := collectUsedGiftTx(ctx, conn, c.account, used, now)
+				got, settled, err := collectUsedGiftTx(ctx, conn, c.account, used, now)
 				if err != nil {
 					return err
 				}
 				c.collected += got
+				if !settled {
+					recordedTarget, recordedFinal = c.taken+c.collected, false
+				}
 			}
 		}
 		if promoDelta != 0 {
@@ -477,7 +600,7 @@ func returnBuyerGiftsTx(ctx context.Context, conn *sql.Conn, now time.Time) erro
 		if _, err := conn.ExecContext(ctx, `
 UPDATE affiliate_buyer_gifts
    SET taken_credits = ?, collected_credits = ?, returned_credits = ?, returned_final = ?, updated_at_utc = ?
- WHERE account_id = ? AND kind = ?`, c.taken, c.collected, c.target, c.final, now.UTC().Format(unlimTSFmt), c.account, c.kind); err != nil {
+ WHERE account_id = ? AND kind = ?`, c.taken, c.collected, recordedTarget, recordedFinal, now.UTC().Format(unlimTSFmt), c.account, c.kind); err != nil {
 			return fmt.Errorf("buyer gift: record return: %w", err)
 		}
 	}
@@ -508,45 +631,45 @@ UPDATE affiliate_buyer_gifts SET status = 'blocked', taken_credits = taken_credi
 }
 
 // collectUsedGiftTx charges used gift credit to the paid balance and records the
-// rest as owed, and returns the amount it could book.
-func collectUsedGiftTx(ctx context.Context, conn *sql.Conn, accountID string, used int64, now time.Time) (int64, error) {
+// rest as owed. settled is false when owed could not be booked because the
+// Stripe customer row is missing, so the caller retries instead of forgiving it.
+func collectUsedGiftTx(ctx context.Context, conn *sql.Conn, accountID string, used int64, now time.Time) (int64, bool, error) {
 	bal, err := prepaidBalance(ctx, conn, accountID)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	paid := min(used, bal.RawUSDCAvailable())
 	if paid > 0 {
 		if _, err := conn.ExecContext(ctx, `UPDATE prepaid_balances SET paid_credits = paid_credits - ? WHERE account_id = ?`, paid, accountID); err != nil {
-			return 0, fmt.Errorf("buyer gift: charge paid balance: %w", err)
+			return 0, false, fmt.Errorf("buyer gift: charge paid balance: %w", err)
 		}
 	}
 	owed := used - paid
 	if owed <= 0 {
-		return paid, nil
+		return paid, true, nil
 	}
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	res, err := conn.ExecContext(ctx, `
 UPDATE prepaid_stripe_customers SET clawback_owed_credits = clawback_owed_credits + ?, updated_at_utc = ? WHERE account_id = ?`, owed, stamp, accountID)
 	if err != nil {
-		return 0, fmt.Errorf("buyer gift: record owed: %w", err)
+		return 0, false, fmt.Errorf("buyer gift: record owed: %w", err)
 	}
-	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return paid, err
+	if n, err := res.RowsAffected(); err != nil {
+		return 0, false, err
+	} else if n == 0 {
+		return paid, false, nil
 	}
 	if _, err := conn.ExecContext(ctx, `
 UPDATE prepaid_stripe_auto_recharge SET enabled = 0, last_error_code = 'promo_clawback', updated_at_utc = ? WHERE account_id = ?`, stamp, accountID); err != nil {
-		return 0, fmt.Errorf("buyer gift: disable auto-recharge: %w", err)
+		return 0, false, fmt.Errorf("buyer gift: disable auto-recharge: %w", err)
 	}
-	return used, nil
+	return used, true, nil
 }
 
 // BuyerGiftsFor returns the gifts an account got and can still get.
 func (s *Store) BuyerGiftsFor(ctx context.Context, accountID string, now time.Time) (BuyerGiftSummary, error) {
 	if accountID = strings.TrimSpace(accountID); accountID == "" {
 		return BuyerGiftSummary{}, ErrPrepaidInvalid
-	}
-	if err := s.ensureAffiliateTables(ctx); err != nil {
-		return BuyerGiftSummary{}, err
 	}
 	return loadBuyerGiftSummary(ctx, s.db, s.AffiliateConfig(), accountID, utcNow(now))
 }

@@ -2,6 +2,7 @@ package journal
 
 import (
 	"errors"
+	"os"
 	"slices"
 	"sort"
 	"testing"
@@ -134,13 +135,24 @@ func TestAdopterSealsAFullJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := Record{AccountID: "a", RequestID: "r", Effect: EffectSettle, TotalTokens: 3}
-	if err := j.WriteEffect(rec); err != nil {
-		t.Fatal(err)
+	for _, id := range []string{"r", "r2", "r3"} {
+		r := rec
+		r.RequestID = id
+		if err := j.WriteEffect(r); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
-	a, err := Open(Options{Dir: dir, Fsync: true, Adopter: true, MaxTotalBytes: 1})
+	full := int64(0)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && !e.IsDir() {
+			full += info.Size()
+		}
+	}
+	a, err := Open(Options{Dir: dir, Fsync: true, Adopter: true, MaxTotalBytes: full})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +167,42 @@ func TestAdopterSealsAFullJournal(t *testing.T) {
 		t.Fatalf("adopter quarantine on a full journal: %v", err)
 	}
 	res, err := a.Scan()
-	if err != nil || len(res.Unsealed) != 0 {
-		t.Fatalf("unsealed %d err %v after the adopter seal", len(res.Unsealed), err)
+	if err != nil || len(res.Unsealed) != 1 || res.Quarantined != 1 {
+		t.Fatalf("unsealed %d quarantined %d err %v after the adopter seal and quarantine", len(res.Unsealed), res.Quarantined, err)
+	}
+}
+
+// The adopter headroom is bounded: repeated seals past a second cap are
+// refused.
+func TestAdopterSealHeadroomIsBounded(t *testing.T) {
+	dir := t.TempDir()
+	j, err := Open(Options{Dir: dir, Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := Record{AccountID: "a", RequestID: "r", Effect: EffectSettle, TotalTokens: 3}
+	if err := j.WriteEffect(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := Open(Options{Dir: dir, Fsync: false, Adopter: true, MaxTotalBytes: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	var refused error
+	for i := 0; i < 200 && refused == nil; i++ {
+		refused = a.WriteSeal(rec.Key(), SealSettled)
+	}
+	if !errors.Is(refused, ErrFull) {
+		t.Fatalf("repeated adopter seals never refused: %v", refused)
+	}
+	a.mu.Lock()
+	n := a.totalBytes
+	a.mu.Unlock()
+	if n > 2*4096 {
+		t.Fatalf("adopter wrote %d bytes, past twice the cap", n)
 	}
 }

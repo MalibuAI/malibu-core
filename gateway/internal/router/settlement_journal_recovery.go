@@ -275,6 +275,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 				found, err := s.videoJobRecorded(ctx, rec.RequestID)
 				if err != nil {
 					// Never refund on a failed read: retry next pass.
+					slog.Warn("gateway adopted video admit: job row lookup failed", "request_id", rec.RequestID, "error", err)
 					summary.Scanned++
 					s.tallyRecovery(j, &summary, rec, "", errMediaJournalTransient)
 					continue

@@ -503,10 +503,14 @@ func (j *Journal) IsAdopter() bool { return j.adopter }
 
 func (j *Journal) append(rec Record, sync bool) error {
 	// An adopter resolves a journal another instance filled, possibly to its
-	// cap: its seals and quarantines (at most one each per existing key, so
-	// bounded by what is there) are never refused, or the journal could
-	// never drain. New effects stay capped.
-	return j.appendRecord(rec, sync, !j.adopter || rec.Kind == KindEffect)
+	// cap: its seals and quarantines (about one per existing key, none
+	// larger than the effect it resolves) may use a second cap of headroom,
+	// so the journal can drain; past that they are refused like anything
+	// else. New effects stay under the normal cap.
+	if j.adopter && rec.Kind != KindEffect {
+		return j.appendRecordLimit(rec, sync, true, 2*j.maxTotalBytes)
+	}
+	return j.appendRecord(rec, sync, true)
 }
 
 // syncActive fsyncs the active segment using the group-commit barrier.
@@ -592,10 +596,14 @@ func (j *Journal) waitForSyncBatch(batch *syncBatch) error {
 	}
 }
 
-// appendRecord writes one record. capped=false skips the size cap: Prune
-// uses it for records it carries out of a segment it then unlinks, and an
-// adopter for its seals and quarantines (see append).
+// appendRecord writes one record. capped=false skips the size cap; only
+// Prune uses it, for records it carries out of a segment it then unlinks.
+// An adopter's seals and quarantines use the adopter headroom (see append).
 func (j *Journal) appendRecord(rec Record, sync, capped bool) error {
+	return j.appendRecordLimit(rec, sync, capped, j.maxTotalBytes)
+}
+
+func (j *Journal) appendRecordLimit(rec Record, sync, capped bool, limit int64) error {
 	rec.Version = RecordVersion
 	if rec.WrittenAtUnixMS == 0 {
 		rec.WrittenAtUnixMS = j.now().UTC().UnixMilli()
@@ -633,7 +641,7 @@ func (j *Journal) appendRecord(rec Record, sync, capped bool) error {
 		}
 		break
 	}
-	if capped && j.totalBytes+int64(len(line)) > j.maxTotalBytes {
+	if capped && j.totalBytes+int64(len(line)) > limit {
 		j.mu.Unlock()
 		j.metrics.incWriteFailures()
 		// CRITICAL, not Warn: durability is off until an operator drains the

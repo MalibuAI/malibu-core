@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -128,16 +129,21 @@ func (s *Server) journalAdoption() JournalAdoptionStatus {
 // adoptedRedrivePace remembers when each adopted effect was last re-driven.
 type adoptedRedrivePace struct {
 	mu    sync.Mutex
-	owner SettlementJournal // the adopted journal the entries belong to
+	owner string // directory of the adopted journal the entries belong to
 	last  map[journal.Key]time.Time
 }
 
-// begin scopes the pacing state to j: adopting another journal starts
-// with nothing paced. It also drops entries older than older.
+// begin scopes the pacing state to j's directory (stable across handles
+// reopened on the same mirror): adopting another journal starts with
+// nothing paced. It also drops entries older than older.
 func (p *adoptedRedrivePace) begin(j SettlementJournal, now time.Time, older time.Duration) {
+	owner := fmt.Sprintf("%p", j) // no directory: this handle only
+	if d, ok := j.(interface{ Dir() string }); ok {
+		owner = d.Dir()
+	}
 	p.mu.Lock()
-	if p.owner != j {
-		p.owner, p.last = j, nil
+	if p.owner != owner {
+		p.owner, p.last = owner, nil
 	}
 	p.mu.Unlock()
 	p.prune(now, older)
@@ -199,6 +205,7 @@ func (s *Server) revalidateAdopted(ctx context.Context, j SettlementJournal, rec
 			// the job: the admit alone is marked checked (never its close).
 			found, err := s.videoJobRecorded(ctx, rec.RequestID)
 			if err != nil {
+				slog.Warn("gateway adopted video admit: job row lookup failed", "request_id", rec.RequestID, "error", err)
 				n++
 				summary.Scanned++
 				s.tallyRecovery(j, summary, rec, "", errMediaJournalTransient)

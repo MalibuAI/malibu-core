@@ -1609,10 +1609,8 @@ func (s *Server) buildSupportDiagnostics(ctx context.Context, t storage.SupportT
 	d.TokensToday = snap.TokensToday
 	d.Tokens24h = snap.Tokens24h
 	d.ActiveReserved = snap.ActiveReservedTokens
+	d.ActiveKeyCount = snap.ActiveKeyCount
 	for _, k := range snap.APIKeys {
-		if k.Status == "active" {
-			d.ActiveKeyCount++
-		}
 		prefix := ""
 		if isOperator {
 			prefix = k.KeyHashPrefix

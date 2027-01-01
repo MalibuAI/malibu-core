@@ -250,16 +250,15 @@ func planInventoryGateway() []planCase {
 		// --- support diagnostics: strictly single-account indexed snapshot ---
 		{name: "support diag account", class: "hot", sql: supportDiagAccountSQL,
 			want: []string{"(account_id=?)"}},
-		{name: "support diag tokens today", class: "hot", sql: supportDiagTokensTodaySQL,
+		{name: "support diag tokens", class: "hot", src: "code", sql: supportDiagTokensSQL,
 			want: []string{"idx_usage_account_date"}},
-		{name: "support diag tokens 24h", class: "hot", sql: supportDiagTokens24hSQL,
-			want: []string{"idx_usage_account_date"}},
-		{name: "support diag active reserved", class: "hot", sql: supportDiagActiveReservedSQL,
+		{name: "support diag active reserved", class: "hot", src: "code", sql: supportDiagActiveReservedSQL,
 			want: []string{"idx_quota_active_account_expires"}},
-		{name: "support diag api keys", class: "hot", src: "explorer.go",
-			sql:  `SELECT key_id, key_hash_prefix, status, created_at, revoked_at FROM api_keys WHERE account_id = ? ORDER BY created_at DESC, key_id DESC`,
+		{name: "support diag active key count", class: "hot", sql: supportDiagActiveKeyCountSQL,
 			want: []string{"idx_api_keys_account"}},
-		{name: "support diag recent requests", class: "hot", sql: supportDiagRecentRequestsSQL,
+		{name: "support diag api keys", class: "hot", src: "code", sql: supportDiagAPIKeysSQL,
+			want: []string{"idx_api_keys_account"}},
+		{name: "support diag recent requests", class: "hot", src: "code", sql: supportDiagRecentRequestsSQL,
 			want: []string{"idx_usage_account_date"}},
 	}
 }

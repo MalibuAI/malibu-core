@@ -317,6 +317,7 @@ type SupportAccountDiagnosticsData struct {
 	TokensToday          int64
 	Tokens24h            int64
 	ActiveReservedTokens int64
+	ActiveKeyCount       int
 	APIKeys              []ExplorerAPIKey
 	RecentRequests       []ExplorerUsageEvent
 }

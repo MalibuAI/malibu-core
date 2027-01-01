@@ -251,7 +251,7 @@ VALUES ('acct_n', ?, 'sub_p', ?, ?, ?, ?, '', '')`, tier, status, off, ms(period
 	failed := func(f fx, sub string) {
 		f.Helper()
 		for range 2 { // a repeated stop records it again
-			if err := f.s.RecordFailedPlanPayment(ctx, sub, t0); err != nil {
+			if err := f.s.RecordFailedPlanPayment(ctx, sub, ms(0), t0); err != nil {
 				f.Fatal(err)
 			}
 		}
@@ -447,12 +447,14 @@ VALUES ('acct_n', ?, 'sub_p', ?, ?, ?, ?, '', '')`, tier, status, off, ms(period
 		"unpaid card, no ban": {func(f fx) {
 			fee(f, 1, -month, -1)
 			unlimited(f, "sub_u", "canceled", 0, month, 1, true)
+			mustExecTest(f.T, f.s, `UPDATE unlimited_subscriptions SET current_period_start_ms = ? WHERE stripe_subscription_id = 'sub_u'`, ms(0))
 			op(f, "unlimited", "period_end", "sub_u")
 			failed(f, "sub_u")
 		}, 2, "unlimited now 1 operator"},
 		"card not charged yet, no ban": {func(f fx) {
 			fee(f, 1, -month, -1)
 			unlimited(f, "sub_u", "canceled", 0, month, 1, true)
+			mustExecTest(f.T, f.s, `UPDATE unlimited_subscriptions SET current_period_start_ms = ? WHERE stripe_subscription_id = 'sub_u'`, ms(0))
 			op(f, "unlimited", "period_end", "sub_u")
 			failed(f, "sub_other")
 		}, 2, ""},
@@ -460,12 +462,14 @@ VALUES ('acct_n', ?, 'sub_p', ?, ?, ?, ?, '', '')`, tier, status, off, ms(period
 			fee(f, 1, -1, month)
 			revoke(f, 1, -1)
 			unlimited(f, "sub_u", "canceled", 0, month, 1, true)
+			mustExecTest(f.T, f.s, `UPDATE unlimited_subscriptions SET current_period_start_ms = ? WHERE stripe_subscription_id = 'sub_u'`, ms(0))
 			op(f, "unlimited", "period_end", "sub_u")
 			failed(f, "sub_u")
 		}, 2, ""},
 		"unpaid card, now lock, no ban": {func(f fx) {
 			fee(f, 1, -month, -1)
 			unlimited(f, "sub_u", "canceled", 0, month, 1, true)
+			mustExecTest(f.T, f.s, `UPDATE unlimited_subscriptions SET current_period_start_ms = ? WHERE stripe_subscription_id = 'sub_u'`, ms(0))
 			op(f, "unlimited", "now", "sub_u")
 			failed(f, "sub_u")
 		}, 2, ""},
@@ -475,6 +479,21 @@ VALUES ('acct_n', ?, 'sub_p', ?, ?, ?, ?, '', '')`, tier, status, off, ms(period
 			op(f, "pass", "period_end", "sub_p")
 			failed(f, "sub_p")
 		}, 2, "pass_plus now 1 operator"},
+		"unpaid pass, previous period failed": {func(f fx) {
+			pass(f, "pass", "canceled", 0, month, 1)
+			passPaid(f, -month)
+			op(f, "pass", "period_end", "sub_p")
+			if err := f.s.RecordFailedPlanPayment(ctx, "sub_p", ms(-month), t0); err != nil {
+				f.Fatal(err)
+			}
+		}, 2, ""},
+		"unpaid pass, automatic sub_1 then operator sub_2": {func(f fx) {
+			pass(f, "pass", "canceled", 0, month, 1)
+			passPaid(f, -month)
+			lock(f, "pass", "automatic", "period_end", "sub_p")
+			mustExecTest(f.T, f.s, `INSERT INTO plan_failed_payments (stripe_subscription_id, period_start_ms, recorded_at_utc) VALUES ('sub_p', ?, ?)`, ms(0), t0.Format(time.RFC3339Nano))
+			op(f, "pass", "period_end", "sub_p2")
+		}, 2, ""},
 		"unpaid pass, automatic first, no ban": {func(f fx) {
 			pass(f, "pass", "canceled", 0, month, 1)
 			passPaid(f, -month)

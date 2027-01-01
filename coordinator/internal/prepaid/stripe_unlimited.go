@@ -585,26 +585,26 @@ func (s *Service) cancelUnlimitedRenewal(ctx context.Context, accountID, op stri
 		return fmt.Errorf("%w: retrieve subscription: %v", ErrStripeUpstream, err)
 	}
 	if !stripeSubscriptionLive(st.Status) {
-		return s.cancelUnlimitedNow(ctx, us, st, accountID, op)
+		return s.cancelUnlimitedNow(ctx, us, st, accountID, op, true, stillStopped)
 	}
 	if unpaid, err := s.renewalUnpaid(ctx, st); err != nil {
 		return err
 	} else if unpaid {
-		return s.cancelUnlimitedNow(ctx, us, st, accountID, op)
+		return s.cancelUnlimitedNow(ctx, us, st, accountID, op, true, stillStopped)
 	}
 	st, err = s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, sub.StripeSubscriptionID, true)
 	if err != nil {
 		return fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err)
 	}
 	if !stripeSubscriptionLive(st.Status) {
-		return s.cancelUnlimitedNow(ctx, us, st, accountID, op)
+		return s.cancelUnlimitedNow(ctx, us, st, accountID, op, true, stillStopped)
 	}
 	// A new period may have begun, or its payment failed, between the read and
 	// the write.
 	if unpaid, err := s.renewalUnpaid(ctx, st); err != nil {
 		return err
 	} else if unpaid {
-		return s.cancelUnlimitedNow(ctx, us, st, accountID, op)
+		return s.cancelUnlimitedNow(ctx, us, st, accountID, op, true, stillStopped)
 	}
 	now := s.now().UTC()
 	nowMs := now.UnixMilli()
@@ -626,12 +626,18 @@ func (s *Service) cancelUnlimitedRenewal(ctx context.Context, accountID, op stri
 // canceled subscription to the ledger. The ledger row stays live until the
 // invoices are voided, so a Console retry after a failure part way finds the
 // subscription again and finishes the voiding.
-func (s *Service) cancelUnlimitedNow(ctx context.Context, us UnlimitedCardStore, st stripeSubscription, accountID, op string) error {
+func (s *Service) cancelUnlimitedNow(ctx context.Context, us UnlimitedCardStore, st stripeSubscription, accountID, op string, recordFailed bool, stillStopped func(context.Context, string) (bool, error)) error {
+	if stillStopped != nil {
+		ok, err := stillStopped(ctx, st.ID)
+		if err != nil || !ok {
+			return err
+		}
+	}
 	// The caller leaving must not stop the work between the cancel and the
 	// voiding, within a bounded timeout so retries cannot stall indefinitely.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), planStopCap)
 	defer cancel()
-	if op == renewalLockEventOp {
+	if recordFailed {
 		if err := s.recordFailedPlanPayment(ctx, st); err != nil {
 			return err
 		}

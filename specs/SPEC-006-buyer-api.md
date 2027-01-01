@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.224 (2027-01-01, Pass waitlist leaderboard)
+**Version:** 0.9.225 (2027-01-01, Non-renewal email wording)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.225 (2027-01-01):** `plan_non_renewal` now names `source` from `GET /internal/plans/non-renewal-notices` and sends when a plan ends early under a `period_end` operator lock because its last payment failed (SPEC-005 v0.6.121 §2.1j item 7). No route or cache change.
 
 **Change log v0.9.224 (2027-01-01):** The Pass entry in `GET /v1/plans` and the answer of `GET /v1/plans/pass/waitlist` can carry `leaderboard` (SPEC-005 v0.6.120 §2.1n). The gateway passes both through; no route or cache change.
 
@@ -11,7 +13,7 @@
 
 **Change log v0.9.221 (2026-12-31):** Adds the transactional `pass_nonstop_slowdown` email (SPEC-005 v0.6.114 §2.1l item 8): sent once when the coordinator slowed a Pass because of nonstop use, regardless of the notification opt-out, and read again right before the send. `notifications.pass_nonstop_disabled` turns it off. No route changes; `pass_slow_lane_paced` can carry a `Retry-After` up to the next UTC clock hour.
 
-**Change log v0.9.220 (2026-12-31):** Plan routes and `POST /v1/balance/stripe/checkout` with a `plan` can answer `403 plan_not_renewed` (not retryable) when Malibu does not renew the plan for the account, or `403 subscriptions_unavailable` (not retryable) when the account can have no plan, and plan summaries can carry `renewal_locked` and `subscriptions_unavailable` (SPEC-005 v0.6.109 §2.1j, §2.1k). Adds the transactional `plan_non_renewal` email, sent once when Malibu does not renew a plan that still runs, and once when such a plan ends early while the account can have no plan, or because its last payment failed (SPEC-005 §2.1j item 7), regardless of the notification opt-out; `notifications.plan_non_renewal_disabled` turns it off.
+**Change log v0.9.220 (2026-12-31):** Plan routes and `POST /v1/balance/stripe/checkout` with a `plan` can answer `403 plan_not_renewed` (not retryable) when Malibu does not renew the plan for the account, or `403 subscriptions_unavailable` (not retryable) when the account can have no plan, and plan summaries can carry `renewal_locked` and `subscriptions_unavailable` (SPEC-005 v0.6.109 §2.1j, §2.1k). Adds the transactional `plan_non_renewal` email, sent once before the period ends, or after Malibu ended the plan, regardless of the notification opt-out; `notifications.plan_non_renewal_disabled` turns it off.
 
 **Change log v0.9.219 (2026-12-30):** The files of a retired seller database can be removed without access to the machine. `MACPROVIDER_GATEWAY_REPLICATION_REMOVE_RETIRED_DATABASES=seller` makes every start, as a primary or a standby, remove `seller-market.db` and its side files for good, before any database is opened. It is off by default. The gateway refuses to start with it unless `seller` is in `MACPROVIDER_GATEWAY_REPLICATION_RETIRE_DATABASES`, the marketplace is off, and the path belongs to no database in use; `-check` removes nothing. `GET /admin/replication/status` lists what is left on disk in `retired_seller_files`, in every role with replication on: `[]` means none. It lists every name that starts with `seller-market.db`, also one that no start removes, such as a backup copy or a link. The field is missing while the marketplace is on.
 

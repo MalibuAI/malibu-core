@@ -167,6 +167,8 @@ func TestPlanNonRenewalNoticeCheckedBeforeSend(t *testing.T) {
 	ended := PlanNonRenewalNotice{ID: 7, AccountID: "acct_1", Tier: "pass", Mode: planEndedMode, EndedAtUTC: "2026-12-31T11:00:00Z", LockedAtUTC: "2026-12-31T11:00:00Z", Banned: true}
 	lifted := ended
 	lifted.Banned = false
+	sourceChanged := ended
+	sourceChanged.Source = "automatic"
 	other := ended
 	other.ID = 8
 	for name, tc := range map[string]struct {
@@ -176,6 +178,7 @@ func TestPlanNonRenewalNoticeCheckedBeforeSend(t *testing.T) {
 	}{
 		"unchanged":          {[]PlanNonRenewalNotice{ended}, nil, 1},
 		"ban lifted":         {[]PlanNonRenewalNotice{lifted}, nil, 0},
+		"source changed":     {[]PlanNonRenewalNotice{sourceChanged}, nil, 0},
 		"gone":               {nil, nil, 0},
 		"gone, others after": {[]PlanNonRenewalNotice{other}, nil, 0},
 		"cannot be read":     {nil, errors.New("unavailable"), 0},

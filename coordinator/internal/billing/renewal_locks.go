@@ -67,10 +67,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_plan_renewal_locks_operator ON plan_renewa
 CREATE UNIQUE INDEX IF NOT EXISTS idx_plan_renewal_locks_automatic ON plan_renewal_locks(stripe_subscription_id) WHERE released_at_utc = '' AND source = 'automatic';
 CREATE INDEX IF NOT EXISTS idx_plan_renewal_locks_account ON plan_renewal_locks(account_id, plan, id);
 CREATE INDEX IF NOT EXISTS idx_plan_renewal_locks_active ON plan_renewal_locks(id) WHERE released_at_utc = '';
--- Subscriptions that a stop ended because Stripe could not collect a payment.
+-- Subscriptions that a period-end operator stop ended because Stripe could not
+-- collect a payment for period_start_ms.
 CREATE TABLE IF NOT EXISTS plan_failed_payments (
-    stripe_subscription_id TEXT PRIMARY KEY CHECK(stripe_subscription_id <> ''),
-    recorded_at_utc TEXT NOT NULL
+    stripe_subscription_id TEXT NOT NULL CHECK(stripe_subscription_id <> ''),
+    period_start_ms INTEGER NOT NULL CHECK(period_start_ms >= 0),
+    recorded_at_utc TEXT NOT NULL,
+    PRIMARY KEY (stripe_subscription_id, period_start_ms)
 );
 CREATE TRIGGER IF NOT EXISTS plan_renewal_locks_no_delete
 BEFORE DELETE ON plan_renewal_locks BEGIN SELECT RAISE(ABORT, 'plan_renewal_locks is append-only'); END;
@@ -304,12 +307,27 @@ func (s *Store) LockPlanRenewalForBan(ctx context.Context, accountID, plan, mode
 	return locked, changed, err
 }
 
-// RecordFailedPlanPayment notes, right before a stop ends an unpaid subscription,
-// that Stripe tried its last payment and failed. A renewal that was not charged
-// yet is unpaid too, but nothing failed.
-func (s *Store) RecordFailedPlanPayment(ctx context.Context, subID string, now time.Time) error {
-	_, err := s.changeRenewalLock(ctx, `INSERT OR IGNORE INTO plan_failed_payments (stripe_subscription_id, recorded_at_utc) VALUES (?, ?)`,
-		strings.TrimSpace(subID), now.UTC().Format(time.RFC3339Nano))
+// RecordFailedPlanPayment notes, right before a period_end operator stop ends an
+// unpaid subscription, that Stripe tried its last payment for periodStartMs and
+// failed. A renewal that was not charged yet is unpaid too, but nothing failed.
+// It records only while an active operator period_end lock covers subID and no
+// active operator "now" lock exists for that account and plan.
+func (s *Store) RecordFailedPlanPayment(ctx context.Context, subID string, periodStartMs int64, now time.Time) error {
+	subID = strings.TrimSpace(subID)
+	if subID == "" || periodStartMs < 0 {
+		return nil
+	}
+	_, err := s.changeRenewalLock(ctx, `
+INSERT OR IGNORE INTO plan_failed_payments (stripe_subscription_id, period_start_ms, recorded_at_utc)
+SELECT ?1, ?2, ?3
+ WHERE EXISTS (SELECT 1 FROM plan_renewal_locks o
+                WHERE o.stripe_subscription_id = ?1 AND o.source = 'operator'
+                  AND o.mode = 'period_end' AND o.released_at_utc = ''
+                  AND NOT EXISTS (SELECT 1 FROM plan_renewal_locks n
+                                   WHERE n.account_id = o.account_id AND n.plan = o.plan
+                                     AND n.source = 'operator' AND n.mode = 'now'
+                                     AND n.released_at_utc = ''))`,
+		subID, periodStartMs, now.UTC().Format(time.RFC3339Nano))
 	return err
 }
 
@@ -471,7 +489,13 @@ SELECT id, account_id, tier, CASE WHEN ended THEN 'now' ELSE 'period_end' END, C
            EXISTS (SELECT 1 FROM subscription_bans b WHERE b.account_id = l.account_id AND b.released_at_utc = '') AS banned,
            EXISTS (SELECT 1 FROM plan_renewal_locks o INDEXED BY idx_plan_renewal_locks_operator
                     WHERE o.account_id = l.account_id AND o.plan = l.plan AND o.source = 'operator' AND o.released_at_utc = '') AS operator,
-           EXISTS (SELECT 1 FROM plan_failed_payments f WHERE f.stripe_subscription_id = l.stripe_subscription_id)
+           EXISTS (SELECT 1 FROM plan_renewal_locks o INDEXED BY idx_plan_renewal_locks_operator
+                    WHERE o.account_id = l.account_id AND o.plan = l.plan AND o.source = 'operator'
+                      AND o.mode = 'period_end' AND o.stripe_subscription_id = l.stripe_subscription_id
+                      AND o.released_at_utc = '') AS operator_sub_end,
+           EXISTS (SELECT 1 FROM plan_failed_payments f
+                    WHERE f.stripe_subscription_id = l.stripe_subscription_id
+                      AND f.period_start_ms = CASE l.plan WHEN 'pass' THEN p.current_period_start_ms ELSE s.current_period_start_ms END)
              AND CASE l.plan WHEN 'pass' THEN EXISTS (SELECT 1 FROM pass_subscription_invoices i WHERE i.stripe_subscription_id = p.stripe_subscription_id AND i.granted = 1)
                  AND NOT EXISTS (SELECT 1 FROM pass_subscription_invoices i WHERE i.stripe_subscription_id = p.stripe_subscription_id
                        AND CAST(strftime('%s', i.created_at_utc) AS INTEGER) * 1000 >= p.current_period_start_ms - 10000)
@@ -507,7 +531,7 @@ SELECT id, account_id, tier, CASE WHEN ended THEN 'now' ELSE 'period_end' END, C
             WHERE e.account_id = l.account_id AND e.plan = l.plan AND e.released_at_utc = ''
               AND ((l.mode = 'period_end' AND e.mode = 'now')
                 OR (e.mode = l.mode AND e.id < l.id AND e.stripe_subscription_id = l.stripe_subscription_id)))))
- WHERE NOT ended OR ((banned OR (operator AND unpaid AND mode = 'period_end')) AND ended_ms > 0 AND ended_ms <= ?2 AND ended_ms > ?4)
+ WHERE NOT ended OR ((banned OR (operator_sub_end AND unpaid AND mode = 'period_end')) AND ended_ms > 0 AND ended_ms <= ?2 AND ended_ms > ?4)
  ORDER BY id LIMIT ?3`
 
 const (

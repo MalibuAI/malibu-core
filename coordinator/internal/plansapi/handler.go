@@ -82,10 +82,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !h.noteSignIns(w, r) {
+	route := strings.TrimPrefix(r.URL.Path, PlansPrefix)
+	if !h.noteSignIns(w, r, route) {
 		return
 	}
-	route := strings.TrimPrefix(r.URL.Path, PlansPrefix)
 	switch route {
 	case "catalog":
 		if r.Method != http.MethodGet {
@@ -141,10 +141,32 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // noteSignIns records the sign-ins sent with the request, before any check of
-// the account (SPEC-005 §2.1k). When that fails only a read goes on: a plan must
-// not be sold unchecked. It writes the refusal itself when it returns false.
-func (h *Handler) noteSignIns(w http.ResponseWriter, r *http.Request) bool {
-	raw := r.Header.Get(prepaid.SignInHashesHeader)
+// the account (SPEC-005 §2.1k). Purchase/extension routes fail closed with 503
+// when the header is duplicated, malformed, or cannot be checked; read routes
+// only log, and cancel/management routes are skipped so cancelling is never
+// affected. It writes the refusal itself when it returns false.
+func (h *Handler) noteSignIns(w http.ResponseWriter, r *http.Request, route string) bool {
+	failClosed := false
+	switch route {
+	case "subscribe", "unlimited/checkout", "unlimited/resume", "unlimited/seats", "unlimited/activate", "pass/checkout":
+		failClosed = true
+	case "me", "pass/status", "pass/reputation":
+	default:
+		return true
+	}
+	vals := r.Header.Values(prepaid.SignInHashesHeader)
+	if len(vals) == 0 {
+		return true
+	}
+	if len(vals) > 1 {
+		h.deps.Logger.Warn().Str("route", route).Int("count", len(vals)).Msg("duplicate sign-in hashes headers on plan request")
+		if failClosed {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Plans service unavailable")
+			return false
+		}
+		return true
+	}
+	raw := vals[0]
 	if raw == "" {
 		return true
 	}
@@ -154,7 +176,7 @@ func (h *Handler) noteSignIns(w http.ResponseWriter, r *http.Request) bool {
 	}
 	if err := h.deps.Store.NoteSubscriptionSignIns(r.Context(), accountID, raw, h.deps.Now()); err != nil {
 		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("sign-ins of a plan request not checked")
-		if r.Method != http.MethodGet {
+		if failClosed {
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Plans service unavailable")
 			return false
 		}

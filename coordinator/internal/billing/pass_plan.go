@@ -1322,8 +1322,19 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 					return err
 				}
 				if in.SubEndedBeforePeriodEnd {
-					if err := planRenewalAllowedQ(ctx, conn, in.AccountID, RenewalLockPlanPass, in.SubscriptionID); err != nil {
+					banned, err := subscriptionsBannedQ(ctx, conn, in.AccountID)
+					if err != nil {
 						return err
+					}
+					if banned {
+						return ErrSubscriptionsUnavailable
+					}
+					locked, err := planLockedQ(ctx, conn, in.AccountID, RenewalLockPlanPass, in.SubscriptionID)
+					if err != nil {
+						return err
+					}
+					if locked {
+						return ErrPlanNotRenewed
 					}
 				}
 			}

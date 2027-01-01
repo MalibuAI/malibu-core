@@ -416,7 +416,9 @@ func (s *Service) startPlanStopRetry(ctx context.Context) {
 		defer s.background.Done()
 		defer s.planStops.Unlock()
 		s.retryPlanStops(ctx, ls)
-		if err := ls.RefreshSubscriptionBans(ctx, s.now().UTC()); err != nil && ctx.Err() == nil {
+		refreshCtx, refreshCancel := context.WithTimeout(ctx, planStopPassCap)
+		defer refreshCancel()
+		if err := ls.RefreshSubscriptionBans(refreshCtx, s.now().UTC()); err != nil && ctx.Err() == nil {
 			s.cfg.Logger.Warn().Err(err).Msg("subscription bans not refreshed")
 		}
 	}()
@@ -492,12 +494,18 @@ func (s *Service) retryPlanStops(parentCtx context.Context, ls renewalLockStore)
 // checks after it know a banned customer on another account. On an error the
 // plan must not be sold.
 func (s *Service) noteSignIns(ctx context.Context, r *http.Request, accountID string) error {
-	raw := r.Header.Get(SignInHashesHeader)
+	vals := r.Header.Values(SignInHashesHeader)
 	ls, ok := s.store.(renewalLockStore)
-	if !ok || raw == "" {
+	if !ok || len(vals) == 0 {
 		return nil
 	}
-	return ls.NoteSubscriptionSignIns(ctx, accountID, raw, s.now().UTC())
+	if len(vals) > 1 {
+		return billing.ErrPlanInvalidInput
+	}
+	if vals[0] == "" {
+		return nil
+	}
+	return ls.NoteSubscriptionSignIns(ctx, accountID, vals[0], s.now().UTC())
 }
 
 // noteSubscriptionCard matches the card of a subscription payment, which is

@@ -332,7 +332,12 @@ func NewSubscriptionBanSignInsHandler(deps UnlimitedNudgeDeps) http.Handler {
 			if !ok {
 				return
 			}
-			raw := r.Header.Get(prepaid.SignInHashesHeader)
+			vals := r.Header.Values(prepaid.SignInHashesHeader)
+			if len(vals) != 1 {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_sign_ins", "Invalid sign-in hashes")
+				return
+			}
+			raw := vals[0]
 			hashes, pErr := billing.ParseSignInHashes(raw)
 			if pErr != nil || len(hashes) == 0 {
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_sign_ins", "Invalid sign-in hashes")

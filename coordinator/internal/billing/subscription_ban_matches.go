@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// Subscription ban matching (SPEC-005 §2.1k items 8 to 11). A ban remembers the
+// Subscription ban matching (SPEC-005 §2.1k items 8 to 12). A ban remembers the
 // cards and sign-ins of its account, and refuses plans to every other account
 // that uses one of them. All of it is off unless
 // prepaid.subscription_ban_matching_enabled is true: then a ban covers its own
@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS subscription_ban_matches (
     PRIMARY KEY (ban_id, account_id)
 );
 CREATE INDEX IF NOT EXISTS idx_subscription_ban_matches_account ON subscription_ban_matches(account_id) WHERE released_at_utc = '';
+CREATE INDEX IF NOT EXISTS idx_subscription_ban_matches_account_all ON subscription_ban_matches(account_id, matched_at_utc DESC);
 CREATE TRIGGER IF NOT EXISTS subscription_ban_matches_no_delete
 BEFORE DELETE ON subscription_ban_matches BEGIN SELECT RAISE(ABORT, 'subscription_ban_matches is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS subscription_ban_matches_no_replace
@@ -93,7 +94,7 @@ const banMatchingOnSQL = `EXISTS (SELECT 1 FROM subscription_ban_matching WHERE 
 const activeBanMatchSQL = `SELECT 1 FROM subscription_ban_matches m JOIN subscription_bans b ON b.id = m.ban_id
  WHERE m.released_at_utc = '' AND b.released_at_utc = ''`
 
-const subscriptionBanMatchedSQL = `SELECT EXISTS(` + activeBanMatchSQL + ` AND m.account_id = ?) AND ` + banMatchingOnSQL
+const subscriptionBanMatchedSQL = `SELECT ` + banMatchingOnSQL + ` AND EXISTS(` + activeBanMatchSQL + ` AND m.account_id = ?)`
 
 func banMatchingOnQ(ctx context.Context, q allowanceDB) (bool, error) {
 	return hasRow(ctx, q, "subscription ban matching", `SELECT `+banMatchingOnSQL)
@@ -105,23 +106,32 @@ func banMatchingOnQ(ctx context.Context, q allowanceDB) (bool, error) {
 // matches stay as history without effect, and count again when it is turned on.
 func (s *Store) SetSubscriptionBanMatching(ctx context.Context, enabled bool, now time.Time) error {
 	at := now.UTC().Format(time.RFC3339Nano)
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if err := txExec(ctx, conn, "set subscription ban matching", `
 INSERT INTO subscription_ban_matching (id, enabled, updated_at_utc) VALUES (1, ?1, ?2)
 ON CONFLICT(id) DO UPDATE SET enabled = ?1, updated_at_utc = ?2 WHERE enabled <> ?1`, enabled, at); err != nil {
 			return err
 		}
-		accounts, err := bannedAccountsQ(ctx, conn)
-		if err != nil {
+		if !enabled {
+			return dropUnusedBanSignalsTx(ctx, conn)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !enabled {
+		return nil
+	}
+	accounts, err := bannedAccountsQ(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	for _, a := range accounts {
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error { return refreshBanCardsTx(ctx, conn, a, at) }); err != nil {
 			return err
 		}
-		for _, a := range accounts {
-			if err := refreshBanCardsTx(ctx, conn, a, at); err != nil {
-				return err
-			}
-		}
-		return dropUnusedBanSignalsTx(ctx, conn)
-	})
+	}
+	return nil
 }
 
 func bannedAccountsQ(ctx context.Context, q allowanceDB) ([]string, error) {
@@ -321,7 +331,7 @@ func (s *Store) noteBanSignals(ctx context.Context, accountID, kind string, valu
 		}
 		for _, v := range fresh {
 			if ownBan != 0 {
-				if err := txExec(ctx, conn, "remember banned sign-in", `
+				if err := txExec(ctx, conn, "remember banned signal", `
 INSERT OR IGNORE INTO subscription_ban_signals (ban_id, kind, value, created_at_utc) VALUES (?, ?, ?, ?)`, ownBan, kind, v, at); err != nil {
 					return err
 				}

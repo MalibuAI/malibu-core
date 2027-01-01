@@ -224,3 +224,94 @@ INSERT INTO api_key_events(key_id, account_id, request_id, event_type, actor, cr
 		_ = st.Close()
 	}
 }
+
+func TestResellerGetAPIKeyResellerMetaReadOnlyAndFailClosed(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "gateway.db")
+	st, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.CreateAccount(ctx, storage.Account{
+		AccountID: "acct_meta", Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "default", CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	childHash := sha256.Sum256([]byte("mp_subkey1_meta"))
+	if err := st.CreateResellerKeyAtomic(ctx, storage.ResellerKeyCreateParams{
+		Key: storage.APIKey{
+			KeyID: "key_meta_child", AccountID: "acct_meta", KeyHash: childHash[:], KeyHashPrefix: "mp_subkey1",
+			Status: "active", KeyKind: storage.KeyKindResellerChild, ExternalID: "ext-42",
+			RPMLimit: 120, ConcurrencyLimit: 8, CreatedAt: now,
+		},
+		AllowedModels: []string{"m1"}, DefaultTrustTier: "standard", Actor: "operator", RequestID: "r1",
+		MaxActiveChildKeys: 10, MintLimitPerMinute: 10, MintLimitPerDay: 100,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	provHash := sha256.Sum256([]byte("mp_prov1_meta"))
+	if err := st.CreateResellerKeyAtomic(ctx, storage.ResellerKeyCreateParams{
+		Key: storage.APIKey{
+			KeyID: "key_meta_prov", AccountID: "acct_meta", KeyHash: provHash[:], KeyHashPrefix: "mp_prov1",
+			Status: "active", KeyKind: storage.KeyKindResellerProvisioning,
+			IPAllowlist: []string{"203.0.113.10/32"}, CreatedAt: now,
+		},
+		DefaultTrustTier: "standard", Actor: "operator", RequestID: "r2",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	stdHash := sha256.Sum256([]byte("mp_std_meta"))
+	if err := st.CreateAPIKey(ctx, storage.APIKey{
+		KeyID: "key_meta_std", AccountID: "acct_meta", KeyHash: stdHash[:], KeyHashPrefix: "mp_std",
+		Status: "active", CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ro, err := OpenReadOnly(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ro.Close() }()
+
+	meta, err := ro.GetAPIKeyResellerMeta(ctx, "key_meta_child")
+	if err != nil {
+		t.Fatalf("child meta: %v", err)
+	}
+	if meta.KeyKind != storage.KeyKindResellerChild || meta.ExternalID != "ext-42" || meta.RPMLimit != 120 || meta.ConcurrencyLimit != 8 {
+		t.Fatalf("unexpected child meta: %+v", meta)
+	}
+	pmeta, err := ro.GetAPIKeyResellerMeta(ctx, "key_meta_prov")
+	if err != nil {
+		t.Fatalf("prov meta: %v", err)
+	}
+	if pmeta.KeyKind != storage.KeyKindResellerProvisioning || len(pmeta.IPAllowlist) != 1 || pmeta.IPAllowlist[0] != "203.0.113.10/32" {
+		t.Fatalf("unexpected prov meta: %+v", pmeta)
+	}
+	smeta, err := ro.GetAPIKeyResellerMeta(ctx, "key_meta_std")
+	if err != nil {
+		t.Fatalf("std meta: %v", err)
+	}
+	if smeta.KeyKind != storage.KeyKindStandard {
+		t.Fatalf("unexpected std meta: %+v", smeta)
+	}
+	if _, err := ro.GetAPIKeyResellerMeta(ctx, "key_missing"); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("missing key: got %v want ErrNotFound", err)
+	}
+	// Corrupted/null/empty/invalid-CIDR ip_allowlist_json must fail closed instead of dropping the allowlist.
+	for _, bad := range []string{`{not-json`, `null`, ``, `["203.0.113.1/32","bad-cidr"]`, `[""]`} {
+		if _, err := st.db.ExecContext(ctx, `UPDATE api_keys SET ip_allowlist_json = ? WHERE key_id = 'key_meta_prov'`, bad); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ro.GetAPIKeyResellerMeta(ctx, "key_meta_prov"); err == nil {
+			t.Fatalf("expected error on invalid ip_allowlist_json=%q", bad)
+		}
+	}
+	// SQLite CHECK constraint prevents direct UPDATE to an unknown key_kind on migrated tables;
+	// verify the DB itself refuses unknown key_kind values.
+	if _, err := st.db.ExecContext(ctx, `UPDATE api_keys SET key_kind = 'bogus' WHERE key_id = 'key_meta_prov'`); err == nil {
+		t.Fatal("expected SQLite CHECK constraint to reject unknown key_kind")
+	}
+}

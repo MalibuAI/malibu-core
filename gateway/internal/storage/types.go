@@ -68,11 +68,6 @@ type KeyValidation struct {
 	ConcurrencyClass string
 	PrivacyRequired  bool
 	KeyHashPrefix    string
-	KeyKind          string
-	ExternalID       string
-	RPMLimit         int
-	ConcurrencyLimit int
-	IPAllowlist      []string
 	Active           bool
 	CreatedAt        time.Time
 	AllowedModels    []string
@@ -81,6 +76,16 @@ type KeyValidation struct {
 	// allowed_models and default_trust_tier. False means it must be re-read
 	// from the coordinator.
 	AllowedModelsSynced bool
+}
+
+// ResellerKeyMeta holds reseller-specific api_keys metadata kept outside
+// KeyValidation so handoff.Contract stays stable across gateway rolls.
+type ResellerKeyMeta struct {
+	KeyKind          string
+	ExternalID       string
+	RPMLimit         int
+	ConcurrencyLimit int
+	IPAllowlist      []string
 }
 
 // IdempotencyRecord stores the cached outcome of an idempotent reseller API call.

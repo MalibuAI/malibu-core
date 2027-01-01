@@ -34,8 +34,11 @@ func planInventoryGateway() []planCase {
 	return []planCase{
 		// --- request path: auth and admission ---
 		{name: "api key by hash", class: "hot", src: "store.go",
-			sql:  `SELECT k.key_id, k.account_id, k.status, k.key_hash_prefix, k.created_at, k.key_kind, k.external_id, k.rpm_limit, k.concurrency_limit, k.ip_allowlist_json, a.status, a.quota_class, a.concurrency_class, a.privacy_required, m.allowed_models_json, m.default_trust_tier FROM api_keys k JOIN accounts a ON a.account_id = k.account_id LEFT JOIN api_key_allowed_models m ON m.key_id = k.key_id WHERE k.key_hash = ? LIMIT 1`,
+			sql:  `SELECT k.key_id, k.account_id, k.status, k.key_hash_prefix, k.created_at, a.status, a.quota_class, a.concurrency_class, a.privacy_required, m.allowed_models_json, m.default_trust_tier FROM api_keys k JOIN accounts a ON a.account_id = k.account_id LEFT JOIN api_key_allowed_models m ON m.key_id = k.key_id WHERE k.key_hash = ? LIMIT 1`,
 			want: []string{"(key_hash=?)"}},
+		{name: "api key reseller meta by id", class: "hot", src: "reseller.go",
+			sql:  `SELECT key_kind, external_id, rpm_limit, concurrency_limit, ip_allowlist_json FROM api_keys WHERE key_id = ? LIMIT 1`,
+			want: []string{"(key_id=?)"}},
 		{name: "reseller keys paginated by kind", class: "hot",
 			sql:  `SELECT k.key_id, k.key_hash_prefix, k.status, k.key_kind, k.external_id, k.rpm_limit, k.concurrency_limit, k.ip_allowlist_json, k.created_at, k.revoked_at, k.suspended_at, k.suspended_by, COALESCE(l.label, '') FROM api_keys k LEFT JOIN api_key_labels l ON l.key_id = k.key_id WHERE k.account_id = ? AND k.key_kind = ? AND k.key_id > ? ORDER BY k.key_id ASC LIMIT ?`,
 			src:  "code",

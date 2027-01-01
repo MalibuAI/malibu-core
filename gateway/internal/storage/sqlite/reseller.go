@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -622,4 +623,61 @@ SELECT request_hash FROM reseller_idempotency_keys
 		}
 	}
 	return nil
+}
+
+// GetAPIKeyResellerMeta returns a key's reseller metadata using the api_keys
+// primary key on this Store's connection (read-only WAL handle when called on
+// OpenReadOnly). It stays off handoff.Answers so handoff.Contract does not
+// drift across gateway rolls.
+func (s *Store) GetAPIKeyResellerMeta(ctx context.Context, keyID string) (storage.ResellerKeyMeta, error) {
+	var meta storage.ResellerKeyMeta
+	var rawKind string
+	var ipAllowlistJSON string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT key_kind, external_id, rpm_limit, concurrency_limit, ip_allowlist_json
+		FROM api_keys
+		WHERE key_id = ?
+		LIMIT 1`, keyID).Scan(&rawKind, &meta.ExternalID, &meta.RPMLimit, &meta.ConcurrencyLimit, &ipAllowlistJSON)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return storage.ResellerKeyMeta{}, storage.ErrNotFound
+		}
+		return storage.ResellerKeyMeta{}, err
+	}
+	switch rawKind {
+	case storage.KeyKindStandard, storage.KeyKindResellerChild, storage.KeyKindResellerProvisioning:
+		meta.KeyKind = rawKind
+	default:
+		return storage.ResellerKeyMeta{}, fmt.Errorf("storage: unrecognized api_keys.key_kind %q", rawKind)
+	}
+	trimmedAllowlist := strings.TrimSpace(ipAllowlistJSON)
+	if trimmedAllowlist == "" {
+		return storage.ResellerKeyMeta{}, errors.New("storage: empty api_keys.ip_allowlist_json")
+	}
+	var ips []string
+	if err := json.Unmarshal([]byte(trimmedAllowlist), &ips); err != nil {
+		return storage.ResellerKeyMeta{}, fmt.Errorf("storage: invalid api_keys.ip_allowlist_json: %w", err)
+	}
+	if ips == nil {
+		return storage.ResellerKeyMeta{}, errors.New("storage: invalid api_keys.ip_allowlist_json: expected JSON array")
+	}
+	for i, raw := range ips {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return storage.ResellerKeyMeta{}, errors.New("storage: invalid api_keys.ip_allowlist_json: empty entry")
+		}
+		if _, perr := netip.ParsePrefix(entry); perr == nil {
+			ips[i] = entry
+			continue
+		}
+		if _, ierr := netip.ParseAddr(entry); ierr == nil {
+			ips[i] = entry
+			continue
+		}
+		return storage.ResellerKeyMeta{}, fmt.Errorf("storage: invalid api_keys.ip_allowlist_json entry %q", raw)
+	}
+	if len(ips) > 0 {
+		meta.IPAllowlist = ips
+	}
+	return meta, nil
 }

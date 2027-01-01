@@ -1406,3 +1406,31 @@ func TestContractLockDetectsDrift(t *testing.T) {
 		}
 	})
 }
+
+func TestGetAPIKeyResellerMetaFailsClosedAfterHandOver(t *testing.T) {
+	db := openStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := db.CreateAccount(ctx, storage.Account{
+		AccountID: "acct_ho_meta", Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "default", CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hsum := sha256.Sum256([]byte("mp_std_ho"))
+	if err := db.CreateAPIKey(ctx, storage.APIKey{
+		KeyID: "key_ho_meta", AccountID: "acct_ho_meta", KeyHash: hsum[:], KeyHashPrefix: "mp_std_ho",
+		Status: "active", CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ho := New(db, NewClient("http://127.0.0.1:0", nil, oldOwner, database), Wait, SettleWait)
+	hs := ho.Store(db)
+	meta, err := hs.GetAPIKeyResellerMeta(ctx, "key_ho_meta")
+	if err != nil || meta.KeyKind != storage.KeyKindStandard {
+		t.Fatalf("local GetAPIKeyResellerMeta: meta=%+v err=%v", meta, err)
+	}
+	ho.HandOver()
+	if _, err := hs.GetAPIKeyResellerMeta(ctx, "key_ho_meta"); !errors.Is(err, ErrHandedOver) {
+		t.Fatalf("after HandOver: got %v want ErrHandedOver", err)
+	}
+}

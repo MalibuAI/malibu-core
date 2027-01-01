@@ -348,7 +348,14 @@ func (s *Server) syncKeyAllowedModels(ctx context.Context, v *storage.KeyValidat
 	}
 	gen := keyAllowedModelsGeneration(v.KeyID)
 	before := gen.Load()
-	isChild := isResellerChildBearer(ctx, v)
+	isChild := isResellerChildRequest(ctx)
+	if !isChild {
+		meta, merr := s.lookupResellerKeyMeta(ctx, v.KeyID)
+		if merr != nil {
+			return merr
+		}
+		isChild = meta.KeyKind == storage.KeyKindResellerChild
+	}
 	ownPolicy, err := s.keyBudgetFor(ctx, v.AccountID, v.KeyID, reqID)
 	switch {
 	case errors.Is(err, errKeyBudgetNotFound):
@@ -504,7 +511,7 @@ func keyBudgetPublicFields(b coordinatorKeyBudget, locked bool) map[string]any {
 // reseller provisioning key), results are cursor-paginated (default 50, max 200)
 // using single-key policy lookups with lazy per-key rollover.
 func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
-	validation, ok := s.requireBearer(w, r)
+	validation, meta, ok := s.requireBearerWithMeta(w, r)
 	if !ok {
 		return
 	}
@@ -513,7 +520,7 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 	cursor := strings.TrimSpace(q.Get("cursor"))
 	extID := strings.TrimSpace(q.Get("external_id"))
 	statusFilter := strings.TrimSpace(q.Get("status"))
-	paginated := validation.KeyKind == storage.KeyKindResellerProvisioning ||
+	paginated := meta.KeyKind == storage.KeyKindResellerProvisioning ||
 		rawLimit != "" || cursor != "" || extID != "" || statusFilter != ""
 	if paginated {
 		rs, hasRS := s.store.(resellerStore)
@@ -535,7 +542,7 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		keyKindFilter := ""
-		if validation.KeyKind == storage.KeyKindResellerProvisioning {
+		if meta.KeyKind == storage.KeyKindResellerProvisioning {
 			keyKindFilter = storage.KeyKindResellerChild
 		}
 		keys, nextCursor, err := rs.ListAPIKeysPaginated(r.Context(), validation.AccountID, cursor, limit, keyKindFilter, extID, statusFilter)
@@ -543,7 +550,7 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "server_error", "api_keys_unavailable", "Could not list API keys")
 			return
 		}
-		locked := validation.KeyKind == storage.KeyKindResellerChild || validation.KeyKind == storage.KeyKindResellerProvisioning
+		locked := meta.KeyKind == storage.KeyKindResellerChild || meta.KeyKind == storage.KeyKindResellerProvisioning
 		keyIDs := make([]string, len(keys))
 		for i, k := range keys {
 			keyIDs[i] = k.KeyID
@@ -859,7 +866,7 @@ func normalizeKeyBudgetPatchBodyWithPolicy(raw []byte, pol *RuntimePolicy) ([]by
 
 // patchKey updates an active or suspended key's safety controls or suspended state.
 func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) {
-	validation, ok := s.requireBearer(w, r)
+	validation, meta, ok := s.requireBearerWithMeta(w, r)
 	if !ok {
 		return
 	}
@@ -907,7 +914,7 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 	}
 
 	// Provisioning keys and reseller suspend toggles use O(1) single-key lookup.
-	if validation.KeyKind == storage.KeyKindResellerProvisioning || suspendProbe.Suspended != nil {
+	if meta.KeyKind == storage.KeyKindResellerProvisioning || suspendProbe.Suspended != nil {
 		rs, hasRS := s.store.(resellerStore)
 		if !hasRS {
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "reseller_unavailable", "Key lookup unavailable")
@@ -932,12 +939,12 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 			writeError(w, http.StatusNotFound, "invalid_request_error", "api_key_not_found", "API key not found")
 			return
 		}
-		if validation.KeyKind == storage.KeyKindResellerProvisioning && target.KeyKind != storage.KeyKindResellerChild {
+		if meta.KeyKind == storage.KeyKindResellerProvisioning && target.KeyKind != storage.KeyKindResellerChild {
 			writeProvisioningKeyForbidden(w, "Provisioning keys can only modify child keys")
 			return
 		}
-		if validation.KeyKind != storage.KeyKindResellerProvisioning {
-			if s.callerIsBudgetLockedForMutation(w, r, validation) {
+		if meta.KeyKind != storage.KeyKindResellerProvisioning {
+			if s.callerIsBudgetLockedForMutation(w, r, validation, meta) {
 				return
 			}
 		}
@@ -1003,7 +1010,7 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 			coordBudget = &b
 		}
 		if suspendProbe.Suspended != nil {
-			updated, serr := rs.SetAPIKeySuspendedForAccount(r.Context(), validation.AccountID, keyID, *suspendProbe.Suspended, validation.KeyKind, requestID(r), s.now().UTC())
+			updated, serr := rs.SetAPIKeySuspendedForAccount(r.Context(), validation.AccountID, keyID, *suspendProbe.Suspended, meta.KeyKind, requestID(r), s.now().UTC())
 			if errors.Is(serr, sqlite.ErrOperatorSuspended) {
 				writeError(w, http.StatusForbidden, "permission_error", errCodeOperatorSuspended, "This key was suspended by an operator and cannot be resumed via the API")
 				return
@@ -1032,7 +1039,7 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 			writeJSON(w, http.StatusOK, out)
 			return
 		}
-		out := keyBudgetPublicFields(*coordBudget, validation.KeyKind == storage.KeyKindResellerProvisioning)
+		out := keyBudgetPublicFields(*coordBudget, meta.KeyKind == storage.KeyKindResellerProvisioning)
 		out["status"] = target.Status
 		out["external_id"] = target.ExternalID
 		setNoStoreHeaders(w.Header())

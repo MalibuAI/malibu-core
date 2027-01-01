@@ -4152,9 +4152,13 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 		adapter.finish()
 		return
 	}
-	if !authn.Demo && isResellerChildBearer(r.Context(), authn.Bearer) {
+	if !authn.Demo && isResellerChildBearer(r.Context(), authn.BearerMeta) {
 		r = r.WithContext(withResellerChildKey(r.Context()))
-		releaseChild, ok := s.admitResellerChildLimits(adapter, authn.Bearer)
+		keyID := ""
+		if authn.Bearer != nil {
+			keyID = authn.Bearer.KeyID
+		}
+		releaseChild, ok := s.admitResellerChildLimits(adapter, keyID, authn.BearerMeta)
 		if !ok {
 			adapter.finish()
 			return

@@ -592,6 +592,14 @@ func (rs *realtimeSession) recheckAccess(ctx context.Context) *mediaBillingError
 	}
 	ok := err == nil && v.Active && v.AccountStatus != "blocked" && v.KeyStatus != "revoked" && rs.model.AllowsAccount(v.AccountID)
 	if ok {
+		meta, merr := rs.s.lookupResellerKeyMeta(ctx, v.KeyID)
+		if merr != nil {
+			return mediaBillingUnavailable()
+		}
+		if meta.KeyKind == storage.KeyKindResellerChild || meta.KeyKind == storage.KeyKindResellerProvisioning {
+			rs.finish(rtRevoked)
+			return &mediaBillingError{status: http.StatusForbidden, typ: "permission_error", code: rtRevoked.code, msg: rtRevoked.message}
+		}
 		if err := rs.s.syncKeyAllowedModels(ctx, &v, rs.id); err != nil {
 			return mediaBillingUnavailable()
 		}

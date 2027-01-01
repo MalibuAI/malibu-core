@@ -797,7 +797,7 @@ func (s *Server) handleAPIKeyAction(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 		return
 	}
-	validation, ok := s.requireBearer(w, r)
+	validation, meta, ok := s.requireBearerWithMeta(w, r)
 	if !ok {
 		return
 	}
@@ -806,11 +806,11 @@ func (s *Server) handleAPIKeyAction(w http.ResponseWriter, r *http.Request) {
 		writeGatedKeyForbidden(w, "This key can only revoke itself")
 		return
 	}
-	if validation.KeyKind == storage.KeyKindResellerChild || isResellerChildRequest(r.Context()) || auth.IsResellerChildKey(bearerTokenOf(r)) {
+	if meta.KeyKind == storage.KeyKindResellerChild || isResellerChildRequest(r.Context()) || auth.IsResellerChildKey(bearerTokenOf(r)) {
 		writeChildKeyForbidden(w, "Child keys cannot revoke keys")
 		return
 	}
-	if validation.KeyKind == storage.KeyKindResellerProvisioning || isResellerProvisioningRequest(r.Context()) || auth.IsResellerProvisioningKey(bearerTokenOf(r)) {
+	if meta.KeyKind == storage.KeyKindResellerProvisioning || isResellerProvisioningRequest(r.Context()) || auth.IsResellerProvisioningKey(bearerTokenOf(r)) {
 		writeProvisioningKeyForbidden(w, "Provisioning keys must revoke child keys via POST /v1/keys/{id}/revoke")
 		return
 	}

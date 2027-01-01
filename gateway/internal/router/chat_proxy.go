@@ -372,22 +372,30 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if authn.Bearer != nil {
 			knownQuotaClass = authn.Bearer.QuotaClass
 		}
-		if isResellerChildBearer(r.Context(), authn.Bearer) {
+		if isResellerChildBearer(r.Context(), authn.BearerMeta) {
 			// Ensure downstream routed/EHBP handlers see child-key context even
 			// when classification came from api_keys.key_kind rather than prefix.
 			r = r.WithContext(withResellerChildKey(r.Context()))
 			// Reseller child keys never receive daily free quota and are always prepaid-only.
 			dailyQuota = 0
 			subject.PrepaidAccount = true
-			releaseChild, ok := s.admitResellerChildLimits(w, authn.Bearer)
+			keyID := ""
+			externalID := ""
+			if authn.Bearer != nil {
+				keyID = authn.Bearer.KeyID
+			}
+			if authn.BearerMeta != nil {
+				externalID = authn.BearerMeta.ExternalID
+			}
+			releaseChild, ok := s.admitResellerChildLimits(w, keyID, authn.BearerMeta)
 			if !ok {
 				return
 			}
 			defer releaseChild()
 			slog.Info("reseller child inference request",
 				"reseller_account_id", subject.AccountID,
-				"child_key_id", authn.Bearer.KeyID,
-				"external_id", authn.Bearer.ExternalID,
+				"child_key_id", keyID,
+				"external_id", externalID,
 				"request_id", requestID(r),
 				"path", r.URL.Path,
 			)
@@ -924,7 +932,7 @@ func (s *Server) dispatchSingleModelChat(
 		demand.markGatewayFailure(status, code)
 		return
 	}
-	isChild := isResellerChildBearer(r.Context(), authn.Bearer)
+	isChild := isResellerChildBearer(r.Context(), authn.BearerMeta)
 	if isChild && s.isResellerChildBlockedModel(chat.Model) {
 		demand.markGatewayFailure(http.StatusForbidden, errCodeChildKeyForbidden)
 		writeChildKeyForbidden(w, "Free-tier models are not allowed for this child key")

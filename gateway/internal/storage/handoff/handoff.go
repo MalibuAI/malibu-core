@@ -281,6 +281,20 @@ func (s *Store) ValidateAPIKeyHashLocal(ctx context.Context, keyHash []byte) (st
 	return v, true, err
 }
 
+// GetAPIKeyResellerMeta reads reseller metadata from the local store while the
+// handoff has not moved to the peer, and fails closed with ErrHandedOver
+// afterward instead of reading a stale database. It intentionally stays off
+// handoff.Answers so handoff.Contract does not change.
+func (s *Store) GetAPIKeyResellerMeta(ctx context.Context, keyID string) (storage.ResellerKeyMeta, error) {
+	s.h.mu.Lock()
+	if s.h.state == stateRemote {
+		s.h.mu.Unlock()
+		return storage.ResellerKeyMeta{}, ErrHandedOver
+	}
+	s.h.mu.Unlock()
+	return s.Store.GetAPIKeyResellerMeta(ctx, keyID)
+}
+
 var _ Answers = (*Store)(nil)
 
 // SellerSpend, SellerSuccess and SellerFailure run a seller marketplace write

@@ -717,10 +717,30 @@ func (s *Server) concurrencyLimitForModelWithPolicy(accountID, model string, p *
 
 type authResult struct {
 	Bearer        *storage.KeyValidation
+	BearerMeta    *storage.ResellerKeyMeta
 	WalletSession *walletSessionAuth
 	Demo          bool
 	DemoPayload   auth.DemoPayload
 	DemoToken     string
+}
+
+type resellerKeyMetaStore interface {
+	GetAPIKeyResellerMeta(ctx context.Context, keyID string) (storage.ResellerKeyMeta, error)
+}
+
+var errResellerMetaUnavailable = errors.New("reseller key metadata store unavailable")
+
+// lookupResellerKeyMeta reads reseller key metadata via the read-only handle
+// and fails closed if handoff completed or the store cannot serve it.
+func (s *Server) lookupResellerKeyMeta(ctx context.Context, keyID string) (storage.ResellerKeyMeta, error) {
+	if s.replicationFence.hooks.Answers != nil && s.replicationFence.hooks.Answers.HandedOver() {
+		return storage.ResellerKeyMeta{}, errResellerMetaUnavailable
+	}
+	ms, ok := s.readStore().(resellerKeyMetaStore)
+	if !ok {
+		return storage.ResellerKeyMeta{}, errResellerMetaUnavailable
+	}
+	return ms.GetAPIKeyResellerMeta(ctx, keyID)
 }
 
 func (s *Server) authenticateAny(w http.ResponseWriter, r *http.Request) (authResult, bool) {
@@ -749,11 +769,11 @@ func (s *Server) authenticateAny(w http.ResponseWriter, r *http.Request) (authRe
 		}
 		return authResult{WalletSession: session}, true
 	}
-	validation, ok := s.requireBearer(w, r)
+	validation, meta, ok := s.requireBearerWithMeta(w, r)
 	if !ok {
 		return authResult{}, false
 	}
-	return authResult{Bearer: &validation}, true
+	return authResult{Bearer: &validation, BearerMeta: &meta}, true
 }
 
 func demoCookieValue(r *http.Request) (string, bool) {
@@ -765,15 +785,27 @@ func demoCookieValue(r *http.Request) (string, bool) {
 }
 
 func (s *Server) requireBearer(w http.ResponseWriter, r *http.Request) (storage.KeyValidation, bool) {
+	validation, _, ok := s.requireBearerWithMeta(w, r)
+	return validation, ok
+}
+
+func (s *Server) requireBearerWithMeta(w http.ResponseWriter, r *http.Request) (storage.KeyValidation, storage.ResellerKeyMeta, bool) {
 	header := r.Header.Get("Authorization")
 	token, ok := extractBearerToken(header)
 	if !ok || token == "" {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "missing_bearer_token", "Missing bearer token")
-		return storage.KeyValidation{}, false
+		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 	}
 	if sellermarket.IsSellerAPIKey(token) { // SPEC-056: seller keys only manage offers and payouts
 		writeError(w, http.StatusForbidden, "permission_error", "seller_key_not_for_inference", "Seller keys (ml_seller_) can only use /v1/seller/* routes; use an account API key here")
-		return storage.KeyValidation{}, false
+		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
+	}
+	// Fail closed before key validation RPCs once answer handoff completed so
+	// callers retry on the new primary instead of taking a cross-machine RPC
+	// followed by a local reseller metadata failure.
+	if s.replicationFence.hooks.Answers != nil && s.replicationFence.hooks.Answers.HandedOver() {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "api_key_lookup_unavailable", "API key lookup is unavailable during handoff; retry shortly")
+		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 	}
 	// Key validation reads through the read-only handle (WAL readers), not
 	// the single writer connection, so it never queues behind writes and
@@ -781,44 +813,52 @@ func (s *Server) requireBearer(w http.ResponseWriter, r *http.Request) (storage.
 	validation, err := s.keyMgr.Validate(r.Context(), s.readStore(), token)
 	if errors.Is(err, storage.ErrNotFound) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Invalid API key")
-		return storage.KeyValidation{}, false
+		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "api_key_lookup_failed", "Could not validate API key")
-		return storage.KeyValidation{}, false
+		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 	}
 	if validation.KeyStatus == "revoked" {
 		writeError(w, http.StatusForbidden, "permission_error", "api_key_revoked", "API key revoked")
-		return storage.KeyValidation{}, false
+		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 	}
 	if validation.KeyStatus == "suspended" {
 		writeError(w, http.StatusForbidden, "permission_error", errCodeAPIKeySuspended, "API key suspended")
-		return storage.KeyValidation{}, false
+		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 	}
 	if validation.AccountStatus == "blocked" {
 		writeError(w, http.StatusForbidden, "permission_error", "account_blocked", "Account blocked")
-		return storage.KeyValidation{}, false
+		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 	}
 	if !validation.Active {
 		writeError(w, http.StatusForbidden, "permission_error", "account_inactive", "API key or account is not active")
-		return storage.KeyValidation{}, false
+		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
+	}
+	// Reseller metadata stays off handoff.Contract; look it up locally via
+	// the api_keys PK on the read-only handle and fail closed on any error so
+	// a reseller child or provisioning key can never downgrade to standard.
+	meta, err := s.lookupResellerKeyMeta(r.Context(), validation.KeyID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "api_key_lookup_failed", "Could not validate API key")
+		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 	}
 	// Defense-in-depth key_kind route enforcement (independent of prefix).
-	if validation.KeyKind == storage.KeyKindResellerChild && !resellerChildRouteAllowed(r.Method, r.URL.Path) {
+	if meta.KeyKind == storage.KeyKindResellerChild && !resellerChildRouteAllowed(r.Method, r.URL.Path) {
 		writeChildKeyForbidden(w, "This key can only be used for paid inference endpoints and GET /v1/models")
-		return storage.KeyValidation{}, false
+		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 	}
-	if validation.KeyKind == storage.KeyKindResellerProvisioning {
+	if meta.KeyKind == storage.KeyKindResellerProvisioning {
 		if !resellerProvisioningRouteAllowed(r.Method, r.URL.Path) {
 			writeProvisioningKeyForbidden(w, "This provisioning key can only access /v1/keys* and read-only GET /v1/balance")
-			return storage.KeyValidation{}, false
+			return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 		}
-		if len(validation.IPAllowlist) > 0 && !clientIPAllowed(s.clientIP(r), validation.IPAllowlist) {
+		if len(meta.IPAllowlist) > 0 && !clientIPAllowed(s.clientIP(r), meta.IPAllowlist) {
 			writeError(w, http.StatusForbidden, "permission_error", errCodeProvisioningIPForbidden, "Provisioning key request IP is not in allowlist")
-			return storage.KeyValidation{}, false
+			return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 		}
 	}
-	return validation, true
+	return validation, meta, true
 }
 
 func (s *Server) clientIP(r *http.Request) string {

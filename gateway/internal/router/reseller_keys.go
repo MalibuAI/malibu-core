@@ -76,12 +76,12 @@ func isResellerProvisioningRequest(ctx context.Context) bool {
 	return v
 }
 
-func isResellerChildBearer(ctx context.Context, v *storage.KeyValidation) bool {
-	return isResellerChildRequest(ctx) || (v != nil && v.KeyKind == storage.KeyKindResellerChild)
+func isResellerChildBearer(ctx context.Context, meta *storage.ResellerKeyMeta) bool {
+	return isResellerChildRequest(ctx) || (meta != nil && meta.KeyKind == storage.KeyKindResellerChild)
 }
 
-func isResellerProvisioningBearer(ctx context.Context, v *storage.KeyValidation) bool {
-	return isResellerProvisioningRequest(ctx) || (v != nil && v.KeyKind == storage.KeyKindResellerProvisioning)
+func isResellerProvisioningBearer(ctx context.Context, meta *storage.ResellerKeyMeta) bool {
+	return isResellerProvisioningRequest(ctx) || (meta != nil && meta.KeyKind == storage.KeyKindResellerProvisioning)
 }
 
 // credentialPrefixPresent checks only credential-bearing headers and auth query
@@ -297,24 +297,26 @@ func (g *keyConcurrencyLimiter) acquire(keyID string, limit int) (func(), bool) 
 	}, true
 }
 
-func (s *Server) admitResellerChildLimits(w http.ResponseWriter, v *storage.KeyValidation) (func(), bool) {
-	if v == nil {
+func (s *Server) admitResellerChildLimits(w http.ResponseWriter, keyID string, meta *storage.ResellerKeyMeta) (func(), bool) {
+	if keyID == "" {
 		return func() {}, true
 	}
-	rpm := v.RPMLimit
-	if rpm <= 0 {
-		rpm = defaultResellerChildRPM
+	rpm := defaultResellerChildRPM
+	conc := defaultResellerChildConcurrency
+	if meta != nil {
+		if meta.RPMLimit > 0 {
+			rpm = meta.RPMLimit
+		}
+		if meta.ConcurrencyLimit > 0 {
+			conc = meta.ConcurrencyLimit
+		}
 	}
-	if !s.keyChatStartLimits.allow(v.KeyID, rpm, s.now()) {
+	if !s.keyChatStartLimits.allow(keyID, rpm, s.now()) {
 		w.Header().Set("Retry-After", "60")
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "child_key_rate_limited", "API key rate limit exceeded; retry shortly")
 		return nil, false
 	}
-	conc := v.ConcurrencyLimit
-	if conc <= 0 {
-		conc = defaultResellerChildConcurrency
-	}
-	release, ok := s.keyConcurrency.acquire(v.KeyID, conc)
+	release, ok := s.keyConcurrency.acquire(keyID, conc)
 	if !ok {
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "child_key_concurrency_limit", "Too many concurrent requests for this API key; retry when one finishes")
 		return nil, false
@@ -422,15 +424,15 @@ func (s *Server) fetchResellerStatus(ctx context.Context, accountID, reqID strin
 }
 
 func (s *Server) handleCreateChildKey(w http.ResponseWriter, r *http.Request) {
-	validation, ok := s.requireBearer(w, r)
+	validation, meta, ok := s.requireBearerWithMeta(w, r)
 	if !ok {
 		return
 	}
-	if validation.KeyKind == storage.KeyKindResellerChild {
+	if meta.KeyKind == storage.KeyKindResellerChild {
 		writeChildKeyForbidden(w, "Child keys cannot create keys")
 		return
 	}
-	if s.callerIsBudgetLockedForMutation(w, r, validation) {
+	if s.callerIsBudgetLockedForMutation(w, r, validation, meta) {
 		return
 	}
 	rs, ok := s.store.(resellerStore)
@@ -583,7 +585,7 @@ func (s *Server) handleCreateChildKey(w http.ResponseWriter, r *http.Request) {
 		Key:                keyRec,
 		AllowedModels:      canonModels,
 		DefaultTrustTier:   trustTierStandard,
-		Actor:              validation.KeyKind,
+		Actor:              meta.KeyKind,
 		RequestID:          requestID(r),
 		MaxActiveChildKeys: resellerStatus.MaxActiveChildKeys,
 		MintLimitPerMinute: sqlite.DefaultResellerMintPerMinute,
@@ -688,7 +690,7 @@ func (s *Server) handleCreateChildKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetKey(w http.ResponseWriter, r *http.Request, keyID string) {
-	validation, ok := s.requireBearer(w, r)
+	validation, meta, ok := s.requireBearerWithMeta(w, r)
 	if !ok {
 		return
 	}
@@ -710,7 +712,7 @@ func (s *Server) handleGetKey(w http.ResponseWriter, r *http.Request, keyID stri
 		writeError(w, http.StatusInternalServerError, "server_error", "api_key_lookup_failed", "Could not load API key")
 		return
 	}
-	if validation.KeyKind == storage.KeyKindResellerProvisioning && key.KeyKind != storage.KeyKindResellerChild {
+	if meta.KeyKind == storage.KeyKindResellerProvisioning && key.KeyKind != storage.KeyKindResellerChild {
 		writeProvisioningKeyForbidden(w, "Provisioning keys can only inspect child keys")
 		return
 	}
@@ -733,7 +735,7 @@ func (s *Server) handleGetKey(w http.ResponseWriter, r *http.Request, keyID stri
 		out["suspended_at"] = key.SuspendedAt.UTC().Format(time.RFC3339Nano)
 	}
 	if berr == nil {
-		locked := validation.KeyKind == storage.KeyKindResellerChild || validation.KeyKind == storage.KeyKindResellerProvisioning
+		locked := meta.KeyKind == storage.KeyKindResellerChild || meta.KeyKind == storage.KeyKindResellerProvisioning
 		for k, v := range keyBudgetPublicFields(b, locked) {
 			if k != "key_id" {
 				out[k] = v
@@ -748,15 +750,15 @@ func (s *Server) handleGetKey(w http.ResponseWriter, r *http.Request, keyID stri
 }
 
 func (s *Server) handleTopUpChildKey(w http.ResponseWriter, r *http.Request, keyID string) {
-	validation, ok := s.requireBearer(w, r)
+	validation, meta, ok := s.requireBearerWithMeta(w, r)
 	if !ok {
 		return
 	}
-	if validation.KeyKind == storage.KeyKindResellerChild {
+	if meta.KeyKind == storage.KeyKindResellerChild {
 		writeChildKeyForbidden(w, "Child keys cannot top up budgets")
 		return
 	}
-	if s.callerIsBudgetLockedForMutation(w, r, validation) {
+	if s.callerIsBudgetLockedForMutation(w, r, validation, meta) {
 		return
 	}
 	rs, ok := s.store.(resellerStore)
@@ -876,7 +878,7 @@ func (s *Server) handleTopUpChildKey(w http.ResponseWriter, r *http.Request, key
 		return
 	}
 	// Mask spend_alert_webhook_url for provisioning keys just like GET/PATCH.
-	out := keyBudgetPublicFields(b, validation.KeyKind == storage.KeyKindResellerProvisioning)
+	out := keyBudgetPublicFields(b, meta.KeyKind == storage.KeyKindResellerProvisioning)
 	out["external_id"] = key.ExternalID
 	respJSON, _ := json.Marshal(out)
 	if saveErr := rs.SaveResellerIdempotency(callCtx, storage.IdempotencyRecord{
@@ -903,11 +905,11 @@ func (s *Server) handleTopUpChildKey(w http.ResponseWriter, r *http.Request, key
 }
 
 func (s *Server) handleRevokeChildKey(w http.ResponseWriter, r *http.Request, keyID string) {
-	validation, ok := s.requireBearer(w, r)
+	validation, meta, ok := s.requireBearerWithMeta(w, r)
 	if !ok {
 		return
 	}
-	if validation.KeyKind == storage.KeyKindResellerChild {
+	if meta.KeyKind == storage.KeyKindResellerChild {
 		writeChildKeyForbidden(w, "Child keys cannot revoke keys")
 		return
 	}
@@ -917,7 +919,7 @@ func (s *Server) handleRevokeChildKey(w http.ResponseWriter, r *http.Request, ke
 		return
 	}
 	defer unlock()
-	if validation.KeyKind == storage.KeyKindResellerProvisioning {
+	if meta.KeyKind == storage.KeyKindResellerProvisioning {
 		if keyID == validation.KeyID {
 			writeProvisioningKeyForbidden(w, "Provisioning keys cannot revoke themselves")
 			return
@@ -940,10 +942,10 @@ func (s *Server) handleRevokeChildKey(w http.ResponseWriter, r *http.Request, ke
 			writeProvisioningKeyForbidden(w, "Provisioning keys can only revoke child keys")
 			return
 		}
-	} else if s.callerIsBudgetLockedForMutation(w, r, validation) {
+	} else if s.callerIsBudgetLockedForMutation(w, r, validation, meta) {
 		return
 	}
-	if err := s.store.RevokeAPIKeyForAccount(r.Context(), validation.AccountID, keyID, validation.KeyKind, requestID(r)); err != nil {
+	if err := s.store.RevokeAPIKeyForAccount(r.Context(), validation.AccountID, keyID, meta.KeyKind, requestID(r)); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "invalid_request_error", "api_key_not_found", "API key not found")
 			return
@@ -959,11 +961,11 @@ func (s *Server) handleRevokeChildKey(w http.ResponseWriter, r *http.Request, ke
 	writeJSON(w, http.StatusOK, map[string]any{"status": "revoked", "key_id": keyID})
 }
 
-func (s *Server) callerIsBudgetLockedForMutation(w http.ResponseWriter, r *http.Request, validation storage.KeyValidation) bool {
-	if validation.KeyKind == storage.KeyKindResellerProvisioning {
+func (s *Server) callerIsBudgetLockedForMutation(w http.ResponseWriter, r *http.Request, validation storage.KeyValidation, meta storage.ResellerKeyMeta) bool {
+	if meta.KeyKind == storage.KeyKindResellerProvisioning {
 		return false
 	}
-	if validation.KeyKind == storage.KeyKindResellerChild {
+	if meta.KeyKind == storage.KeyKindResellerChild {
 		writeChildKeyForbidden(w, "Child keys cannot manage keys")
 		return true
 	}

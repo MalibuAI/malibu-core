@@ -1285,7 +1285,10 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	// last good public listing (publicModelsStaleServeWindow). Account-specific
 	// additions are missing until the coordinator is back; admission still
 	// enforces every per-key rule.
-	isChild := isResellerChildBearer(r.Context(), authn.Bearer)
+	isChild := isResellerChildBearer(r.Context(), authn.BearerMeta)
+	if isChild {
+		r = r.WithContext(withResellerChildKey(r.Context()))
+	}
 	if isChild && authn.Bearer != nil {
 		if err := s.syncKeyAllowedModels(r.Context(), authn.Bearer, requestID(r)); err != nil {
 			writeKeyBudgetsUnavailable(w)

@@ -28,6 +28,8 @@ import (
 // fakeUnlimitedStripe is an in-memory Stripe for Unlimited card flows.
 type fakeUnlimitedStripe struct {
 	onRenewalChange func() // runs after a cancel_at_period_end write
+	onCheckout      func() // runs after a Checkout page is made
+	openPages       []any  // the answer to a list of open Checkout pages
 	// loseRenewalReply and failDelete apply that many cancel_at_period_end
 	// writes, or refuse that many deletes, and answer 500.
 	loseRenewalReply, failDelete int
@@ -164,7 +166,12 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				f.checkoutSessions[idem] = sessID
 			}
 		}
+		if f.onCheckout != nil {
+			f.onCheckout()
+		}
 		write(map[string]any{"id": sessID, "url": "https://checkout.stripe.com/c/pay/" + sessID})
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/checkout/sessions" && f.openPages != nil:
+		write(map[string]any{"object": "list", "data": f.openPages, "has_more": false})
 	case len(parts) == 3 && parts[1] == "subscriptions":
 		sub, ok := f.subs[parts[2]]
 		if !ok {

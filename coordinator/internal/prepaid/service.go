@@ -227,6 +227,7 @@ type Service struct {
 	planStopsRetryAt time.Time
 	planStopsCursor  billing.UnfinishedPlanStop
 	planStopFailures map[billing.UnfinishedPlanStop]int
+	planStopBudget   time.Duration // of one pass
 	// passStopLocks serializes Pass stop calls per account.
 	passStopLocks       sync.Map
 	passCheckoutLimiter passCheckoutRateLimiter
@@ -244,7 +245,7 @@ type Service struct {
 }
 
 func New(cfg Config, store Store) *Service {
-	s := &Service{cfg: cfg, store: store, baseHDTickBudget: baseHDReconcileTickBudget, baseHDLookupTimeout: baseHDScanTimeout, baseHDHeadStrikes: map[string]int{}, baseHDCatchUpStrikes: map[string]int{}, tronTickBudget: tronReconcileTickBudget, client: &http.Client{Timeout: facilitatorTimeout}, now: time.Now, wait: settleWait, poll: settlePoll}
+	s := &Service{cfg: cfg, store: store, baseHDTickBudget: baseHDReconcileTickBudget, baseHDLookupTimeout: baseHDScanTimeout, baseHDHeadStrikes: map[string]int{}, baseHDCatchUpStrikes: map[string]int{}, tronTickBudget: tronReconcileTickBudget, planStopBudget: planStopPassCap, client: &http.Client{Timeout: facilitatorTimeout}, now: time.Now, wait: settleWait, poll: settlePoll}
 	s.cfg.PayTo = strings.ToLower(cfg.PayTo)
 	if canon, err := payout.ParseAndCanonicalizeEIP55(strings.TrimSpace(cfg.VerifyingContract)); err == nil {
 		s.verifyingContract = canon

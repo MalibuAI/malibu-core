@@ -301,8 +301,8 @@ func TestMatchedLockCoversLaterSubscription(t *testing.T) {
 	f.lock("a", "pass")
 	f.pass("m", "pass")
 	f.stops("m pass period_end sub_p_m")
-	f.must(f.s.RecordFailedPlanPayment(f.ctx, "sub_p_m", 1, f.now))
-	f.must(f.s.RecordFailedPlanPayment(f.ctx, "sub_p_o", 1, f.now))
+	f.must(f.s.RecordFailedPlanPayment(f.ctx, "m", "pass", "sub_p_m", 1, f.now))
+	f.must(f.s.RecordFailedPlanPayment(f.ctx, "o", "pass", "sub_p_o", 1, f.now))
 	var subs string
 	f.must(f.s.db.QueryRowContext(f.ctx, `SELECT COALESCE(GROUP_CONCAT(stripe_subscription_id), '') FROM plan_failed_payments`).Scan(&subs))
 	if subs != "sub_p_m" {

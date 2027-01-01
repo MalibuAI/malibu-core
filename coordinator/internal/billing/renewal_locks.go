@@ -407,42 +407,35 @@ func (s *Store) LockPlanRenewalForBan(ctx context.Context, accountID, plan, mode
 // RecordFailedPlanPayment notes, right before a period_end operator stop ends an
 // unpaid subscription, that Stripe tried its last payment for periodStartMs and
 // failed. A renewal that was not charged yet is unpaid too, but nothing failed.
-// It records only while an active operator period_end lock covers subID and no
-// active operator "now" lock exists for that account and plan.
+// It records only while an active operator period_end lock covers subID
+// (directly or via a matched lock while matching is on) and no active operator
+// "now" lock exists for the account and plan.
 const recordFailedPlanPaymentSQL = `
 INSERT OR IGNORE INTO plan_failed_payments (stripe_subscription_id, period_start_ms, recorded_at_utc)
 SELECT ?1, ?2, ?3
  WHERE EXISTS (
          SELECT 1 FROM plan_renewal_locks o
-          WHERE o.stripe_subscription_id = ?1 AND o.source = 'operator'
+          WHERE o.account_id = ?4 AND o.plan = ?5 AND o.source = 'operator'
             AND o.mode = 'period_end' AND o.released_at_utc = '' AND ` + lockCountsSQL + `
-            AND NOT EXISTS (SELECT 1 FROM plan_renewal_locks n
-                             WHERE n.account_id = o.account_id AND n.plan = o.plan
-                               AND n.source = 'operator' AND n.mode = 'now'
-                               AND n.released_at_utc = '')
-       ) OR EXISTS (
-         SELECT 1 FROM (
-           SELECT account_id, 'pass' AS plan FROM pass_subscriptions WHERE stripe_subscription_id = ?1
-           UNION ALL
-           SELECT account_id, 'unlimited' AS plan FROM unlimited_subscriptions WHERE stripe_subscription_id = ?1
-         ) sub
-         CROSS JOIN plan_renewal_locks o INDEXED BY idx_plan_renewal_locks_operator
-           ON o.account_id = sub.account_id AND o.plan = sub.plan
-          AND o.mode = 'period_end' AND o.source = 'operator' AND o.released_at_utc = ''
-          AND o.matched_ban_id + o.matched_lock_id > 0 AND ` + banMatchingOnSQL + `
-         WHERE NOT EXISTS (SELECT 1 FROM plan_renewal_locks n
-                            WHERE n.account_id = o.account_id AND n.plan = o.plan
-                              AND n.source = 'operator' AND n.mode = 'now'
-                              AND n.released_at_utc = '')
+            AND (o.stripe_subscription_id = ?1
+                 OR (o.matched_ban_id + o.matched_lock_id > 0
+                     AND ((?5 = 'pass' AND EXISTS (SELECT 1 FROM pass_subscriptions p WHERE p.account_id = ?4 AND p.stripe_subscription_id = ?1))
+                          OR (?5 = 'unlimited' AND EXISTS (SELECT 1 FROM unlimited_subscriptions u WHERE u.account_id = ?4 AND u.stripe_subscription_id = ?1)))))
+       )
+   AND NOT EXISTS (
+         SELECT 1 FROM plan_renewal_locks n
+          WHERE n.account_id = ?4 AND n.plan = ?5
+            AND n.source = 'operator' AND n.mode = 'now'
+            AND n.released_at_utc = ''
        )`
 
-func (s *Store) RecordFailedPlanPayment(ctx context.Context, subID string, periodStartMs int64, now time.Time) error {
-	subID = strings.TrimSpace(subID)
-	if subID == "" || periodStartMs < 0 {
+func (s *Store) RecordFailedPlanPayment(ctx context.Context, accountID, plan, subID string, periodStartMs int64, now time.Time) error {
+	accountID, subID = strings.TrimSpace(accountID), strings.TrimSpace(subID)
+	if accountID == "" || !ValidRenewalLockPlan(plan) || subID == "" || periodStartMs < 0 {
 		return nil
 	}
 	_, err := s.changeRenewalLock(ctx, nil, recordFailedPlanPaymentSQL,
-		subID, periodStartMs, now.UTC().Format(time.RFC3339Nano))
+		subID, periodStartMs, now.UTC().Format(time.RFC3339Nano), accountID, plan)
 	return err
 }
 
@@ -450,11 +443,13 @@ const recordStoppedPlanSubscriptionSQL = `
 INSERT OR IGNORE INTO plan_stopped_subscriptions (stripe_subscription_id, account_id, plan, stopped_at_utc)
 SELECT ?1, ?2, ?3, ?4
  WHERE EXISTS (SELECT 1 FROM plan_renewal_locks WHERE account_id = ?2 AND plan = ?3 AND source = 'operator' AND released_at_utc = '' AND ` + lockCountsSQL + `)
+    OR EXISTS (SELECT 1 FROM plan_renewal_locks INDEXED BY idx_plan_renewal_locks_automatic WHERE stripe_subscription_id = ?1 AND account_id = ?2 AND plan = ?3 AND source = 'automatic' AND released_at_utc = '')
     OR EXISTS (SELECT 1 FROM subscription_bans WHERE account_id = ?2 AND released_at_utc = '')`
 
-// RecordStoppedPlanSubscription records that an operator lock or ban ended
-// subID, so late payments remain recognized as Malibu-stopped even after a
-// matched lock is released or matching is turned off.
+// RecordStoppedPlanSubscription records that an operator lock, automatic Pass
+// lock, or ban ended subID, so late payments remain recognized as Malibu-stopped
+// (refunded without a rejection strike) even after a lock is released or
+// matching is turned off.
 func (s *Store) RecordStoppedPlanSubscription(ctx context.Context, accountID, plan, subID string, now time.Time) error {
 	accountID, subID = strings.TrimSpace(accountID), strings.TrimSpace(subID)
 	if accountID == "" || !ValidRenewalLockPlan(plan) || subID == "" {

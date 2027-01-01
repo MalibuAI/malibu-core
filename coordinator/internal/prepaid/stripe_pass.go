@@ -466,9 +466,9 @@ func (s *Service) CancelPass(ctx context.Context, accountID string) error {
 
 // SetPassCancelAtPeriodEnd sets cancel_at_period_end on a Pass Stripe
 // subscription and mirrors the updated status into the ledger (best-effort,
-// idempotent). When cancel is true it serializes with stopPass and re-checks
-// that a renewal lock or ban is still active before calling Stripe. It never
-// revokes the subscription or alters credits.
+// idempotent). When cancel is true it is stopPass, while a renewal lock or ban is
+// active: a Pass whose current period is unpaid ends at once. It never revokes
+// the subscription or alters credits.
 func (s *Service) SetPassCancelAtPeriodEnd(ctx context.Context, subID string, cancel bool) error {
 	ps, _, ok := s.passCard()
 	if !ok {
@@ -486,14 +486,9 @@ func (s *Service) SetPassCancelAtPeriodEnd(ctx context.Context, subID string, ca
 		if !found {
 			return ErrPassNoSubscription
 		}
-		v, _ := s.passStopLocks.LoadOrStore(sub.AccountID, &sync.Mutex{})
-		mu := v.(*sync.Mutex)
-		mu.Lock()
-		defer mu.Unlock()
-		stopped, err := ps.PlanStopped(ctx, sub.AccountID, billing.RenewalLockPlanPass, subID)
-		if err != nil || !stopped {
-			return err
-		}
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), planStopCap)
+		defer stopCancel()
+		return s.stopPass(stopCtx, sub.AccountID, subID, false, stillStoppedCheck(ps, sub.AccountID, billing.RenewalLockPlanPass))
 	}
 	st, err := s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, subID, cancel)
 	if err != nil {
@@ -902,6 +897,14 @@ func (s *Service) handlePassSubscriptionEvent(ctx context.Context, eventID, subI
 	func() {
 		defer mu.Unlock()
 		if !alreadyRevoked {
+			// Again: a payment may have succeeded, or a stop ended it, during the wait.
+			if st, syncErr = s.stripeClient.RetrieveSubscription(ctx, subID); syncErr != nil {
+				return
+			}
+			if acct, _, ok := passSubscriptionAccount(st); st.ID != subID || !ok || acct != accountID {
+				syncErr = billing.ErrStripeCustomerMismatch
+				return
+			}
 			if st, syncErr = s.reapplyRenewalLock(ctx, ps, st, accountID, billing.RenewalLockPlanPass); syncErr != nil {
 				return
 			}

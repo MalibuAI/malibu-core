@@ -61,7 +61,7 @@ type renewalLockStore interface {
 	ForgetReleasedCard(ctx context.Context, listID, fingerprint string) error
 	NoteSubscriptionSignIns(ctx context.Context, accountID, rawHashes string, now time.Time) error
 	NoteSubscriptionCard(ctx context.Context, accountID, fingerprint string, now time.Time) error
-	RecordFailedPlanPayment(ctx context.Context, subID string, periodStartMs int64, now time.Time) error
+	RecordFailedPlanPayment(ctx context.Context, accountID, plan, subID string, periodStartMs int64, now time.Time) error
 	RecordStoppedPlanSubscription(ctx context.Context, accountID, plan, subID string, now time.Time) error
 	RevokeUnlimited(ctx context.Context, in billing.RevokeUnlimitedInput, now time.Time) (billing.RevokeUnlimitedResult, error)
 	GetUnlimitedCardSubscription(ctx context.Context, accountID string) (billing.UnlimitedCardSubscription, bool, error)
@@ -168,8 +168,11 @@ func (s *Service) BanSubscriptions(ctx context.Context, accountID, mode, note st
 	for _, plan := range plans {
 		// Again, for a plan that started while the ban was written, gated on
 		// this exact ban still being active so a concurrent unban leaves no
-		// orphan lock.
-		c, pErr := s.lockAndStopPlanForBan(stopCtx, ls, accountID, plan, mode, note, banID)
+		// orphan lock. Bound each plan individually so one stalled call cannot
+		// consume the whole ban budget.
+		planCtx, planCancel := context.WithTimeout(stopCtx, planStopCap)
+		c, pErr := s.lockAndStopPlanForBan(planCtx, ls, accountID, plan, mode, note, banID)
+		planCancel()
 		changed, err = changed || c, errors.Join(err, pErr)
 	}
 	s.closeRefusedCheckouts(stopCtx, accountID, "")
@@ -202,13 +205,16 @@ func (s *Service) lockAndStopPlan(ctx context.Context, ls renewalLockStore, acco
 	if changed, err = ls.LockPlanRenewal(ctx, accountID, plan, billing.RenewalLockSourceOperator, mode, subID, note, s.now().UTC()); err != nil {
 		return changed, err
 	}
-	ctx = context.WithoutCancel(ctx)
+	// The caller leaving must not stop the work in Stripe; a slow Stripe does,
+	// and the retry finishes it.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), planStopCap)
+	defer cancel()
 	return changed, errors.Join(s.stopPlan(ctx, ls, accountID, plan, mode, subID), s.endUnfinishedPurchase(ctx, ls, accountID, plan))
 }
 
 // lockAndStopPlanForBan records a lock only while banID is still active, then
 // stops the plan. If the ban was already lifted, it skips Stripe and leaves no
-// orphan lock.
+// orphan lock. The caller limits ctx.
 func (s *Service) lockAndStopPlanForBan(ctx context.Context, ls renewalLockStore, accountID, plan, mode, note string, banID int64) (changed bool, err error) {
 	subID, running, err := s.runningPlan(ctx, ls, accountID, plan)
 	if err != nil || !running {
@@ -218,7 +224,6 @@ func (s *Service) lockAndStopPlanForBan(ctx context.Context, ls renewalLockStore
 	if err != nil || !locked {
 		return changed, err
 	}
-	ctx = context.WithoutCancel(ctx)
 	return changed, errors.Join(s.stopPlan(ctx, ls, accountID, plan, mode, subID), s.endUnfinishedPurchase(ctx, ls, accountID, plan))
 }
 
@@ -233,7 +238,7 @@ func (s *Service) endUnfinishedPurchase(ctx context.Context, ls renewalLockStore
 	return s.endUnlimitedCard(ctx, accountID, stillStoppedCheck(ls, accountID, plan))
 }
 
-func stillStoppedCheck(ls renewalLockStore, accountID, plan string) func(context.Context, string) (bool, error) {
+func stillStoppedCheck(ls renewalLockReader, accountID, plan string) func(context.Context, string) (bool, error) {
 	return func(ctx context.Context, subID string) (bool, error) {
 		return ls.PlanStopped(ctx, accountID, plan, subID)
 	}
@@ -352,7 +357,7 @@ func (s *Service) stopPass(ctx context.Context, accountID, subID string, atOnce 
 		}
 	}
 	if !modeNow {
-		if err := s.recordFailedPlanPayment(ctx, st); err != nil {
+		if err := s.recordFailedPlanPayment(ctx, st, accountID, billing.RenewalLockPlanPass); err != nil {
 			return err
 		}
 	}
@@ -403,17 +408,18 @@ func (s *Service) renewalUnpaid(ctx context.Context, st stripeSubscription) (boo
 // recordFailedPlanPayment keeps, before a stop ends st, that its last payment
 // failed: the customer's email says so. Afterwards Stripe only shows an ended
 // subscription.
-func (s *Service) recordFailedPlanPayment(ctx context.Context, st stripeSubscription) error {
+func (s *Service) recordFailedPlanPayment(ctx context.Context, st stripeSubscription, accountID, plan string) error {
 	ls, ok := s.store.(renewalLockStore)
 	if !ok || st.ID == "" || (st.Status != "past_due" && st.Status != "unpaid") {
 		return nil
 	}
-	return ls.RecordFailedPlanPayment(ctx, st.ID, stripeSecToMs(st.CurrentPeriodStart), s.now().UTC())
+	return ls.RecordFailedPlanPayment(ctx, accountID, plan, st.ID, stripeSecToMs(st.CurrentPeriodStart), s.now().UTC())
 }
 
-// recordStoppedPlanSubscription keeps, before an operator or matched lock ends
-// subID, that Malibu stopped it, so late payments are refunded without a strike
-// even after a matched lock is released or matching is turned off.
+// recordStoppedPlanSubscription keeps, before an operator, automatic Pass, or
+// matched lock ends subID, that Malibu stopped it, so late payments are
+// refunded without a strike even after a lock is released or matching is turned
+// off.
 func (s *Service) recordStoppedPlanSubscription(ctx context.Context, accountID, plan, subID string) error {
 	ls, ok := s.store.(renewalLockStore)
 	if !ok || accountID == "" || subID == "" {
@@ -453,7 +459,7 @@ func (s *Service) startPlanStopRetry(ctx context.Context) {
 }
 
 func (s *Service) retryPlanStops(parentCtx context.Context, ls renewalLockStore) {
-	ctx, cancel := context.WithTimeout(parentCtx, planStopPassCap)
+	ctx, cancel := context.WithTimeout(parentCtx, s.planStopBudget)
 	defer cancel()
 	now := s.now().UTC()
 	startedEmpty := s.planStopsCursor.AccountID == ""
@@ -598,9 +604,7 @@ func (s *Service) reapplyRenewalLock(ctx context.Context, locks renewalLockReade
 	if !stripeSubscriptionLive(st.Status) || strings.HasPrefix(st.Status, "incomplete") {
 		return st, nil
 	}
-	stillStopped := func(ctx context.Context, subID string) (bool, error) {
-		return locks.PlanStopped(ctx, accountID, plan, subID)
-	}
+	stillStopped := stillStoppedCheck(locks, accountID, plan)
 	if ok, err := stillStopped(ctx, st.ID); err != nil || !ok {
 		return st, err
 	}
@@ -613,7 +617,7 @@ func (s *Service) reapplyRenewalLock(ctx context.Context, locks renewalLockReade
 		if ok, err := stillStopped(ctx, st.ID); err != nil || !ok {
 			return st, err
 		}
-		if err = s.recordFailedPlanPayment(ctx, st); err != nil {
+		if err = s.recordFailedPlanPayment(ctx, st, accountID, plan); err != nil {
 			return st, err
 		}
 		if err = s.recordStoppedPlanSubscription(ctx, accountID, plan, st.ID); err != nil {

@@ -575,10 +575,20 @@ func (s *Server) handleEHBPChat(
 		demand.markGatewayFailure(status, code)
 		return
 	}
+	isChild := isResellerChildBearer(r.Context(), authn.BearerMeta)
+	if isChild && s.isResellerChildBlockedModel(requestedModel) {
+		demand.markGatewayFailure(http.StatusForbidden, errCodeChildKeyForbidden)
+		writeChildKeyForbidden(w, "Free-tier models are not allowed for this child key")
+		return
+	}
 
 	if teeModel, isTEE, matchErr := s.matchEHBPTEEModel(r.Context(), requestedModel); matchErr != nil {
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
 		writeServiceUnavailable(w, r, writeError)
+		return
+	} else if isChild && isTEE && s.isResellerChildBlockedModel(teeModel.ID) {
+		demand.markGatewayFailure(http.StatusForbidden, errCodeChildKeyForbidden)
+		writeChildKeyForbidden(w, "Free-tier models are not allowed for this child key")
 		return
 	} else if gated && isTEE && !gatedkey.ModelListed(teeModel.ID) {
 		demand.markGatewayFailure(http.StatusForbidden, errCodeGatedKeyForbidden)

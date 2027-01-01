@@ -842,8 +842,12 @@ func (s *Server) requireBearerWithMeta(w http.ResponseWriter, r *http.Request) (
 	// a reseller child or provisioning key can never downgrade to standard.
 	meta, err := s.lookupResellerKeyMeta(r.Context(), validation.KeyID)
 	if err != nil {
-		if errors.Is(err, errResellerMetaUnavailable) || errors.Is(err, handoff.ErrHandedOver) {
+		if errors.Is(err, handoff.ErrHandedOver) {
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "api_key_lookup_unavailable", "API key lookup is unavailable during handoff; retry shortly")
+			return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
+		}
+		if errors.Is(err, errResellerMetaUnavailable) {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "api_key_lookup_unavailable", "API key lookup is temporarily unavailable; retry shortly")
 			return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 		}
 		writeError(w, http.StatusInternalServerError, "server_error", "api_key_lookup_failed", "Could not validate API key")

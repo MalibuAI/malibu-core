@@ -123,6 +123,27 @@ func TestRefuseAllOnTopOfOnePlan(t *testing.T) {
 	})
 }
 
+// Refusing one plan closes the open pages of that plan only.
+func TestRefusalClosesPagesOfThePlan(t *testing.T) {
+	forEachPlan(t, func(t *testing.T, plan string) {
+		p := startPlan(t, plan)
+		if _, err := p.store.BindStripeCustomer(context.Background(), "acct_x", "cus_acct_x", *p.now); err != nil {
+			t.Fatal(err)
+		}
+		for _, product := range []string{"unlimited", "pass", ""} {
+			p.fake.openPages = append(p.fake.openPages, map[string]any{"id": "cs_" + product, "status": "open", "metadata": map[string]any{"account_id": "acct_x", "malibu_product": product}})
+		}
+		if _, err := p.LockPlanRenewal(context.Background(), "acct_x", plan, "terms"); err != nil {
+			t.Fatal(err)
+		}
+		for _, product := range []string{"unlimited", "pass", ""} {
+			if closed := len(p.fake.forms["POST /v1/checkout/sessions/cs_"+product+"/expire"]) > 0; closed != (product == plan) {
+				t.Errorf("page %q closed: %t", product, closed)
+			}
+		}
+	})
+}
+
 // Refusing Unlimited ends a purchase that is not finished, and refunds a payment
 // that still arrives. No plan ran, so there is no email.
 func TestRefuseUnlimitedEndsUnfinishedPurchase(t *testing.T) {
@@ -140,20 +161,6 @@ func TestRefuseUnlimitedEndsUnfinishedPurchase(t *testing.T) {
 	if got, err := store.ListPlanNonRenewalNotices(ctx, 0, 100, now.Add(time.Hour)); err != nil || len(got) != 0 {
 		t.Fatalf("notices %+v %v", got, err)
 	}
-}
-
-// deadlineStore records the time limit of the last lock check.
-type deadlineStore struct {
-	*billing.Store
-	left time.Duration
-}
-
-func (s *deadlineStore) PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error) {
-	s.left = 0
-	if end, ok := ctx.Deadline(); ok && ctx.Err() == nil {
-		s.left = time.Until(end)
-	}
-	return s.Store.PlanStopped(ctx, accountID, plan, subID)
 }
 
 // leavingStore is a caller that leaves as soon as the refusal is written.

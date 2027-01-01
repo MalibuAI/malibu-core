@@ -182,7 +182,7 @@ func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "revocation_disabled", "Unlimited plan revocation is disabled (unlimited_plan.revocation_enabled), so a running Unlimited Plan cannot end at once and the refusal may not be recorded; check the account's state, or use mode period_end")
 		return
 	case errors.Is(err, prepaid.ErrStripeUpstream), errors.Is(err, prepaid.ErrUnlimitedCardUnavailable), errors.Is(err, prepaid.ErrPassCardUnavailable):
-		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "The refusal is saved, but stopping the plan in Stripe did not finish, so it may still renew. It is tried again every few minutes; check renewal_off, or stop the subscription in Stripe")
+		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "The refusal is saved, but the work in Stripe did not finish, so a plan may still renew or a started purchase may still be open. Send the same request again, which is safe, until it succeeds; then check renewal_off")
 		return
 	default:
 		h.unavailable(w, err, req.AccountID)
@@ -195,8 +195,23 @@ func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	}
 	writeJSON(w, http.StatusOK, struct {
 		Changed bool `json:"changed"`
-		billing.RenewalLockStatus
-	}{changed, st})
+		refusalState
+	}{changed, newRefusalState(st)})
+}
+
+// refusalState is the account's state, with a warning about an ID that is
+// probably mistyped.
+type refusalState struct {
+	Warning string `json:"warning,omitempty"`
+	billing.RenewalLockStatus
+}
+
+func newRefusalState(st billing.RenewalLockStatus) refusalState {
+	out := refusalState{RenewalLockStatus: st}
+	if !st.AccountKnown {
+		out.Warning = "The ledger has no records of this account ID. Check it for a typing mistake; only a customer who never paid or used a plan has none"
+	}
+	return out
 }
 
 func (h *PlanNonRenewalHandler) get(w http.ResponseWriter, r *http.Request) {
@@ -220,7 +235,7 @@ func (h *PlanNonRenewalHandler) get(w http.ResponseWriter, r *http.Request) {
 		h.unavailable(w, err, accountID)
 		return
 	}
-	writeJSON(w, http.StatusOK, st)
+	writeJSON(w, http.StatusOK, newRefusalState(st))
 }
 
 func (h *PlanNonRenewalHandler) unavailable(w http.ResponseWriter, err error, accountID string) {

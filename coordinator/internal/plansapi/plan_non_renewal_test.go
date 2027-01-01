@@ -137,9 +137,39 @@ func TestSubscriptionRefusalRoutes(t *testing.T) {
 	now = now.Add(time.Minute)
 	locker.now = now
 	do(locker, http.MethodPost, refuse, k, strings.Replace(all, "acct_x", "acct_y", 1))
+	// Not listed: a lock that came with "all", and an automatic one.
+	for acct, source := range map[string]string{"acct_y": billing.RenewalLockSourceOperator, "acct_z": billing.RenewalLockSourceAutomatic} {
+		if changed, err := store.LockPlanRenewal(context.Background(), acct, "pass", source, billing.RenewalLockModePeriodEnd, "sub_z", "terms", now); err != nil || !changed {
+			t.Fatalf("lock %s: %v %v", acct, changed, err)
+		}
+	}
 	want := `{"refusals":[{"account_id":"acct_y","plan":"all","note":"terms","refused_at_utc":"2026-12-30T12:01:00Z"},{"account_id":"acct_x","plan":"pass","note":"terms","refused_at_utc":"2026-12-30T12:00:00Z"}]}`
 	if rec := do(locker, http.MethodGet, refuse, k, ""); strings.TrimSpace(rec.Body.String()) != want {
 		t.Fatalf("list %d %s", rec.Code, rec.Body)
+	}
+}
+
+// An ID without any records is accepted, but every answer says so.
+func TestRefusalOfUnknownAccount(t *testing.T) {
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	if err := store.SyncAccountGoogle(context.Background(), "acct_real", "8001", now); err != nil {
+		t.Fatal(err)
+	}
+	h := NewPlanNonRenewalHandler(AdminDeps{OperatorKey: "k", Store: store, RenewalLocker: stubRenewalLocker{store: store, now: now}, Logger: zerolog.Nop()})
+	for acct, known := range map[string]bool{"acct_real": true, "acct_typo": false} {
+		for _, body := range []string{`"plan":"pass"`, `"plan":"all","mode":"now"`, ""} {
+			req := httptest.NewRequest(http.MethodPost, AdminSubscriptionRefusalPath, strings.NewReader(`{"account_id":"`+acct+`","note":"x",`+body+`}`))
+			if body == "" {
+				req = httptest.NewRequest(http.MethodGet, AdminSubscriptionRefusalPath+"?account_id="+acct, nil)
+			}
+			req.Header.Set("Authorization", "Bearer k")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if got := rec.Body.String(); rec.Code != 200 || !strings.Contains(got, fmt.Sprintf(`"account_known":%t`, known)) || strings.Contains(got, `"warning"`) == known {
+				t.Fatalf("%s %s: %d %s", acct, body, rec.Code, got)
+			}
+		}
 	}
 }
 

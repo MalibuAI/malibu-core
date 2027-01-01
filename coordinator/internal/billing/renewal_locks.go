@@ -131,6 +131,9 @@ type RenewalLockPlanState struct {
 // RenewalLockStatus is an account's lock state for the operator.
 type RenewalLockStatus struct {
 	AccountID string `json:"account_id"`
+	// AccountKnown is false when the ledger has no sign-in, balance, Stripe
+	// customer or plan of the account: a new customer, or a mistyped ID.
+	AccountKnown bool `json:"account_known"`
 	// Refused names the active refusals of the account: "all" and, decided on
 	// their own, "pass" and "unlimited".
 	Refused             []string               `json:"refused"`
@@ -540,7 +543,17 @@ func (s *Store) RenewalLockStatusFor(ctx context.Context, accountID string, now 
 	if err := s.fillRenewalLock(ctx, accountID, row.StripeSubscriptionID, &pass); err != nil {
 		return RenewalLockStatus{}, err
 	}
-	out := RenewalLockStatus{AccountID: accountID, Plans: []RenewalLockPlanState{unlimited, pass}}
+	out := RenewalLockStatus{AccountID: accountID, AccountKnown: unlimited.Active || pass.Active, Plans: []RenewalLockPlanState{unlimited, pass}}
+	for _, known := range []func(context.Context, allowanceDB, string) (bool, error){accountHasSignInTx, prepaidKnownTx, func(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
+		return hasRow(ctx, q, "stripe customer", `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_customers WHERE account_id = ?)`, accountID)
+	}} {
+		if out.AccountKnown {
+			break
+		}
+		if out.AccountKnown, err = known(ctx, s.db, accountID); err != nil {
+			return RenewalLockStatus{}, err
+		}
+	}
 	if out.Locks, err = s.listRenewalLocks(ctx, `WHERE account_id = ?`, accountID); err != nil {
 		return RenewalLockStatus{}, err
 	}

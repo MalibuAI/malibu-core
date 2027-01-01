@@ -414,7 +414,7 @@ type deadlineStore struct {
 
 func (s *deadlineStore) PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error) {
 	s.left = 0
-	if end, ok := ctx.Deadline(); ok {
+	if end, ok := ctx.Deadline(); ok && ctx.Err() == nil {
 		s.left = time.Until(end)
 	}
 	return s.Store.PlanStopped(ctx, accountID, plan, subID)

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,7 +67,7 @@ type tronChain interface {
 	GetNowBlockTimestampMs(ctx context.Context) (int64, error)
 	GetTransactionByID(ctx context.Context, txid string) (*tronTransaction, error)
 	GetTransactionInfoByID(ctx context.Context, txid string) (*tronTransactionInfo, error)
-	ListRecentTRC20To(ctx context.Context, tronAddress, usdtContract string, limit int) ([]string, error)
+	ListRecentTRC20To(ctx context.Context, tronAddress, usdtContract string, limit int, minAmount int64) (txids []string, fullPage bool, err error)
 }
 
 // TronRPCEndpointConfig configures one Tron HTTP API endpoint.
@@ -201,8 +202,11 @@ func (c *httpTronRPCClient) GetTransactionInfoByID(ctx context.Context, txid str
 // MUST pass full dual-RPC verification across all configured endpoints. The list
 // is newest first and includes transfers that are still confirming, so the buyer
 // can see them. verifyTronTRC20Tx decides when one is final.
-func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, usdtContract string, limit int) ([]string, error) {
-	if limit <= 0 || limit > 50 {
+//
+// Transactions listed in full that pay less than minAmount are left out, so
+// small unwanted transfers cannot crowd out a real deposit.
+func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, usdtContract string, limit int, minAmount int64) (txids []string, fullPage bool, err error) {
+	if limit <= 0 || limit > 200 {
 		limit = 20
 	}
 	q := url.Values{}
@@ -215,31 +219,49 @@ func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, 
 		Success bool `json:"success"`
 		Data    []struct {
 			TransactionID string `json:"transaction_id"`
+			Value         string `json:"value"`
+			BlockTime     int64  `json:"block_timestamp"`
 		} `json:"data"`
 	}
 	if _, err := c.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !resp.Success {
-		return nil, errors.New("tron rpc trc20 list returned success=false")
+		return nil, false, errors.New("tron rpc trc20 list returned success=false")
 	}
-	seen := make(map[string]struct{}, len(resp.Data))
-	out := make([]string, 0, min(len(resp.Data), limit))
-	for _, item := range resp.Data {
+	rows := resp.Data[:min(len(resp.Data), limit)]
+	fullPage = len(rows) == limit
+	type listedTx struct {
+		total *big.Int
+		keep  bool // the total is unknown or may be incomplete
+	}
+	byID := make(map[string]*listedTx, len(rows))
+	ids := make([]string, 0, len(rows))
+	for _, item := range rows {
 		txid := strings.ToLower(strings.TrimSpace(item.TransactionID))
 		if !tronTxIDPattern.MatchString(txid) {
 			continue
 		}
-		if _, dup := seen[txid]; dup {
-			continue
+		tx := byID[txid]
+		if tx == nil {
+			tx = &listedTx{total: new(big.Int)}
+			byID[txid] = tx
+			ids = append(ids, txid)
 		}
-		seen[txid] = struct{}{}
-		out = append(out, txid)
-		if len(out) >= limit {
-			break
+		// Transactions of the last block on a full page may have more
+		// transfers on the next page.
+		cut := fullPage && item.BlockTime == rows[len(rows)-1].BlockTime
+		if v, ok := new(big.Int).SetString(item.Value, 10); ok && v.Sign() >= 0 && !cut {
+			tx.total.Add(tx.total, v)
+		} else {
+			tx.keep = true
 		}
 	}
-	return out, nil
+	minTotal := big.NewInt(minAmount)
+	return slices.DeleteFunc(ids, func(id string) bool {
+		tx := byID[id]
+		return !tx.keep && tx.total.Cmp(minTotal) < 0
+	}), fullPage, nil
 }
 
 type tronTransferVerification struct {
@@ -296,22 +318,44 @@ func verifyTronTRC20Tx(
 		unconfirmed      bool
 	)
 
+	// Ask every endpoint at the same time; the first failure settles it.
+	type answer struct {
+		i    int
+		head uint64
+		tx   *tronTransaction
+		info *tronTransactionInfo
+		err  error
+	}
+	lookupCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	answers := make(chan answer, len(rpcs))
 	for i, rpc := range rpcs {
-		head, err := rpc.GetNowBlock(ctx)
-		if err != nil {
-			return tronTransferVerification{retryable: true, err: err}
+		go func() {
+			a := answer{i: i}
+			// An unknown transaction costs one call, not three.
+			a.tx, a.err = rpc.GetTransactionByID(lookupCtx, txid)
+			if a.err == nil && a.tx != nil {
+				if a.head, a.err = rpc.GetNowBlock(lookupCtx); a.err == nil {
+					a.info, a.err = rpc.GetTransactionInfoByID(lookupCtx, txid)
+				}
+			}
+			answers <- a
+		}()
+	}
+	byRPC := make([]answer, len(rpcs))
+	for range rpcs {
+		a := <-answers
+		if a.err != nil {
+			return tronTransferVerification{retryable: true, err: a.err}
 		}
-		tx, err := rpc.GetTransactionByID(ctx, txid)
-		if err != nil {
-			return tronTransferVerification{retryable: true, err: err}
-		}
-		info, err := rpc.GetTransactionInfoByID(ctx, txid)
-		if err != nil {
-			return tronTransferVerification{retryable: true, err: err}
-		}
-		if tx == nil || info == nil || info.BlockNumber == 0 || info.BlockTimeStamp <= 0 {
+		if a.tx == nil || a.info == nil || a.info.BlockNumber == 0 || a.info.BlockTimeStamp <= 0 {
 			return tronTransferVerification{final: false, retryable: true}
 		}
+		byRPC[a.i] = a
+	}
+
+	for i, a := range byRPC {
+		head, tx, info := a.head, a.tx, a.info
 		if !strings.EqualFold(tx.TxID, txid) || !strings.EqualFold(info.ID, txid) {
 			return tronTransferVerification{retryable: true, err: errors.New("Tron RPC returned mismatched txid")}
 		}

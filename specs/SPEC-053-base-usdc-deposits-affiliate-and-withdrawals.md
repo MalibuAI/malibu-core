@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.9
+**Version:** 0.3.10
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -307,6 +307,13 @@ USDT on Tron (6 decimals; `1 USDT base unit = 1 credit = $0.000001`):
     non-creditable/reverted/wrong-contract transfers, `409 tx_already_credited`
     on replay, and `503 prepaid_unavailable` on transient RPC failure or
     disagreement.
+  - The gateway limits `POST /v1/balance/deposit-tx`, for every rail, to 40
+    requests a minute and 300 a day per account, and 120 a minute and 900 a
+    day per client IP (an IPv6 /64 counts as one; each allowance refills
+    evenly over its period) (`429 rate_limited`
+    with `Retry-After`). The coordinator also looks up at most 250 submitted
+    Tron transactions an hour for all accounts together, then answers `503
+    prepaid_unavailable`. Background crediting does not use this allowance.
 - **Watch-only `xpub` constraint and immutable address assignment:**
   - Coordinator configuration MUST accept only a BIP-32 extended public key
     (`xpub`, non-hardened child derivation `m/44'/195'/0'/0/i`) and MUST reject
@@ -343,8 +350,19 @@ USDT on Tron (6 decimals; `1 USDT base unit = 1 credit = $0.000001`):
     checks an address every tick for 2 hours after the buyer last opened it,
     then every 10 minutes for 7 days, and every tick while a transfer to it is
     confirming. When more addresses are due than fit in a tick, the recently
-    opened ones go first and a quarter of the tick is kept for the others
-    (v0.3.8).
+    opened ones go first and a quarter of the tick is kept for the others.
+    An address that is not checked every tick is checked again after a minute
+    when a check could not decide every listed transfer. The first
+    address checked moves behind the other due addresses even when time runs
+    out on it. A transfer counts
+    as confirming, and is shown to the buyer, only when every endpoint agrees on
+    it; the oldest one is shown. A shown transfer that is missing from the
+    listing is verified directly and stays shown unless the listing is
+    complete and an endpoint no longer has it. Listed transactions that pay less than `min_deposit_credits` in
+    total are not verified or recorded; submitting one still returns the reason.
+    A pass that could not finish the addresses it picked up, or found a transfer
+    missing on an endpoint, logs one warning with counts
+    (v0.3.10).
 
 ### SPEC-053-R007 - Watch-only Base USDC per-account HD deposits (`prepaid.base_hd`)
 

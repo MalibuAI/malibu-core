@@ -33,6 +33,8 @@ type TronDepositAddress struct {
 	TronHexAddress  string `json:"tron_hex_address"`
 	CreatedAtUTC    string `json:"created_at_utc"`
 	IsIdle          bool   `json:"-"`
+	// ViewedAtUTC is set by RecentlyViewedTronDepositAddresses.
+	ViewedAtUTC string `json:"-"`
 }
 
 func tronTxHashKey(txidLower string) string {
@@ -179,7 +181,7 @@ func (s *Store) RecentlyViewedTronDepositAddresses(ctx context.Context, since, a
 
 func (s *Store) listTronWatch(ctx context.Context, viewedFrom, viewedBefore, checkedBefore string, limit int, isIdle bool) ([]TronDepositAddress, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.created_at_utc
+SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.created_at_utc, viewed_at_utc
   FROM (
         SELECT account_id, checked_at_utc, viewed_at_utc
           FROM prepaid_tron_watch
@@ -197,7 +199,7 @@ SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.c
 	for rows.Next() {
 		var a TronDepositAddress
 		var idx int64
-		if err := rows.Scan(&a.AccountID, &idx, &a.TronAddress, &a.TronHexAddress, &a.CreatedAtUTC); err != nil {
+		if err := rows.Scan(&a.AccountID, &idx, &a.TronAddress, &a.TronHexAddress, &a.CreatedAtUTC, &a.ViewedAtUTC); err != nil {
 			return nil, err
 		}
 		a.DerivationIndex = uint32(idx)

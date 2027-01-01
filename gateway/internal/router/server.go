@@ -157,6 +157,9 @@ type Server struct {
 	programInflight          map[string]int
 	programFallbackLimitOnce sync.Once
 	programFallbackLimits    *requestRateLimiter
+	depositTxLimitsOnce      sync.Once
+	depositTxAccountLimits   *requestRateLimiter
+	depositTxIPLimits        *requestRateLimiter
 	identitySyncMu           sync.Mutex
 	identitySyncNext         map[string]time.Time
 	// identitySyncDoneForTest, when set (only by tests), is called after each

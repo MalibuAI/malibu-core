@@ -172,6 +172,15 @@ func TestPassPaceEndpointsAndFollowUps(t *testing.T) {
 	if rec := callInt(http.MethodPost, "/internal/plans/pass/pace", `{"tier":"deep"}`, ""); rec.Code != http.StatusOK || card.cancelAtEndCalls != 2 {
 		t.Fatalf("disabled pacing should no-op, got %d/%d", rec.Code, card.cancelAtEndCalls)
 	}
+	// An operator who sets the same tier again retries it too.
+	cfg.AbusePacing.Enabled = true
+	store.SetPassPlanConfig(cfg)
+	reqD, recD := httptest.NewRequest(http.MethodPost, AdminPassPacePath, bytes.NewReader([]byte(`{"account_id":"acct_p2b","tier":"deep"}`))), httptest.NewRecorder()
+	reqD.Header.Set("Authorization", "Bearer op-tok")
+	admH.ServeHTTP(recD, reqD)
+	if recD.Code != http.StatusOK || card.cancelAtEndCalls != 3 {
+		t.Fatalf("operator deep again should retry, got %d/%d", recD.Code, card.cancelAtEndCalls)
+	}
 	reqU, recU := httptest.NewRequest(http.MethodPost, AdminPassPacePath, bytes.NewReader([]byte(`{"account_id":"acct_p2b","tier":"none"}`))), httptest.NewRecorder()
 	admH.ServeHTTP(recU, reqU)
 	if recU.Code != http.StatusUnauthorized {

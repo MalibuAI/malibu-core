@@ -249,9 +249,13 @@ VALUES ('acct_n', ?, 'monthly', 1, ?, ?, ?, ?, '', '')`, sub, status, off, ms(pe
 VALUES ('acct_n', ?, 'sub_p', ?, ?, ?, ?, '', '')`, tier, status, off, ms(periodEnd), ended)
 	}
 	failed := func(f fx, sub string) {
+		plan := RenewalLockPlanUnlimited
+		if strings.HasPrefix(sub, "sub_p") {
+			plan = RenewalLockPlanPass
+		}
 		f.Helper()
 		for range 2 { // a repeated stop records it again
-			if err := f.s.RecordFailedPlanPayment(ctx, sub, ms(0), t0); err != nil {
+			if err := f.s.RecordFailedPlanPayment(ctx, "acct_n", plan, sub, ms(0), t0); err != nil {
 				f.Fatal(err)
 			}
 		}
@@ -483,7 +487,7 @@ VALUES ('acct_n', ?, 'sub_p', ?, ?, ?, ?, '', '')`, tier, status, off, ms(period
 			pass(f, "pass", "canceled", 0, month, 1)
 			passPaid(f, -month)
 			op(f, "pass", "period_end", "sub_p")
-			if err := f.s.RecordFailedPlanPayment(ctx, "sub_p", ms(-month), t0); err != nil {
+			if err := f.s.RecordFailedPlanPayment(ctx, "acct_n", "pass", "sub_p", ms(-month), t0); err != nil {
 				f.Fatal(err)
 			}
 		}, 2, ""},
@@ -692,6 +696,39 @@ func TestLockPlanRenewalForBanRejectsReleasedBan(t *testing.T) {
 	}
 	if err := store.PlanRenewalAllowed(ctx, "acct_ban", "unlimited", "sub_1"); err != nil {
 		t.Fatalf("orphan lock created: %v", err)
+	}
+}
+
+// A failed payment is noted only for the plan and account of an active
+// period-end lock, and not when a stop at once covers the plan too.
+func TestRecordFailedPlanPayment(t *testing.T) {
+	ctx, now := context.Background(), time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		modes         []string
+		account, plan string
+		want          int
+	}{
+		"period end":    {[]string{"period_end"}, "acct_f", "pass", 1},
+		"also now":      {[]string{"period_end", "now"}, "acct_f", "pass", 0},
+		"only now":      {[]string{"now"}, "acct_f", "pass", 0},
+		"other account": {[]string{"period_end"}, "acct_g", "pass", 0},
+		"other plan":    {[]string{"period_end"}, "acct_f", "unlimited", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newTestStripeBillingStore(t)
+			for _, mode := range tc.modes {
+				if _, err := store.LockPlanRenewal(ctx, "acct_f", "pass", "operator", mode, "sub_f", "terms", now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.RecordFailedPlanPayment(ctx, tc.account, tc.plan, "sub_f", 0, now); err != nil {
+				t.Fatal(err)
+			}
+			var n int
+			if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plan_failed_payments`).Scan(&n); err != nil || n != tc.want {
+				t.Fatalf("%d rows, want %d: %v", n, tc.want, err)
+			}
+		})
 	}
 }
 

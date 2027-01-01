@@ -647,7 +647,7 @@ func (s *Service) cancelUnlimitedNow(ctx context.Context, us UnlimitedCardStore,
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), planStopCap)
 	defer cancel()
 	if recordFailed {
-		if err := s.recordFailedPlanPayment(ctx, st); err != nil {
+		if err := s.recordFailedPlanPayment(ctx, st, accountID, billing.RenewalLockPlanUnlimited); err != nil {
 			return err
 		}
 	}
@@ -1323,6 +1323,10 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 	func() {
 		mu.Lock()
 		defer mu.Unlock()
+		// Again: a payment may have succeeded, or a stop ended it, during the wait.
+		if st, lockErr = s.stripeClient.RetrieveSubscription(ctx, subID); lockErr != nil {
+			return
+		}
 		// Before the ledger sync, so that a locked plan never shows there as running
 		// to the end of a period that is not paid.
 		if !alreadyCanceled {
@@ -1333,7 +1337,7 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 		syncErr = s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, syncEventTimeMs)
 	}()
 	if lockErr != nil {
-		s.cfg.Logger.Warn().Err(lockErr).Str("event_id", eventID).Str("subscription_id", subID).Msg("unlimited webhook: enforce renewal lock failed")
+		s.cfg.Logger.Warn().Err(lockErr).Str("event_id", eventID).Str("subscription_id", subID).Msg("unlimited webhook: reread subscription or enforce renewal lock failed")
 		return unlimitedFail(lockErr)
 	}
 	if err := syncErr; err != nil {

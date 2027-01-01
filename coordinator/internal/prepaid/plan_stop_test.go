@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,13 +35,13 @@ func (s *listedStops) UnfinishedPlanStopsAfter(_ context.Context, after billing.
 	return s.stops[i:min(len(s.stops), i+limit)], nil
 }
 
-func (s *listedStops) PlanRenewalAllowed(ctx context.Context, _, _, subID string) error {
+func (s *listedStops) PlanStopped(ctx context.Context, _, _, subID string) (bool, error) {
 	s.checked = append(s.checked, subID)
 	if subID == s.slow {
 		<-ctx.Done()
-		return ctx.Err()
+		return false, ctx.Err()
 	}
-	return nil
+	return false, nil
 }
 
 func newListedStops(t *testing.T, n int) (*Service, *listedStops, *time.Time) {
@@ -289,4 +292,179 @@ func TestStopClosesOnlyPlanPages(t *testing.T) {
 			})
 		}
 	})
+}
+
+// An automatic stop of a Pass follows the same rule as another stop: a paid
+// period runs out, and an unpaid one ends at once.
+func TestAutomaticPassStop(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		status, invoice string
+		during          bool // the period begins while renewal is turned off
+		ended           bool
+	}{
+		"paid":               {"active", "paid", false, false},
+		"not charged yet":    {"active", "draft", false, true},
+		"payment failed":     {"past_due", "open", false, true},
+		"begins in the stop": {"active", "draft", true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := startPlan(t, billing.RenewalLockPlanPass)
+			*p.now = p.end.Add(time.Minute)
+			if tc.during {
+				p.fake.onRenewalChange = p.rollOver
+			} else {
+				p.rollOver()
+			}
+			p.fake.subs["sub_x"]["status"], p.fake.invoices["in_x2"]["status"] = tc.status, tc.invoice
+			if err := p.SetPassCancelAtPeriodEnd(ctx, "sub_x", true); err != nil || p.fake.subs["sub_x"]["cancel_at_period_end"] != false {
+				t.Fatalf("stopped without a lock: %v", err)
+			}
+			if _, err := p.store.LockPlanRenewal(ctx, "acct_x", billing.RenewalLockPlanPass, billing.RenewalLockSourceAutomatic, billing.RenewalLockModePeriodEnd, "sub_x", "auto", *p.now); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.SetPassCancelAtPeriodEnd(ctx, "sub_x", true); err != nil {
+				t.Fatal(err)
+			}
+			row, ok, err := p.store.GetPassSubscriptionByID(ctx, "sub_x")
+			if err != nil || !ok || (row.Status == "canceled") != tc.ended || (len(p.fake.deleted) == 1) != tc.ended {
+				t.Fatalf("ledger %+v %v %v, ended %v", row, ok, err, p.fake.deleted)
+			}
+			if !tc.ended && !row.CancelAtPeriodEnd {
+				t.Fatal("renewal is still on")
+			}
+			if left, err := p.store.UnfinishedPlanStops(ctx, 10, *p.now); err != nil || len(left) != 0 {
+				t.Fatalf("unfinished %+v %v", left, err)
+			}
+		})
+	}
+}
+
+// A payment that succeeds while a subscription event waits for another stop
+// keeps its period: the event reads the subscription again after the wait.
+func TestEventReadsSubscriptionAfterWaiting(t *testing.T) {
+	forEachPlan(t, func(t *testing.T, plan string) {
+		p := startPlan(t, plan)
+		*p.now = p.end.Add(time.Minute)
+		p.rollOver()
+		p.fake.subs["sub_x"]["status"], p.fake.invoices["in_x2"]["status"] = "past_due", "open"
+		if _, err := p.store.LockPlanRenewal(context.Background(), "acct_x", plan, billing.RenewalLockSourceOperator, billing.RenewalLockModePeriodEnd, "sub_x", "terms", *p.now); err != nil {
+			t.Fatal(err)
+		}
+		var other sync.Mutex // held by another stop
+		other.Lock()
+		locks := &p.unlimitedRenewalLocks
+		if plan == billing.RenewalLockPlanPass {
+			locks = &p.passStopLocks
+		}
+		locks.Store("acct_x", &other)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			p.sendUpdated(t, http.StatusOK)
+		}()
+		select {
+		case <-done:
+			t.Fatal("did not wait")
+		case <-time.After(100 * time.Millisecond):
+		}
+		p.fake.mu.Lock()
+		p.fake.subs["sub_x"]["status"], p.fake.invoices["in_x2"]["status"] = "active", "paid"
+		p.fake.mu.Unlock()
+		other.Unlock()
+		<-done
+		if sub := p.fake.subs["sub_x"]; len(p.fake.deleted) != 0 || sub["cancel_at_period_end"] != true {
+			t.Fatalf("ended %v, subscription %v", p.fake.deleted, sub)
+		}
+	})
+}
+
+// deadlineStore records the time limit of the last lock check.
+type deadlineStore struct {
+	*billing.Store
+	left time.Duration
+}
+
+func (s *deadlineStore) PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error) {
+	s.left = 0
+	if end, ok := ctx.Deadline(); ok {
+		s.left = time.Until(end)
+	}
+	return s.Store.PlanStopped(ctx, accountID, plan, subID)
+}
+
+// A stop goes on when its caller leaves, but not without a time limit.
+func TestPlanStopHasTimeLimit(t *testing.T) {
+	forEachPlan(t, func(t *testing.T, plan string) {
+		for _, ban := range []bool{false, true} {
+			p := startPlan(t, plan)
+			ds := &deadlineStore{Store: p.store}
+			p.Service.store = ds
+			if _, err := p.LockPlanRenewal(context.Background(), "acct_x", plan, "terms", ban); err != nil {
+				t.Fatal(err)
+			}
+			if ds.left <= 0 || ds.left > 2*planStopCap {
+				t.Fatalf("ban=%t: time limit %s", ban, ds.left)
+			}
+		}
+	})
+}
+
+// releasedStore answers only the first check with a lock: it was released
+// during the work.
+type releasedStore struct {
+	*billing.Store
+	checks int
+}
+
+func (s *releasedStore) PlanStopped(context.Context, string, string, string) (bool, error) {
+	s.checks++
+	return s.checks == 1, nil
+}
+
+// The lock is checked again right before the change in Stripe.
+func TestPlanStopChecksLockBeforeWrite(t *testing.T) {
+	forEachPlan(t, func(t *testing.T, plan string) {
+		p := startPlan(t, plan)
+		rs := &releasedStore{Store: p.store}
+		p.Service.store = rs
+		if err := p.stopPlan(context.Background(), rs, "acct_x", plan, billing.RenewalLockModePeriodEnd, "sub_x"); err != nil {
+			t.Fatal(err)
+		}
+		if rs.checks != 2 || p.fake.subs["sub_x"]["cancel_at_period_end"] != false {
+			t.Fatalf("%d checks, subscription %v", rs.checks, p.fake.subs["sub_x"])
+		}
+	})
+}
+
+// A subscription event that names another account than the ledger changes
+// nothing, also when that account is banned.
+func TestEventOfAnotherAccountIsRefused(t *testing.T) {
+	ctx := context.Background()
+	forEachPlan(t, func(t *testing.T, plan string) {
+		p := startPlan(t, plan)
+		if _, err := p.store.BanSubscriptions(ctx, "acct_y", "terms", *p.now); err != nil {
+			t.Fatal(err)
+		}
+		meta := maps.Clone(p.event()["metadata"].(map[string]any))
+		meta["account_id"] = "acct_y"
+		p.fake.subs["sub_x"]["metadata"] = meta
+		rec := postStripeEvent(t, p.Service, *p.now, "evt_y", "customer.subscription.updated", map[string]any{"id": "sub_x", "metadata": meta})
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "customer_mismatch") {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+		if sub := p.fake.subs["sub_x"]; len(p.fake.deleted) != 0 || sub["cancel_at_period_end"] != false {
+			t.Fatalf("ended %v, subscription %v", p.fake.deleted, sub)
+		}
+	})
+}
+
+// A bad note is refused before the plan is looked up.
+func TestLockPlanRenewalChecksNoteFirst(t *testing.T) {
+	svc, _, _, _ := newUnlimitedTestService(t)
+	for _, note := range []string{"", " ", "a\x00b", strings.Repeat("n", 501)} {
+		if _, err := svc.LockPlanRenewal(context.Background(), "acct_none", billing.RenewalLockPlanPass, note, false); !errors.Is(err, billing.ErrPlanInvalidInput) {
+			t.Fatalf("note %q: %v", note, err)
+		}
+	}
 }

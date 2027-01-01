@@ -388,7 +388,7 @@ DELETE FROM settlement_route_snapshot_journal
 		{name: "release matched plan locks", src: "code", class: "admin", sql: releaseMatchLocksSQL,
 			want: []string{"idx_plan_renewal_locks_active"}},
 		{name: "record failed plan payment", src: "code", class: "periodic", sql: recordFailedPlanPaymentSQL,
-			want: []string{"o USING INDEX idx_plan_renewal_locks_active", "idx_plan_renewal_locks_operator (account_id=? AND plan=? AND mode=?"}},
+			want: []string{"o EXISTS USING INDEX idx_plan_renewal_locks_operator (account_id=? AND plan=? AND mode=?)", "n USING COVERING INDEX idx_plan_renewal_locks_operator (account_id=? AND plan=? AND mode=?)"}},
 		// --- periodic: repeated plan stops (renewal_locks.go); s (active bans and locks) and stops (the list built from them) are derived tables ---
 		{name: "unfinished plan stops", src: "code", class: "periodic", sql: unfinishedPlanStopsSQL, allowScan: []string{"s", "stops"},
 			want: []string{"l USING INDEX idx_plan_renewal_locks_active", "idx_unlimited_subscriptions_account (account_id=?)", "idx_pass_subscriptions_account (account_id=?", "idx_plan_renewal_locks_operator (account_id=? AND plan=? AND mode=?)"}},

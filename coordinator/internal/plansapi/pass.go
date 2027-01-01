@@ -370,7 +370,8 @@ const passNonRenewNote = "automatic: deep usage pacing"
 // the deep pacing tier. The lock makes the gateway email the customer; it is
 // written atomically first only while the Pass is live, belongs to accountID,
 // is not already set to cancel at period end, and has no active operator lock.
-// A Stripe failure is finished by the next trigger or subscription event.
+// A Stripe failure is finished by the coordinator's retry, every 10 minutes, or
+// earlier by the next trigger or subscription event.
 func triggerPassNonRenewBestEffort(ctx context.Context, store *billing.Store, card PassCard, logger zerolog.Logger, accountID, subID string, should bool, now time.Time) bool {
 	if !should || subID == "" || card == nil || store == nil {
 		return false

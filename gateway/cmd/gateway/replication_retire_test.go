@@ -737,7 +737,7 @@ func TestPeerServerHelpersValidateRetireDatabases(t *testing.T) {
 		PeerListen:      freePort(t),
 		RetireDatabases: []string{"seller"},
 	}
-	if _, err := startPeerServerWithStatus(o, nil, nil, nil, nil, "gateway", "seller"); err == nil || !strings.Contains(err.Error(), envRetireDatabases) {
+	if _, err := startPeerServerWithStatus(o, nil, nil, nil, nil, nil, "gateway", "seller"); err == nil || !strings.Contains(err.Error(), envRetireDatabases) {
 		t.Fatalf("startPeerServerWithStatus accepted overlapping retire list: %v", err)
 	}
 	if _, err := startStatusOnlyPeerServer(o, map[string]string{"gateway": "/d/gw.db", "seller": "/d/sl.db"}, func() replica.PeerStatus { return replica.PeerStatus{} }); err == nil || !strings.Contains(err.Error(), envRetireDatabases) {

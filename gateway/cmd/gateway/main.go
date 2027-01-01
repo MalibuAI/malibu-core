@@ -783,7 +783,7 @@ func main() {
 			forward = gatewayRouter.PeerForwardHandler(buyerHandler, serving.Load)
 			peerAnswers = peerAnswersHandler(gatewayRouter, store, pairOwner, pairDatabase, serving.Load)
 		}
-		peerServer, err := startPeerServerWithStatus(repl, replSources, statusFn, forward, peerAnswers, sortedMapKeys(replDBs)...)
+		peerServer, err := startPeerServerWithStatus(repl, replSources, statusFn, forward, peerAnswers, peerJournalSource(repl, settlementJournal), sortedMapKeys(replDBs)...)
 		if err != nil {
 			slog.Error("replication primary: start peer listener failed", "error", err)
 			exitCode = 1

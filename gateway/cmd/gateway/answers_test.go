@@ -136,7 +136,7 @@ func TestHeldGatewaySettlesItsAnswersOnThePeer(t *testing.T) {
 	status := func() replica.PeerStatus {
 		return replica.PeerStatus{Role: replica.PeerRolePrimary, Serving: true, Answers: handoff.Contract, Generations: map[string]string{"gateway": generationOf(id, 1)}}
 	}
-	srv, err := startPeerServerWithStatus(peer, nil, status, nil, peerAnswersHandler(next, store, newOwner, database, func() bool { return true }))
+	srv, err := startPeerServerWithStatus(peer, nil, status, nil, peerAnswersHandler(next, store, newOwner, database, func() bool { return true }), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

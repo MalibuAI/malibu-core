@@ -317,6 +317,9 @@ type fileHandle interface {
 // syncBatch groups concurrent durable writers onto a single fsync of file.
 type syncBatch struct {
 	file fileHandle
+	// name is the segment file belongs to; a successful Sync() advances its
+	// durable offset (replication.go).
+	name string
 	done chan struct{}
 	err  error
 }
@@ -363,6 +366,13 @@ type Journal struct {
 	// short write left a torn line in the active one, and a record appended
 	// after it would merge with it on disk.
 	forceRotate bool
+
+	// durable tracks, per segment, the prefix a successful Sync() covered and
+	// the cap a failed one left (replication.go). Guarded by mu.
+	durable map[string]*durableSeg
+	// durableCh is closed and replaced whenever a durable offset advances, so
+	// a replication long-poll can wait for new durable bytes. Guarded by mu.
+	durableCh chan struct{}
 
 	metrics metrics
 }
@@ -422,6 +432,7 @@ func Open(opts Options) (*Journal, error) {
 	}
 	j.ix = ix
 	j.indexed = true
+	j.initDurable(files)
 	var total int64
 	for _, f := range files {
 		total += f.size
@@ -501,7 +512,7 @@ func (j *Journal) syncActive() error {
 	}
 	batch := j.pendingSync
 	if batch == nil {
-		batch = &syncBatch{file: j.file, done: make(chan struct{})}
+		batch = &syncBatch{file: j.file, name: j.segmentName, done: make(chan struct{})}
 		j.pendingSync = batch
 	}
 	j.mu.Unlock()
@@ -534,6 +545,14 @@ func (j *Journal) waitForSyncBatch(batch *syncBatch) error {
 			j.pendingSync = nil
 			j.syncInFlight = true
 			f := lead.file
+			// Every byte appended to the segment so far is in the file
+			// before this Sync() starts, so a success makes all of it
+			// durable. A pending batch always belongs to the active segment
+			// (rotation and Close flush pendingSync first).
+			covered := int64(-1)
+			if lead.name == j.segmentName {
+				covered = j.segmentBytes
+			}
 			j.mu.Unlock()
 
 			err := f.Sync()
@@ -543,6 +562,7 @@ func (j *Journal) waitForSyncBatch(batch *syncBatch) error {
 			}
 
 			j.mu.Lock()
+			j.syncDoneLocked(lead.name, covered, err)
 			lead.err = err
 			close(lead.done)
 			j.syncInFlight = false
@@ -631,6 +651,9 @@ func (j *Journal) appendRecord(rec Record, sync, capped bool) error {
 			n = 0
 		} else {
 			j.forceRotate = true
+			// The torn bytes stay in the file: never serve past where
+			// this write began.
+			j.capDurableLocked(j.segmentName, j.segmentBytes-int64(n))
 		}
 	}
 	j.indexWriteLocked(rec, line, n, err)
@@ -645,7 +668,7 @@ func (j *Journal) appendRecord(rec Record, sync, capped bool) error {
 	}
 	batch := j.pendingSync
 	if batch == nil {
-		batch = &syncBatch{file: j.file, done: make(chan struct{})}
+		batch = &syncBatch{file: j.file, name: j.segmentName, done: make(chan struct{})}
 		j.pendingSync = batch
 	}
 	j.mu.Unlock()
@@ -661,7 +684,9 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 		// forward) must be durable before Prune can unlink their source.
 		pending := j.pendingSync
 		j.pendingSync = nil
-		if err := j.file.Sync(); err != nil {
+		err := j.file.Sync()
+		j.syncDoneLocked(j.segmentName, j.segmentBytes, err)
+		if err != nil {
 			wrapped := fmt.Errorf("settlement journal: fsync segment %s: %w", j.segmentName, err)
 			if pending != nil {
 				pending.err = wrapped
@@ -739,6 +764,7 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 	j.segmentName = name
 	j.segmentBytes = info.Size()
 	j.forceRotate = false
+	j.trackSegmentLocked(name, reopened)
 	if j.ix != nil {
 		seg := j.ix.segment(name)
 		if reopened {
@@ -818,7 +844,9 @@ func (j *Journal) Close() error {
 	var syncErr error
 	if pending := j.pendingSync; pending != nil {
 		j.pendingSync = nil
-		if err := j.file.Sync(); err != nil {
+		err := j.file.Sync()
+		j.syncDoneLocked(j.segmentName, j.segmentBytes, err)
+		if err != nil {
 			j.metrics.incWriteFailures()
 			syncErr = fmt.Errorf("settlement journal: fsync record: %w", err)
 			pending.err = syncErr
@@ -1236,6 +1264,7 @@ func (j *Journal) pruneSegment(name string, before time.Time, modTimes map[strin
 	}
 	j.mu.Lock()
 	delete(j.ix.unlinking, name)
+	delete(j.durable, name)
 	j.totalBytes -= info.Size()
 	if j.totalBytes < 0 {
 		j.totalBytes = 0

@@ -102,6 +102,9 @@ type replicationOptions struct {
 	// main sets the path; it is "" while the marketplace is on.
 	RemoveRetiredSeller bool
 	RetiredSellerPath   string
+	// JournalReplication: envJournalReplication is on. A primary then serves
+	// its settlement journal on the peer listener.
+	JournalReplication bool
 }
 
 var replicaDBNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -339,12 +342,18 @@ func readPeerSeedFile(path string) ([]byte, error) {
 func resolveReplicationOptions(getenv func(string) string) (replicationOptions, error) {
 	get := func(k string) string { return strings.TrimSpace(getenv(k)) }
 	o := replicationOptions{Role: get(envReplicationRole), Interval: defaultReplicationInterval}
+	journalRepl, err := parseJournalReplication(getenv(envJournalReplication))
+	if err != nil {
+		return replicationOptions{}, err
+	}
+	o.JournalReplication = journalRepl
 	switch o.Role {
 	case roleOff:
 		for _, k := range []string{
 			envPeerListen, envPeerURL, envPeerKeySeed, envPeerKeySeedPrevious,
 			envPeerKeySeedFile, envPeerKeySeedPreviousFile, envReplicationInterval,
 			envStandbyListen, envCaddyDataDir, envRetireDatabases, envRemoveRetired,
+			envJournalReplication,
 		} {
 			if get(k) != "" {
 				return replicationOptions{}, fmt.Errorf("%s is set but %s is not", k, envReplicationRole)
@@ -623,7 +632,7 @@ func prepareFence(ctx context.Context, sources map[string]*replica.Source, skip 
 // enabled in the primary's config (even if one failed to open at startup) so
 // standbys can detect config mismatches via GET /peer/v1/databases.
 func startPeerServer(o replicationOptions, sources map[string]*replica.Source, configuredDBs ...string) (*peerServer, error) {
-	return startPeerServerWithStatus(o, sources, nil, nil, nil, configuredDBs...)
+	return startPeerServerWithStatus(o, sources, nil, nil, nil, nil, configuredDBs...)
 }
 
 // forwardHeaderBytes is what the public listener accepts, plus what the
@@ -632,8 +641,9 @@ const forwardHeaderBytes = http.DefaultMaxHeaderBytes + 64<<10
 
 // startPeerServerWithStatus also reports the fence state, and with forward set
 // serves the requests that the former primary forwards, with answers the store
-// calls of the answers that still run there.
-func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica.Source, statusFunc func() replica.PeerStatus, forward, answers http.Handler, configuredDBs ...string) (*peerServer, error) {
+// calls of the answers that still run there. With journalSrc set it also serves
+// the settlement journal's durable bytes (see peerJournalSource).
+func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica.Source, statusFunc func() replica.PeerStatus, forward, answers http.Handler, journalSrc replica.JournalSource, configuredDBs ...string) (*peerServer, error) {
 	id, err := o.peerIdentity()
 	if err != nil {
 		return nil, err
@@ -662,6 +672,7 @@ func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica
 			StatusFunc:   statusFunc,
 			Forward:      forward,
 			Answers:      answers,
+			Journal:      journalSrc,
 		}),
 		ReadHeaderTimeout: 5 * time.Second, // also bounds the TLS handshake
 		ReadTimeout:       time.Minute,
@@ -682,7 +693,7 @@ func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica
 		// databases: the deployment must keep it off public networks.
 		slog.Warn("replication primary: peer listener binds every interface; publish its port to the standby only", "address", o.PeerListen)
 	}
-	slog.Info("replication primary: peer listener up", "address", o.PeerListen, "peer_key", id.Fingerprint(), "databases", len(sources), "configured", configured, "retired", o.RetireDatabases, "certs_enabled", o.CaddyDataDir != "")
+	slog.Info("replication primary: peer listener up", "address", o.PeerListen, "peer_key", id.Fingerprint(), "databases", len(sources), "configured", configured, "retired", o.RetireDatabases, "certs_enabled", o.CaddyDataDir != "", "journal_enabled", journalSrc != nil)
 	return &peerServer{srv: srv, sources: sources}, nil
 }
 

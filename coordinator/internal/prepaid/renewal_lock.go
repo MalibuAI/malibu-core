@@ -178,7 +178,8 @@ func (s *Service) runningPlan(ctx context.Context, ls renewalLockStore, accountI
 
 // lockAndStopPlanForBan records a lock only while banID is still active, then
 // stops the plan. If the ban was already lifted, it skips Stripe and leaves no
-// orphan lock. The caller limits ctx.
+// orphan lock. ctx is the one of BanSubscriptions, which already outlives the
+// caller and has a time limit.
 func (s *Service) lockAndStopPlanForBan(ctx context.Context, ls renewalLockStore, accountID, plan, mode, note string, banID int64) (changed bool, err error) {
 	subID, running, err := s.runningPlan(ctx, ls, accountID, plan)
 	if err != nil || !running {

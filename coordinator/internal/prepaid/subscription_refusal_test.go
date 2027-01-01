@@ -80,6 +80,11 @@ func TestRefuseOnePlan(t *testing.T) {
 		allowed(other, nil)
 		allowed(plan, billing.ErrPlanNotRenewed)
 		notices(1)
+
+		// A lifted refusal does not stand in the way of a new one.
+		refuse(other, true)
+		refusedPlans(t, p.store, "acct_x", *p.now, other, plan)
+		allowed(other, billing.ErrPlanNotRenewed)
 	})
 }
 

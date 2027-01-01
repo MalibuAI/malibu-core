@@ -188,8 +188,8 @@ var cardUseTables = []string{
 
 // SubscriptionBanMatch links an account to another account's ban.
 type SubscriptionBanMatch struct {
-	BanID           int64  `json:"ban_id"`
-	BannedAccountID string `json:"banned_account_id"`
+	BanID           int64  `json:"refusal_id"`
+	BannedAccountID string `json:"refused_account_id"`
 	AccountID       string `json:"account_id"`
 	Kind            string `json:"kind"` // card or sign_in
 	MatchedAtUTC    string `json:"matched_at_utc"`

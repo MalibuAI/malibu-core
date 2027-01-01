@@ -16,7 +16,7 @@ func TestUnlimitedRenewalLock(t *testing.T) {
 	ctx := context.Background()
 	end := now.Add(30 * 24 * time.Hour)
 	const acct, path = "acct_l", "POST /v1/subscriptions/sub_l"
-	lock := func(note string) (bool, error) { return svc.LockPlanRenewal(ctx, acct, "unlimited", note, false) }
+	lock := func(note string) (bool, error) { return svc.LockPlanRenewal(ctx, acct, "unlimited", note) }
 	set := func(k string, v any) {
 		fake.mu.Lock()
 		defer fake.mu.Unlock()
@@ -36,9 +36,6 @@ func TestUnlimitedRenewalLock(t *testing.T) {
 		return got
 	}
 
-	if _, err := lock("no plan"); !errors.Is(err, ErrRenewalLockNoPlan) {
-		t.Fatalf("no plan: %v", err)
-	}
 	fake.addSub("sub_l", acct, "monthly", "active", 1, *now, end)
 	fake.addInvoice("in_l", "sub_l", acct, "pi_l", "subscription_create", "fp_l", billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
 	if rec := postStripeEvent(t, svc, *now, "evt_l", "invoice.paid", map[string]any{"id": "in_l"}); rec.Code != http.StatusOK {
@@ -156,7 +153,7 @@ func TestUnlimitedRenewalLockEndsUnpaidPlan(t *testing.T) {
 	fake.subs["sub_p"]["current_period_start"], fake.subs["sub_p"]["current_period_end"] = end.Unix(), end.Add(30*24*time.Hour).Unix()
 	fake.mu.Unlock()
 	*now = end.Add(24 * time.Hour)
-	if _, err := svc.LockPlanRenewal(ctx, "acct_p", "unlimited", "terms", false); err != nil {
+	if _, err := svc.LockPlanRenewal(ctx, "acct_p", "unlimited", "terms"); err != nil {
 		t.Fatal(err)
 	}
 	// Without a ban the email says that the last payment did not go through.
@@ -202,7 +199,7 @@ func TestPassRenewalLock(t *testing.T) {
 	mint("acct_op", "sub_op", end)
 	mint("acct_auto", "sub_auto", end)
 
-	if changed, err := svc.LockPlanRenewal(ctx, "acct_op", "pass", "terms", false); err != nil || !changed {
+	if changed, err := svc.LockPlanRenewal(ctx, "acct_op", "pass", "terms"); err != nil || !changed {
 		t.Fatalf("lock %v %v", changed, err)
 	}
 	if _, err := store.LockPlanRenewal(ctx, "acct_auto", "pass", billing.RenewalLockSourceAutomatic, "period_end", "sub_auto", "auto", *now); err != nil {
@@ -373,7 +370,7 @@ func TestPlanLockRefusesEarlierPage(t *testing.T) {
 	if !pay("evt_a", "sub_a") {
 		t.Fatal("the first plan was refused")
 	}
-	if _, err := svc.LockPlanRenewal(ctx, acct, "unlimited", "terms", false); err != nil {
+	if _, err := svc.LockPlanRenewal(ctx, acct, "unlimited", "terms"); err != nil {
 		t.Fatal(err)
 	}
 	if !pay("evt_a2", "sub_a") || len(fake.forms["POST /v1/refunds"]) != 0 || len(fake.deleted) != 0 {
@@ -411,9 +408,6 @@ func TestBanEndsUnfinishedPurchase(t *testing.T) {
 			end := now.Add(30 * 24 * time.Hour)
 			fake.addSub("sub_i", "acct_i", "monthly", "incomplete", 1, *now, end)
 			postStripeEvent(t, svc, *now, "evt_i", "customer.subscription.created", map[string]any{"id": "sub_i"})
-			if _, err := svc.LockPlanRenewal(ctx, "acct_i", "unlimited", "terms", false); !errors.Is(err, ErrRenewalLockNoPlan) {
-				t.Fatalf("lock: %v", err)
-			}
 			fake.failDelete = 1
 			if changed, err := svc.BanSubscriptions(ctx, "acct_i", mode, "terms"); !changed || !errors.Is(err, ErrStripeUpstream) {
 				t.Fatalf("stripe down: %v %v", changed, err)
@@ -425,8 +419,8 @@ func TestBanEndsUnfinishedPurchase(t *testing.T) {
 			if rec := postStripeEvent(t, svc, *now, "evt_i2", "invoice.paid", map[string]any{"id": "in_i"}); rec.Code != http.StatusOK || len(fake.forms["POST /v1/refunds"]) != 1 {
 				t.Fatalf("invoice.paid %d %s, refunds %d", rec.Code, rec.Body, len(fake.forms["POST /v1/refunds"]))
 			}
-			if locks, err := store.ActiveRenewalLocks(ctx); err != nil || len(locks) != 0 {
-				t.Fatalf("locks %+v %v", locks, err)
+			if st, err := store.RenewalLockStatusFor(ctx, "acct_i", *now); err != nil || len(st.Locks) != 0 {
+				t.Fatalf("state %+v %v", st, err)
 			}
 			if got, err := store.ListPlanNonRenewalNotices(ctx, 0, 100, now.Add(time.Hour)); err != nil || len(got) != 0 {
 				t.Fatalf("notices %+v %v", got, err)
@@ -740,23 +734,6 @@ func TestBanNowRefusedWhenRevocationDisabled(t *testing.T) {
 	}
 	if st, err := store.RenewalLockStatusFor(ctx, "acct_r", *now); err != nil || st.SubscriptionsBanned || len(st.Locks) != 0 {
 		t.Fatalf("ban/lock committed despite refusal: %+v %v", st, err)
-	}
-}
-
-// LockPlanRenewal with ban=true still bans the account when the named plan is
-// already locked and no longer running.
-func TestLockPlanRenewalBanStillBansWhenPlanLocked(t *testing.T) {
-	svc, store, _, now := newUnlimitedTestService(t)
-	ctx := context.Background()
-	const acct = "acct_b"
-	if _, err := store.LockPlanRenewal(ctx, acct, "unlimited", billing.RenewalLockSourceOperator, billing.RenewalLockModePeriodEnd, "", "terms", *now); err != nil {
-		t.Fatal(err)
-	}
-	if changed, err := svc.LockPlanRenewal(ctx, acct, "unlimited", "terms", true); err != nil || !changed {
-		t.Fatalf("expected ban to be recorded: changed=%v err=%v", changed, err)
-	}
-	if st, err := store.RenewalLockStatusFor(ctx, acct, *now); err != nil || !st.SubscriptionsBanned {
-		t.Fatalf("expected account banned: %+v %v", st, err)
 	}
 }
 

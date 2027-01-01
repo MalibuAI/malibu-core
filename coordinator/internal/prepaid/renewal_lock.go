@@ -12,9 +12,6 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
-// ErrRenewalLockNoPlan: the account has no running plan to stop renewing.
-var ErrRenewalLockNoPlan = errors.New("prepaid: no running plan to lock")
-
 // ErrRenewalLockStoreUnavailable: the backing store does not support renewal locks.
 var ErrRenewalLockStoreUnavailable = errors.New("prepaid: renewal lock store unavailable")
 
@@ -41,7 +38,7 @@ const (
 // renewalLockStore is the billing.Store surface of operator renewal locks and
 // subscription bans.
 type renewalLockStore interface {
-	LockPlanRenewal(ctx context.Context, accountID, plan, source, mode, subID, note string, now time.Time) (bool, error)
+	RefusePlan(ctx context.Context, accountID, plan, note string, now time.Time) (bool, error)
 	LockPlanRenewalForBan(ctx context.Context, accountID, plan, mode, subID, note string, banID int64, now time.Time) (bool, bool, error)
 	BanSubscriptionsWithID(ctx context.Context, accountID, note string, now time.Time, locks ...billing.PlanLock) (int64, bool, error)
 	PlanRenewalAllowed(ctx context.Context, accountID, plan, subID string) error
@@ -71,44 +68,28 @@ type renewalLockStore interface {
 
 var _ renewalLockStore = (*billing.Store)(nil)
 
-// LockPlanRenewal records an operator's decision not to renew one plan of the
-// account and turns its renewal off in Stripe. The lock is written first, so a
-// customer cannot turn renewal back on in between, and stays when Stripe
-// fails: repeating the call, or the reconcile tick, finishes the work. A
+// LockPlanRenewal refuses one plan to the account and turns its renewal off in
+// Stripe if the plan runs; the other plan stays available. The lock is written
+// first, so a customer cannot turn renewal back on in between, and stays when
+// Stripe fails: repeating the call, or the reconcile tick, finishes the work. A
 // subscription with an unpaid period ends at once, as a Console cancel ends it.
-//
-// With ban, the account can have no plan any more: every plan stops renewing.
-func (s *Service) LockPlanRenewal(ctx context.Context, accountID, plan, note string, ban bool) (changed bool, err error) {
+func (s *Service) LockPlanRenewal(ctx context.Context, accountID, plan, note string) (changed bool, err error) {
 	ls, ok := s.store.(renewalLockStore)
 	if !ok {
 		return false, ErrRenewalLockStoreUnavailable
 	}
-	if !billing.ValidRenewalLockPlan(plan) || !billing.ValidRenewalLockNote(note) {
-		return false, billing.ErrPlanInvalidInput
-	}
-	if ban {
-		return s.BanSubscriptions(ctx, accountID, billing.RenewalLockModePeriodEnd, note)
-	}
-	_, running, err := s.runningPlan(ctx, ls, accountID, plan)
-	if err != nil {
+	if changed, err = ls.RefusePlan(ctx, accountID, plan, note, s.now().UTC()); err != nil {
 		return false, err
 	}
-	if !running {
-		// Repeating the call after the plan ended is still a no-op. Only a
-		// direct lock or own ban counts; a lock matched from another account
-		// must not hide ErrRenewalLockNoPlan.
-		stopped, err := ls.PlanStoppedDirect(ctx, accountID, plan, "")
-		if err == nil && !stopped {
-			err = ErrRenewalLockNoPlan
-		}
-		return false, err
+	// As in BanSubscriptions: finish when the caller leaves, within a limit.
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*planStopCap)
+	defer cancel()
+	subID, running, err := s.runningPlan(stopCtx, ls, accountID, plan)
+	if err == nil && running {
+		err = s.stopPlan(stopCtx, ls, accountID, plan, billing.RenewalLockModePeriodEnd, subID)
 	}
-	changed, err = s.lockAndStopPlan(ctx, ls, accountID, plan, billing.RenewalLockModePeriodEnd, note)
-	if err == nil || errors.Is(err, ErrStripeUpstream) {
-		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), planStopCap)
-		defer cancel()
-		s.closeRefusedCheckouts(closeCtx, accountID, plan)
-	}
+	err = errors.Join(err, s.endUnfinishedPurchase(stopCtx, ls, accountID, plan))
+	s.closeRefusedCheckouts(stopCtx, accountID, plan)
 	return changed, err
 }
 
@@ -195,26 +176,10 @@ func (s *Service) runningPlan(ctx context.Context, ls renewalLockStore, accountI
 	return "", running, err
 }
 
-// lockAndStopPlan locks the plan and stops it. Without a running plan it only
-// ends an unfinished purchase; a payment that still arrives is refunded.
-func (s *Service) lockAndStopPlan(ctx context.Context, ls renewalLockStore, accountID, plan, mode, note string) (changed bool, err error) {
-	subID, running, err := s.runningPlan(ctx, ls, accountID, plan)
-	if err != nil || !running {
-		return false, errors.Join(err, s.endUnfinishedPurchase(ctx, ls, accountID, plan))
-	}
-	if changed, err = ls.LockPlanRenewal(ctx, accountID, plan, billing.RenewalLockSourceOperator, mode, subID, note, s.now().UTC()); err != nil {
-		return changed, err
-	}
-	// The caller leaving must not stop the work in Stripe; a slow Stripe does,
-	// and the retry finishes it.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), planStopCap)
-	defer cancel()
-	return changed, errors.Join(s.stopPlan(ctx, ls, accountID, plan, mode, subID), s.endUnfinishedPurchase(ctx, ls, accountID, plan))
-}
-
 // lockAndStopPlanForBan records a lock only while banID is still active, then
 // stops the plan. If the ban was already lifted, it skips Stripe and leaves no
-// orphan lock. The caller limits ctx.
+// orphan lock. ctx is the one of BanSubscriptions, which already outlives the
+// caller and has a time limit.
 func (s *Service) lockAndStopPlanForBan(ctx context.Context, ls renewalLockStore, accountID, plan, mode, note string, banID int64) (changed bool, err error) {
 	subID, running, err := s.runningPlan(ctx, ls, accountID, plan)
 	if err != nil || !running {

@@ -62,7 +62,7 @@ func TestRenewalLockRowsAreAppendOnly(t *testing.T) {
 SELECT account_id, plan, source, mode, stripe_subscription_id, 'edited', 'x' FROM plan_renewal_locks`); err != nil {
 		t.Fatal(err)
 	}
-	if active, err := store.ActiveRenewalLocks(ctx); err != nil || len(active) != 2 || active[0].Note != "terms" || active[1].Note != "terms" {
+	if active, err := store.listRenewalLocks(ctx, `WHERE released_at_utc = ''`); err != nil || len(active) != 2 || active[0].Note != "terms" || active[1].Note != "terms" {
 		t.Fatalf("a lock was replaced: %+v %v", active, err)
 	}
 	if _, err := store.UnlockPlanRenewal(ctx, "acct_p", "pass", "done", now); err != nil {
@@ -85,7 +85,7 @@ SELECT account_id, plan, source, mode, stripe_subscription_id, 'edited', 'x' FRO
 	if err != nil || len(st.Locks) != 2 || !st.Plans[0].Locked || !st.Plans[0].PurchaseRefused || st.Plans[0].Active || st.Plans[1].Locked {
 		t.Fatalf("status %+v %v", st, err)
 	}
-	if active, err := store.ActiveRenewalLocks(ctx); err != nil || len(active) != 1 {
+	if active, err := store.listRenewalLocks(ctx, `WHERE released_at_utc = ''`); err != nil || len(active) != 1 {
 		t.Fatalf("active %+v %v", active, err)
 	}
 }

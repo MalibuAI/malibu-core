@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -58,7 +59,7 @@ type SubscriptionBan struct {
 	ID            int64  `json:"id"`
 	AccountID     string `json:"account_id"`
 	Note          string `json:"note"`
-	BannedAtUTC   string `json:"banned_at_utc"`
+	BannedAtUTC   string `json:"refused_at_utc"`
 	ReleasedAtUTC string `json:"released_at_utc,omitempty"`
 	ReleaseNote   string `json:"release_note,omitempty"`
 }
@@ -193,6 +194,93 @@ func (s *Store) UnbanSubscriptions(ctx context.Context, accountID, note string, 
 DELETE FROM subscription_ban_signals WHERE radar_list_id = '' AND ban_id IN (SELECT id FROM subscription_bans WHERE account_id = ? AND released_at_utc <> '')`, accountID)
 	})
 	return changed, err
+}
+
+// ErrAllSubscriptionsRefused: one plan cannot be refused or allowed by itself
+// while every plan is refused (a subscription ban is active).
+var ErrAllSubscriptionsRefused = errors.New("billing: all subscriptions are refused")
+
+// PlanRefusalAll stands for a refusal of every plan, which is a subscription ban.
+const PlanRefusalAll = "all"
+
+// SubscriptionRefusal is one active refusal that staff decided: of every plan
+// (a subscription ban) or of one plan (an operator lock without a ban).
+type SubscriptionRefusal struct {
+	AccountID    string `json:"account_id"`
+	Plan         string `json:"plan"` // all, pass or unlimited
+	Note         string `json:"note"`
+	RefusedAtUTC string `json:"refused_at_utc"`
+}
+
+// refusedPlanLockSQL is an active refusal of one plan by staff.
+const refusedPlanLockSQL = `released_at_utc = '' AND source = 'operator' AND ban_id = 0 AND matched_ban_id = 0 AND matched_lock_id = 0`
+
+const refusePlanSQL = `
+INSERT INTO plan_renewal_locks (account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc)
+VALUES (?1, ?2, 'operator', 'period_end', COALESCE(CASE ?2
+  WHEN 'pass' THEN (SELECT stripe_subscription_id FROM pass_subscriptions WHERE account_id = ?1 AND status IN (` + passLiveStatusSQL + `) ORDER BY id DESC LIMIT 1)
+  ELSE (SELECT stripe_subscription_id FROM unlimited_subscriptions WHERE account_id = ?1 AND status IN (` + unlimitedLiveStatusSQL + `) AND status <> 'incomplete' ORDER BY id DESC LIMIT 1)
+END, ''), ?3, ?4)
+ON CONFLICT DO NOTHING`
+
+// noBanQ is ErrAllSubscriptionsRefused while the account has an active ban.
+func noBanQ(ctx context.Context, q allowanceDB, accountID string) error {
+	banned, err := subscriptionsBannedQ(ctx, q, accountID)
+	if err == nil && banned {
+		err = ErrAllSubscriptionsRefused
+	}
+	return err
+}
+
+// RefusePlan refuses one plan to the account, whether or not it runs, and is a
+// no-op (changed=false) when that is done already. It changes nothing in Stripe.
+// The running subscription is looked up in the same transaction, so a purchase
+// that completes meanwhile is either named by the lock or refused by it.
+func (s *Store) RefusePlan(ctx context.Context, accountID, plan, note string, now time.Time) (changed bool, err error) {
+	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
+	if accountID == "" || !ValidRenewalLockPlan(plan) || !validAccountFreezeNote(note) {
+		return false, ErrPlanInvalidInput
+	}
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := noBanQ(ctx, conn, accountID); err != nil {
+			return err
+		}
+		res, err := conn.ExecContext(ctx, refusePlanSQL, accountID, plan, note, now.UTC().Format(time.RFC3339Nano))
+		if err != nil {
+			return fmt.Errorf("subscription refusal: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if changed = n > 0; err != nil || !changed {
+			return err
+		}
+		return refreshPlanLockMatchesForAccountTx(ctx, conn, accountID, now)
+	})
+	return changed && err == nil, err
+}
+
+// ActiveSubscriptionRefusals lists the newest active refusals of all accounts.
+func (s *Store) ActiveSubscriptionRefusals(ctx context.Context) ([]SubscriptionRefusal, error) {
+	bans, err := s.ActiveSubscriptionBans(ctx)
+	if err != nil {
+		return nil, err
+	}
+	locks, err := s.listRenewalLocks(ctx, `WHERE `+refusedPlanLockSQL)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SubscriptionRefusal, 0, len(bans)+len(locks))
+	for _, b := range bans {
+		out = append(out, SubscriptionRefusal{b.AccountID, PlanRefusalAll, b.Note, b.BannedAtUTC})
+	}
+	for _, l := range locks {
+		out = append(out, SubscriptionRefusal{l.AccountID, l.Plan, l.Note, l.LockedAtUTC})
+	}
+	slices.SortStableFunc(out, func(a, b SubscriptionRefusal) int {
+		at, _ := time.Parse(time.RFC3339Nano, a.RefusedAtUTC)
+		bt, _ := time.Parse(time.RFC3339Nano, b.RefusedAtUTC)
+		return bt.Compare(at)
+	})
+	return out[:min(len(out), subscriptionBanMaxRows)], nil
 }
 
 // ActiveSubscriptionBans lists the newest active bans of all accounts.

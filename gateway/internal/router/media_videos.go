@@ -205,6 +205,13 @@ func (s *Server) videoUpstreamKey(base string) (string, bool) {
 		}
 		return s.routerBackend.cfg.APIKey, true
 	}
+	if s.routerBackend != nil {
+		if retained := s.routerBackend.retainedVideoKeys.Load(); retained != nil {
+			if key, ok := (*retained)[base]; ok {
+				return key, true
+			}
+		}
+	}
 	return "", false
 }
 
@@ -1662,12 +1669,20 @@ func (s *Server) advanceVideoJob(ctx context.Context, vs videoJobStore, j *stora
 			// (a fixed anchor, so a re-poll yields the same expiry) and
 			// from when completion was observed otherwise. A completed_at in
 			// the future is not trusted.
-			if m, ok := s.matchVideoModel(j.Model); ok && m.ContentTTLSeconds > 0 {
+			ttl := 0
+			if m, ok := s.matchVideoModel(j.Model); ok {
+				ttl = m.ContentTTLSeconds
+			} else if s.routerBackend != nil {
+				if retained := s.routerBackend.retainedVideoTTL.Load(); retained != nil {
+					ttl = (*retained)[j.Model]
+				}
+			}
+			if ttl > 0 {
 				anchor := now
 				if !v.completedAt.IsZero() && !v.completedAt.After(now) {
 					anchor = v.completedAt
 				}
-				v.expiresAt = anchor.Add(time.Duration(m.ContentTTLSeconds) * time.Second).UTC()
+				v.expiresAt = anchor.Add(time.Duration(ttl) * time.Second).UTC()
 			}
 		}
 		next := *j

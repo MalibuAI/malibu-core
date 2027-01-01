@@ -196,12 +196,28 @@
         "seconds"
       ],
       "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "input_reference_mode": { "type": "string", "minLength": 1 }
+            },
+            "required": ["input_reference_mode"]
+          },
+          "then": {
+            "required": ["input_reference"],
+            "properties": {
+              "input_reference": { "const": true }
+            }
+          }
+        }
+      ],
       "properties": {
         "id": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9._/+-]{0,255}$",
           "not": {
-            "pattern": "^(default|malibu/|pool($|[:/])|.*/pool($|/)).*$"
+            "pattern": "^(default$|malibu/|pool($|[:/])|.*/pool($|/)).*$"
           }
         },
         "upstream_id": {
@@ -223,7 +239,7 @@
             "maxLength": 256,
             "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$",
             "not": {
-              "pattern": "^([Dd][Ee][Ff][Aa][Uu][Ll][Tt]|[Mm][Aa][Ll][Ii][Bb][Uu]/|[Pp][Oo][Oo][Ll]($|[:/])|.*/[Pp][Oo][Oo][Ll]($|/)).*$"
+              "pattern": "^([Dd][Ee][Ff][Aa][Uu][Ll][Tt]$|[Mm][Aa][Ll][Ii][Bb][Uu]/|[Pp][Oo][Oo][Ll]($|[:/])|.*/[Pp][Oo][Oo][Ll]($|/)).*$"
             }
           }
         },

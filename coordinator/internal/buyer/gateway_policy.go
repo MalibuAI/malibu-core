@@ -27,6 +27,7 @@ var (
 	gatewayPolicyPublicIDPattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
 	gatewayPolicyCanonicalKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/+-]{0,255}$`)
 	gatewayPolicyRoutedKeyPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9._/+-]{0,255}$`)
+	gatewayPolicyRelayAliasPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$`)
 	gatewayPolicyVideoTokenPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9._:-]{0,63}$`)
 )
 
@@ -967,6 +968,11 @@ func validateGatewayPolicyVideoRelayRoutes(routes []GatewayPolicyVideoRelayRoute
 		if mappedCanon, inPub := pubIDs[r.ID]; inPub && mappedCanon != r.ID {
 			return fmt.Errorf("video_relay_routes[%d].id %q collides with public_model_ids entry for %q", i, r.ID, mappedCanon)
 		}
+		for pub, canon := range pubIDs {
+			if canon == r.ID {
+				return fmt.Errorf("video_relay_routes[%d].id %q cannot be targeted by public_model_ids[%q] (use aliases on video_relay_routes)", i, r.ID, pub)
+			}
+		}
 		if prev, dup := seenExact[strings.ToLower(r.ID)]; dup {
 			return fmt.Errorf("video_relay_routes[%d].id %q collides with %q", i, r.ID, prev)
 		}
@@ -1031,7 +1037,7 @@ func validateGatewayPolicyVideoRelayRoutes(routes []GatewayPolicyVideoRelayRoute
 		owner := r.ID
 		ownAliases := make(map[string]struct{}, len(r.Aliases))
 		for j, rawAlias := range r.Aliases {
-			if rawAlias == "" || strings.TrimSpace(rawAlias) != rawAlias || len(rawAlias) > gatewayPolicyMaxRelayStringLen || hasUnsafePolicyText(rawAlias, false) {
+			if rawAlias == "" || strings.TrimSpace(rawAlias) != rawAlias || !gatewayPolicyRelayAliasPattern.MatchString(rawAlias) || hasUnsafePolicyText(rawAlias, false) {
 				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q is invalid", i, j, rawAlias)
 			}
 			lower := strings.ToLower(rawAlias)
@@ -1047,6 +1053,11 @@ func validateGatewayPolicyVideoRelayRoutes(routes []GatewayPolicyVideoRelayRoute
 			}
 			if mappedCanon, inPub := pubIDs[strings.TrimPrefix(lower, "malibu/")]; inPub && mappedCanon != owner {
 				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q collides with public_model_ids entry for %q", i, j, rawAlias, mappedCanon)
+			}
+			for pub, canon := range pubIDs {
+				if strings.EqualFold(canon, rawAlias) {
+					return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q cannot be targeted by public_model_ids[%q] (use aliases on video_relay_routes)", i, j, rawAlias, pub)
+				}
 			}
 			aliasNorm := billing.NormalizeModelKeyWithOverlay(rawAlias, pubIDs)
 			if aliasNorm == "" || aliasNorm == "default" || isPoolScopedPolicyKey(aliasNorm) {
@@ -1229,7 +1240,7 @@ func (s *Server) ValidateGatewayPolicySnapshot(snap *GatewayPolicySnapshot) erro
 
 func isPoolScopedPolicyKey(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
-	return poolmanifest.IsPoolModelID(lower) || lower == "pool" || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
+	return poolmanifest.IsPoolModelID(lower) || lower == "pool" || strings.HasPrefix(lower, "pool:") || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
 }
 
 // WithGatewayPolicy initializes the server with a pre-verified signed gateway

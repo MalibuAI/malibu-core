@@ -3,6 +3,7 @@ package router
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"strings"
@@ -14,7 +15,7 @@ import (
 func urlOriginString(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
-		return "", fmt.Errorf("invalid origin URL %q", raw)
+		return "", errors.New("invalid origin URL")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	host := strings.ToLower(u.Hostname())
@@ -81,9 +82,6 @@ func resolveMeasuredRelayBinding(cfg config.RouterBackendConfig, liveBaseModels 
 			addLeg(u.BaseURL, u.APIKey)
 		}
 	}
-	for _, vm := range cfg.VideoModels {
-		addLeg(vm.BaseURL, vm.APIKey)
-	}
 
 	switch {
 	case strings.TrimSpace(cfg.RelayBaseURL) != "":
@@ -120,6 +118,97 @@ func resolveMeasuredRelayBinding(cfg config.RouterBackendConfig, liveBaseModels 
 		apiKey = strings.TrimSpace(cfg.APIKey)
 	default:
 		return "", "", errors.New("dynamic relay_routes cannot resolve measured relay API key")
+	}
+
+	return origin, apiKey, nil
+}
+
+// resolveMeasuredVideoRelayBinding derives the measured Relay origin and bearer
+// key for dynamic video_relay_routes without coupling video legs into text
+// relay_routes resolution. Empty vm.BaseURL inherits cfg.BaseURL/cfg.APIKey.
+func resolveMeasuredVideoRelayBinding(cfg config.RouterBackendConfig, liveBaseModels []config.RouterBackendModelConfig) (origin, apiKey string, err error) {
+	var baseOrigin string
+	if strings.TrimSpace(cfg.BaseURL) != "" {
+		if bo, oerr := urlOriginString(cfg.BaseURL); oerr == nil {
+			baseOrigin = bo
+		}
+	}
+
+	videoOrigins := make(map[string]struct{})
+	videoKeysByOrigin := make(map[string]map[string]struct{})
+	addVideoLeg := func(rawURL, key string) {
+		if strings.TrimSpace(rawURL) == "" {
+			rawURL, key = cfg.BaseURL, cfg.APIKey
+		}
+		if !isStrictRelayPathURL(rawURL) {
+			return
+		}
+		o, oerr := urlOriginString(rawURL)
+		if oerr != nil {
+			return
+		}
+		videoOrigins[o] = struct{}{}
+		if trimmedKey := strings.TrimSpace(key); trimmedKey != "" {
+			if videoKeysByOrigin[o] == nil {
+				videoKeysByOrigin[o] = make(map[string]struct{})
+			}
+			videoKeysByOrigin[o][trimmedKey] = struct{}{}
+		}
+	}
+	for _, vm := range cfg.VideoModels {
+		addVideoLeg(vm.BaseURL, vm.APIKey)
+	}
+
+	var fallbackOrigin, fallbackKey string
+	var fallbackErr error
+	ensureFallback := func() {
+		if fallbackOrigin == "" && fallbackErr == nil {
+			fallbackOrigin, fallbackKey, fallbackErr = resolveMeasuredRelayBinding(cfg, liveBaseModels)
+		}
+	}
+
+	switch {
+	case strings.TrimSpace(cfg.RelayBaseURL) != "":
+		o, oerr := urlOriginString(cfg.RelayBaseURL)
+		if oerr != nil {
+			return "", "", fmt.Errorf("router_backend.relay_base_url invalid: %w", oerr)
+		}
+		origin = o
+	case len(videoOrigins) == 1:
+		for o := range videoOrigins {
+			origin = o
+		}
+	case len(videoOrigins) > 1:
+		return "", "", errors.New("dynamic video_relay_routes cannot resolve relay origin: multiple static /_relay/* video hosts configured; set router_backend.relay_base_url")
+	default:
+		ensureFallback()
+		if fallbackErr != nil {
+			return "", "", fallbackErr
+		}
+		origin = fallbackOrigin
+	}
+
+	originKeys := videoKeysByOrigin[origin]
+	switch {
+	case strings.TrimSpace(cfg.RelayAPIKey) != "":
+		apiKey = strings.TrimSpace(cfg.RelayAPIKey)
+	case strings.TrimSpace(os.Getenv("MALIBU_RELAY_API_KEY")) != "":
+		apiKey = strings.TrimSpace(os.Getenv("MALIBU_RELAY_API_KEY"))
+	case len(originKeys) == 1:
+		for k := range originKeys {
+			apiKey = k
+		}
+	case len(originKeys) > 1:
+		return "", "", errors.New("dynamic video_relay_routes cannot resolve relay key: multiple static /_relay/* video keys configured for relay origin; set router_backend.relay_api_key")
+	default:
+		ensureFallback()
+		if fallbackErr == nil && fallbackOrigin == origin && strings.TrimSpace(fallbackKey) != "" {
+			apiKey = strings.TrimSpace(fallbackKey)
+		} else if strings.TrimSpace(cfg.APIKey) != "" && origin == baseOrigin {
+			apiKey = strings.TrimSpace(cfg.APIKey)
+		} else {
+			return "", "", errors.New("dynamic video_relay_routes cannot resolve measured relay API key")
+		}
 	}
 
 	return origin, apiKey, nil
@@ -273,7 +362,7 @@ func hydrateDynamicRelayRouteModels(
 	if len(nonShadowed) == 0 {
 		return nil, nil
 	}
-	origin, apiKey, err := resolveMeasuredRelayBinding(cfg, baseModels)
+	origin, apiKey, err := resolveMeasuredVideoRelayBinding(cfg, baseModels)
 	if err != nil {
 		return nil, err
 	}
@@ -374,15 +463,56 @@ func validateCombinedModelsWithPolicy(
 	return nil
 }
 
-// applyDynamicRelayRoutesWithCommit preserves the existing text-only helper
-// signature while delegating to applyDynamicRoutesWithCommit.
-func (m *routerBackendManager) applyDynamicRelayRoutesWithCommit(
-	routes []GatewayPolicyRelayRoute,
-	pol *RuntimePolicy,
-	now time.Time,
-	commitPolicy func(),
-) error {
-	return m.applyDynamicRoutesWithCommit(routes, nil, pol, now, commitPolicy)
+func (m *routerBackendManager) recordRetainedVideoMetadataLocked(merged []config.RouterBackendVideoModelConfig) {
+	if len(merged) == 0 {
+		return
+	}
+	nextKeys := make(map[string]string, len(merged))
+	if prev := m.retainedVideoKeys.Load(); prev != nil {
+		for k, v := range *prev {
+			nextKeys[k] = v
+		}
+	}
+	nextTTLs := make(map[string]int, len(merged))
+	if prev := m.retainedVideoTTL.Load(); prev != nil {
+		for k, v := range *prev {
+			nextTTLs[k] = v
+		}
+	}
+	for _, vm := range merged {
+		base, key := vm.BaseURL, vm.APIKey
+		if strings.TrimSpace(base) == "" {
+			base, key = m.cfg.BaseURL, m.cfg.APIKey
+		}
+		if normBase := config.NormalizeVideoBaseURL(base); normBase != "" && strings.TrimSpace(key) != "" {
+			nextKeys[normBase] = key
+		}
+		if vm.ID != "" {
+			nextTTLs[vm.ID] = vm.ContentTTLSeconds
+		}
+	}
+	m.retainedVideoKeys.Store(&nextKeys)
+	m.retainedVideoTTL.Store(&nextTTLs)
+}
+
+func (m *routerBackendManager) logBlockedDynamicVideoStartFrames(hydrated []config.RouterBackendVideoModelConfig) {
+	if len(hydrated) == 0 {
+		return
+	}
+	_, secretOK := m.cfg.VideoBuyerRefKey()
+	for _, vm := range hydrated {
+		if !vm.InputReference {
+			continue
+		}
+		base := config.NormalizeVideoBaseURL(vm.BaseURL)
+		target := m.cfg.IsVideoRelayBase(base)
+		switch {
+		case target && !secretOK:
+			slog.Warn("dynamic video route start frames are refused: buyer reference secret is missing or unusable", "model", vm.ID)
+		case !target && config.LooksLikeVideoRelayBase(base):
+			slog.Warn("dynamic video route start frames are refused: model base is not listed in video_relay_base_urls", "model", vm.ID)
+		}
+	}
 }
 
 func mergeStaticAndDynamicVideoModels(
@@ -483,7 +613,7 @@ func hydrateDynamicVideoRelayRouteModels(
 	if len(nonShadowed) == 0 {
 		return nil, nil
 	}
-	origin, apiKey, err := resolveMeasuredRelayBinding(cfg, baseModels)
+	origin, apiKey, err := resolveMeasuredVideoRelayBinding(cfg, baseModels)
 	if err != nil {
 		return nil, err
 	}
@@ -540,6 +670,7 @@ func validateCombinedVideoModelsWithPolicy(
 		}
 	}
 	audioExact := make(map[string]string, len(cfg.AudioModels)*2)
+	audioNorm := make(map[string]string, len(cfg.AudioModels)*2)
 	for _, am := range cfg.AudioModels {
 		for _, tok := range append([]string{am.ID}, am.Aliases...) {
 			trimmed := strings.TrimSpace(tok)
@@ -547,6 +678,23 @@ func validateCombinedVideoModelsWithPolicy(
 				continue
 			}
 			audioExact[strings.ToLower(trimmed)] = am.ID
+			if norm := normalizeDynamicRelayModel(trimmed, pol); norm != "" {
+				audioNorm[norm] = am.ID
+			}
+		}
+	}
+	imageExact := make(map[string]string, len(cfg.ImageModels)*2)
+	imageNorm := make(map[string]string, len(cfg.ImageModels)*2)
+	for _, im := range cfg.ImageModels {
+		for _, tok := range append([]string{im.ID}, im.Aliases...) {
+			trimmed := strings.TrimSpace(tok)
+			if trimmed == "" {
+				continue
+			}
+			imageExact[strings.ToLower(trimmed)] = im.ID
+			if norm := normalizeDynamicRelayModel(trimmed, pol); norm != "" {
+				imageNorm[norm] = im.ID
+			}
 		}
 	}
 	for _, vm := range hydratedVideos {
@@ -563,9 +711,18 @@ func validateCombinedVideoModelsWithPolicy(
 				if owner, hit := textNorm[norm]; hit {
 					return fmt.Errorf("dynamic video_relay_routes entry %q collides with text model %q under normalization", vm.ID, owner)
 				}
+				if owner, hit := audioNorm[norm]; hit {
+					return fmt.Errorf("dynamic video_relay_routes entry %q collides with audio model %q under normalization", vm.ID, owner)
+				}
+				if owner, hit := imageNorm[norm]; hit {
+					return fmt.Errorf("dynamic video_relay_routes entry %q collides with image model %q under normalization", vm.ID, owner)
+				}
 			}
 			if owner, hit := audioExact[low]; hit {
 				return fmt.Errorf("dynamic video_relay_routes entry %q collides with audio model %q", vm.ID, owner)
+			}
+			if owner, hit := imageExact[low]; hit {
+				return fmt.Errorf("dynamic video_relay_routes entry %q collides with image model %q", vm.ID, owner)
 			}
 			if pol != nil {
 				if mappedCanon, inPub := pol.PublicModelIDs[strings.TrimPrefix(low, "malibu/")]; inPub && mappedCanon != vm.ID {
@@ -631,7 +788,9 @@ func (m *routerBackendManager) applyDynamicRoutesWithCommit(
 	m.dynamicVideoRoutes = cloneGatewayPolicyVideoRelayRoutes(videoRoutes)
 	m.dynamicVideoModels = append([]config.RouterBackendVideoModelConfig(nil), hydratedVideos...)
 	mergedVideos := mergeStaticAndDynamicVideoModels(m.cfg.VideoModels, m.dynamicVideoModels)
+	m.recordRetainedVideoMetadataLocked(mergedVideos)
 	m.mergedVideoModels.Store(&mergedVideos)
+	m.logBlockedDynamicVideoStartFrames(m.dynamicVideoModels)
 	cur := m.state.Load()
 	var prevSlots map[string]*routedModelSlots
 	var snapVer int64

@@ -121,6 +121,8 @@ type routerBackendManager struct {
 	dynamicVideoRoutes     []GatewayPolicyVideoRelayRoute
 	dynamicVideoModels     []config.RouterBackendVideoModelConfig
 	mergedVideoModels      atomic.Pointer[[]config.RouterBackendVideoModelConfig]
+	retainedVideoKeys      atomic.Pointer[map[string]string]
+	retainedVideoTTL       atomic.Pointer[map[string]int]
 	discoveredModels       []config.RouterBackendModelConfig
 	discoveredBySource     map[string][]config.RouterBackendModelConfig
 	discoveredPresence     map[string]discoveredFieldPresence

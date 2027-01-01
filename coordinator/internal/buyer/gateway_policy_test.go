@@ -564,11 +564,22 @@ func TestLoadGatewayPolicyVideoRelayRoutes(t *testing.T) {
 		"collide with public_model_ids":   `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"kling-4.5":"vendor/other"},"video_relay_routes":[{"id":"kling-4.5","upstream_id":"kling","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5]}]}`,
 		"malibu prefix":                   `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"malibu/kling","upstream_id":"kling","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5]}]}`,
 		"pool prefix":                     `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"pool/secret/kling","upstream_id":"kling","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5]}]}`,
+		"alias pool colon":                `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"kling-v","upstream_id":"kling","relay_path":"/_relay/video","aliases":["pool:kling"],"sizes":["720x1280"],"seconds":[5]}]}`,
+		"alias traversal":                 `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"kling-v","upstream_id":"kling","relay_path":"/_relay/video","aliases":["../evil"],"sizes":["720x1280"],"seconds":[5]}]}`,
+		"alias query chars":               `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"kling-v","upstream_id":"kling","relay_path":"/_relay/video","aliases":["foo?a=1#b"],"sizes":["720x1280"],"seconds":[5]}]}`,
+		"pub value targets video id":      `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"kling-pub":"kling-v"},"video_relay_routes":[{"id":"kling-v","upstream_id":"kling","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5]}]}`,
 	}
 	for name, raw := range badCases {
 		bp, bs := writeSignedGatewayPolicyFiles(t, t.TempDir(), []byte(raw), keyID, priv)
 		if _, err := LoadAndVerifyGatewayPolicy(bp, bs, map[string]ed25519.PublicKey{keyID: pub}, nil, now); err == nil {
 			t.Fatalf("%s: expected rejection, got nil", name)
 		}
+	}
+
+	// "default-video" is allowed (only exact "default" is reserved).
+	dv := []byte(`{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"default-video","upstream_id":"dv","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5]}]}`)
+	dp, ds := writeSignedGatewayPolicyFiles(t, t.TempDir(), dv, keyID, priv)
+	if _, err := LoadAndVerifyGatewayPolicy(dp, ds, map[string]ed25519.PublicKey{keyID: pub}, nil, now); err != nil {
+		t.Fatalf("default-video unexpectedly rejected: %v", err)
 	}
 }

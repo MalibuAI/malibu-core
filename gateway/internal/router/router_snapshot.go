@@ -627,6 +627,7 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 	m.dynamicRelayModels = hydratedDyn
 	m.dynamicVideoModels = hydratedVid
 	mergedVideos := mergeStaticAndDynamicVideoModels(m.cfg.VideoModels, m.dynamicVideoModels)
+	m.recordRetainedVideoMetadataLocked(mergedVideos)
 	m.mergedVideoModels.Store(&mergedVideos)
 	effBase := effectiveBaseModels(m.baseModels, m.dynamicRelayModels)
 	merged, added, hidden := mergeBaseAndDiscoveredModelsBoundedWithNormalize(m.cfg, effBase, m.discoveredModels, m.discoveredPresence, normFn)

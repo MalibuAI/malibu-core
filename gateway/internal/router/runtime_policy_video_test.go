@@ -355,22 +355,36 @@ func TestRuntimePolicyDynamicVideoRelayRoutesLifecycle(t *testing.T) {
 		"restricted":       `{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v","upstream_id":"u","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5],"restricted":true}]}`,
 		"bad path or":      `{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v","upstream_id":"u","relay_path":"/_relay/or","sizes":["720x1280"],"seconds":[5]}]}`,
 		"bad path tee":     `{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v","upstream_id":"u","relay_path":"/_relay/tee","sizes":["720x1280"],"seconds":[5]}]}`,
+		"pool colon alias": `{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v","upstream_id":"u","relay_path":"/_relay/video","aliases":["pool:kling"],"sizes":["720x1280"],"seconds":[5]}]}`,
+		"traversal alias":  `{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v","upstream_id":"u","relay_path":"/_relay/video","aliases":["../evil"],"sizes":["720x1280"],"seconds":[5]}]}`,
+		"query alias":      `{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v","upstream_id":"u","relay_path":"/_relay/video","aliases":["foo?a=1#b"],"sizes":["720x1280"],"seconds":[5]}]}`,
+		"pub target video": `{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"kling-pub":"v"},"video_relay_routes":[{"id":"v","upstream_id":"u","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5]}]}`,
 	} {
 		if _, err := VerifyAndResolveRuntimePolicy(sign([]byte(raw)), keyring, base, srv.policy(), now); err == nil {
 			t.Fatalf("%s: expected VerifyAndResolveRuntimePolicy rejection", name)
 		}
 	}
 
-	// 4. Snapshot reload introducing text collision with active dynamic video route fails closed.
-	snapCfg := srv.routerBackend.cfg
-	_, snapErr := srv.routerBackend.applySnapshotLockedForTest(
-		[]config.RouterBackendModelConfig{{ID: "kling-4.5-preview", UpstreamID: "bad-snap", BaseURL: upSrv.URL + "/_relay/or", APIKey: "relay-video-env-secret-0123456789", MaxOutputTokens: 1024, ContextWindow: 4096}},
-		now,
-	)
-	if snapErr == nil {
-		t.Fatal("expected snapshot reload colliding with active dynamic video model to fail closed")
+	// 4. Real reloadSnapshotBytes introducing text collision with active dynamic video route fails closed.
+	snapPub, snapPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_ = snapCfg
+	srv.routerBackend.cfg.SnapshotPublicKeys = map[string]string{"snap-k1": base64.StdEncoding.EncodeToString(snapPub)}
+	snapRaw := []byte(`{"schema_version":"macprovider.router-snapshot.v1","version":1,"generated_at":"2026-12-15T00:00:00Z","models":[{"id":"kling-4.5-preview","upstream_id":"bad-snap","base_url":"` + upSrv.URL + `/_relay/or","max_output_tokens":1024,"context_window":4096}]}`)
+	snapSigRaw, _ := json.Marshal(map[string]string{
+		"key_id":           "snap-k1",
+		"signature_base64": base64.StdEncoding.EncodeToString(ed25519.Sign(snapPriv, snapRaw)),
+	})
+	if _, snapErr := srv.routerBackend.reloadSnapshotBytes(snapRaw, snapSigRaw, now, true); snapErr == nil || !strings.Contains(snapErr.Error(), "collides") {
+		t.Fatalf("expected dry-run snapshot collision error, got: %v", snapErr)
+	}
+	if _, snapErr := srv.routerBackend.reloadSnapshotBytes(snapRaw, snapSigRaw, now, false); snapErr == nil || !strings.Contains(snapErr.Error(), "collides") {
+		t.Fatalf("expected snapshot collision error, got: %v", snapErr)
+	}
+	if _, ok := srv.matchVideoModel("kling-4.5-preview"); !ok {
+		t.Fatal("live dynamic video model lost after rejected snapshot reload")
+	}
 
 	// 5. Removal on subsequent policy version v2 (omitting video_relay_routes).
 	setEnv(`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":"2026-12-15T00:00:00Z"}`)
@@ -396,6 +410,40 @@ func TestRuntimePolicyDynamicVideoRelayRoutesLifecycle(t *testing.T) {
 	h.ServeHTTP(recCard2, httptest.NewRequest(http.MethodGet, "/v1/media-rate-card", nil))
 	if strings.Contains(recCard2.Body.String(), `"kling-4.5-preview"`) {
 		t.Fatalf("GET /v1/media-rate-card still listed removed model: %s", recCard2.Body.String())
+	}
+	// Retained metadata still serves key/TTL lookups for previously created jobs even after removal.
+	if key, ok := srv.videoUpstreamKey(relayVideoBase); !ok || key != "relay-video-env-secret-0123456789" {
+		t.Fatalf("retained videoUpstreamKey missing after route removal: ok=%v", ok)
+	}
+	if ttl := srv.routerBackend.retainedVideoTTL.Load(); ttl == nil || (*ttl)["kling-4.5-preview"] != 86400 {
+		t.Fatalf("retained content_ttl_s missing after route removal: %+v", ttl)
+	}
+
+	// 5b. Normalized collision against static image/audio models (via public_model_ids overlay) fails closed.
+	normOverlay := &RuntimePolicy{PublicModelIDs: map[string]string{"img-alias": "img-static", "aud-alias": "aud-static"}}
+	if err := validateCombinedVideoModelsWithPolicy(
+		cfg.RouterBackend,
+		srv.routerBackend.baseModels,
+		nil,
+		[]config.RouterBackendVideoModelConfig{{
+			ID: "img-alias", UpstreamID: "u", BaseURL: relayVideoBase, APIKey: "relay-video-env-secret-0123456789",
+			Sizes: []string{"720x1280"}, Seconds: []int{5},
+		}},
+		normOverlay,
+	); err == nil {
+		t.Fatal("expected normalized image collision to fail closed")
+	}
+	if err := validateCombinedVideoModelsWithPolicy(
+		cfg.RouterBackend,
+		srv.routerBackend.baseModels,
+		nil,
+		[]config.RouterBackendVideoModelConfig{{
+			ID: "aud-alias", UpstreamID: "u", BaseURL: relayVideoBase, APIKey: "relay-video-env-secret-0123456789",
+			Sizes: []string{"720x1280"}, Seconds: []int{5},
+		}},
+		normOverlay,
+	); err == nil {
+		t.Fatal("expected normalized audio collision to fail closed")
 	}
 
 	// 6. buyer_ref: true without secret / matching relay base fails closed.
@@ -434,27 +482,11 @@ func TestRuntimePolicyDynamicVideoRelayRoutesLifecycle(t *testing.T) {
 	}
 }
 
-func (m *routerBackendManager) applySnapshotLockedForTest(models []config.RouterBackendModelConfig, now time.Time) (RouterSnapshotStatus, error) {
-	m.reloadMu.Lock()
-	defer m.reloadMu.Unlock()
-	pol := m.currentPolicy()
-	nonShadowedVid, err := filterNonShadowedDynamicVideoRoutes(models, m.cfg.VideoModels, m.dynamicVideoRoutes, pol)
-	if err != nil {
-		return RouterSnapshotStatus{}, err
-	}
-	hydratedVid, err := hydrateDynamicVideoRelayRouteModels(m.cfg, models, nonShadowedVid)
-	if err != nil {
-		return RouterSnapshotStatus{}, err
-	}
-	if err := validateCombinedVideoModelsWithPolicy(m.cfg, models, nil, hydratedVid, pol); err != nil {
-		return RouterSnapshotStatus{}, err
-	}
-	return RouterSnapshotStatus{Enabled: true, ReloadedAt: now.UTC().Format(time.RFC3339)}, nil
-}
-
 func TestResolveMeasuredRelayBindingVideoOnlyLeg(t *testing.T) {
 	t.Setenv("MALIBU_RELAY_API_KEY", "")
-	origin, key, err := resolveMeasuredRelayBinding(config.RouterBackendConfig{
+
+	// Video-only leg resolves via resolveMeasuredVideoRelayBinding.
+	origin, key, err := resolveMeasuredVideoRelayBinding(config.RouterBackendConfig{
 		VideoModels: []config.RouterBackendVideoModelConfig{{
 			ID:      "vid-a",
 			BaseURL: "https://relay-video.example.invalid/_relay/video",
@@ -462,14 +494,14 @@ func TestResolveMeasuredRelayBindingVideoOnlyLeg(t *testing.T) {
 		}},
 	}, nil)
 	if err != nil {
-		t.Fatalf("resolveMeasuredRelayBinding video-only failed: %v", err)
+		t.Fatalf("resolveMeasuredVideoRelayBinding video-only failed: %v", err)
 	}
 	if origin != "https://relay-video.example.invalid" || key != "video-origin-key" {
 		t.Fatalf("got (%q, %q)", origin, key)
 	}
 
 	// Cross-origin isolation: key from video-only relay-a must NOT bind to relay-b.
-	if _, _, err := resolveMeasuredRelayBinding(config.RouterBackendConfig{
+	if _, _, err := resolveMeasuredVideoRelayBinding(config.RouterBackendConfig{
 		RelayBaseURL: "https://relay-b.example.invalid",
 		VideoModels: []config.RouterBackendVideoModelConfig{{
 			ID:      "vid-a",
@@ -478,5 +510,44 @@ func TestResolveMeasuredRelayBindingVideoOnlyLeg(t *testing.T) {
 		}},
 	}, nil); err == nil {
 		t.Fatal("expected cross-origin video key binding to fail closed")
+	}
+
+	// Text resolveMeasuredRelayBinding is NOT coupled to static VideoModels (no regression or silent rebind).
+	mixedCfg := config.RouterBackendConfig{
+		BaseURL: "https://text-relay.example.invalid/_relay/mlx",
+		APIKey:  "text-key",
+		Models: []config.RouterBackendModelConfig{{
+			ID: "text-a",
+		}},
+		VideoModels: []config.RouterBackendVideoModelConfig{{
+			ID:      "vid-a",
+			BaseURL: "https://video-relay.example.invalid/_relay/video",
+			APIKey:  "video-key",
+		}},
+	}
+	tOrigin, tKey, err := resolveMeasuredRelayBinding(mixedCfg, nil)
+	if err != nil || tOrigin != "https://text-relay.example.invalid" || tKey != "text-key" {
+		t.Fatalf("text binding affected by video leg: (%q, %q, %v)", tOrigin, tKey, err)
+	}
+	vOrigin, vKey, err := resolveMeasuredVideoRelayBinding(mixedCfg, nil)
+	if err != nil || vOrigin != "https://video-relay.example.invalid" || vKey != "video-key" {
+		t.Fatalf("video binding = (%q, %q, %v)", vOrigin, vKey, err)
+	}
+
+	// Empty vm.BaseURL expands to cfg.BaseURL and triggers ambiguity with a second video origin.
+	if _, _, err := resolveMeasuredVideoRelayBinding(config.RouterBackendConfig{
+		BaseURL: "https://host-a.example.invalid/_relay/video",
+		APIKey:  "key-a",
+		VideoModels: []config.RouterBackendVideoModelConfig{
+			{ID: "vid-inherit"},
+			{ID: "vid-explicit", BaseURL: "https://host-b.example.invalid/_relay/video", APIKey: "key-b"},
+		},
+	}, nil); err == nil {
+		t.Fatal("expected ambiguity when inherited cfg.BaseURL differs from explicit video BaseURL")
+	}
+
+	// urlOriginString must not echo raw invalid URLs.
+	if _, err := urlOriginString("https://user:secret@bad.example.invalid"); err == nil || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("urlOriginString leaked input: %v", err)
 	}
 }

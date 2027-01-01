@@ -27,6 +27,7 @@ var (
 	gatewayPolicyPublicIDPattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
 	gatewayPolicyCanonicalKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/+-]{0,255}$`)
 	gatewayPolicyRoutedKeyPattern    = regexp.MustCompile(`^[a-z0-9][a-z0-9._/+-]{0,255}$`)
+	gatewayPolicyRelayAliasPattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,255}$`)
 	gatewayPolicyVideoTokenPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9._:-]{0,63}$`)
 )
 
@@ -1435,6 +1436,11 @@ func cloneGatewayPolicyRelayRoutes(in []GatewayPolicyRelayRoute) []GatewayPolicy
 	return out
 }
 
+func isPoolScopedVideoPolicyKey(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return config.IsPoolModelID(lower) || lower == "pool" || strings.HasPrefix(lower, "pool:") || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
+}
+
 func validateGatewayPolicyVideoRelayRoutes(routes []GatewayPolicyVideoRelayRoute, textRoutes []GatewayPolicyRelayRoute, pubIDs map[string]string) error {
 	if len(routes) == 0 {
 		return nil
@@ -1458,15 +1464,20 @@ func validateGatewayPolicyVideoRelayRoutes(routes []GatewayPolicyVideoRelayRoute
 		}
 	}
 	for i, r := range routes {
-		if !gatewayPolicyRoutedKeyPattern.MatchString(r.ID) || r.ID == "default" || strings.HasPrefix(r.ID, "malibu/") || config.IsPoolModelID(r.ID) || hasUnsafePolicyText(r.ID, false) {
+		if !gatewayPolicyRoutedKeyPattern.MatchString(r.ID) || r.ID == "default" || strings.HasPrefix(r.ID, "malibu/") || isPoolScopedVideoPolicyKey(r.ID) || hasUnsafePolicyText(r.ID, false) {
 			return fmt.Errorf("video_relay_routes[%d].id %q is invalid", i, r.ID)
 		}
 		norm := config.NormalizeModelKeyWithOverlay(r.ID, pubIDs)
-		if norm == "" || norm != r.ID || norm == "default" || config.IsPoolModelID(norm) {
+		if norm == "" || norm != r.ID || norm == "default" || isPoolScopedVideoPolicyKey(norm) {
 			return fmt.Errorf("video_relay_routes[%d].id %q must be canonical (normalizes to %q)", i, r.ID, norm)
 		}
 		if mappedCanon, inPub := pubIDs[r.ID]; inPub && mappedCanon != r.ID {
 			return fmt.Errorf("video_relay_routes[%d].id %q collides with public_model_ids entry for %q", i, r.ID, mappedCanon)
+		}
+		for pub, canon := range pubIDs {
+			if canon == r.ID {
+				return fmt.Errorf("video_relay_routes[%d].id %q cannot be targeted by public_model_ids[%q] (use aliases on video_relay_routes)", i, r.ID, pub)
+			}
 		}
 		if prev, dup := seenExact[strings.ToLower(r.ID)]; dup {
 			return fmt.Errorf("video_relay_routes[%d].id %q collides with %q", i, r.ID, prev)
@@ -1532,7 +1543,7 @@ func validateGatewayPolicyVideoRelayRoutes(routes []GatewayPolicyVideoRelayRoute
 		owner := r.ID
 		ownAliases := make(map[string]struct{}, len(r.Aliases))
 		for j, rawAlias := range r.Aliases {
-			if rawAlias == "" || strings.TrimSpace(rawAlias) != rawAlias || len(rawAlias) > gatewayPolicyMaxRelayStringLen || hasUnsafePolicyText(rawAlias, false) {
+			if rawAlias == "" || strings.TrimSpace(rawAlias) != rawAlias || !gatewayPolicyRelayAliasPattern.MatchString(rawAlias) || hasUnsafePolicyText(rawAlias, false) {
 				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q is invalid", i, j, rawAlias)
 			}
 			lower := strings.ToLower(rawAlias)
@@ -1543,14 +1554,19 @@ func validateGatewayPolicyVideoRelayRoutes(routes []GatewayPolicyVideoRelayRoute
 				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q is duplicated on route %q", i, j, rawAlias, owner)
 			}
 			ownAliases[lower] = struct{}{}
-			if lower == "default" || strings.HasPrefix(lower, "malibu/") || config.IsPoolModelID(lower) {
+			if lower == "default" || strings.HasPrefix(lower, "malibu/") || isPoolScopedVideoPolicyKey(lower) {
 				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q is reserved", i, j, rawAlias)
 			}
 			if mappedCanon, inPub := pubIDs[strings.TrimPrefix(lower, "malibu/")]; inPub && mappedCanon != owner {
 				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q collides with public_model_ids entry for %q", i, j, rawAlias, mappedCanon)
 			}
+			for pub, canon := range pubIDs {
+				if strings.EqualFold(canon, rawAlias) {
+					return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q cannot be targeted by public_model_ids[%q] (use aliases on video_relay_routes)", i, j, rawAlias, pub)
+				}
+			}
 			aliasNorm := config.NormalizeModelKeyWithOverlay(rawAlias, pubIDs)
-			if aliasNorm == "" || aliasNorm == "default" || config.IsPoolModelID(aliasNorm) {
+			if aliasNorm == "" || aliasNorm == "default" || isPoolScopedVideoPolicyKey(aliasNorm) {
 				return fmt.Errorf("video_relay_routes[%d].aliases[%d] %q normalizes to reserved key", i, j, rawAlias)
 			}
 			if prev, exists := seenExact[lower]; exists && prev != owner {

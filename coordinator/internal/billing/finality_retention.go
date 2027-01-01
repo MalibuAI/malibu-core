@@ -378,6 +378,13 @@ DELETE FROM settlement_evidence_archived_finality
    AND EXISTS (SELECT 1 FROM settlement_evidence_archives a WHERE a.id = ?3 AND a.status = 'deleted')
    AND NOT EXISTS (SELECT 1 FROM request_log rl WHERE rl.request_id = ?2)`
 
+// finalityRetentionPresentSQL tells a row the delete re-check kept from
+// one an earlier run already deleted.
+const finalityRetentionPresentSQL = `
+SELECT COUNT(*) FROM settlement_evidence_archived_finality
+ WHERE account_scope_hash = ?1 AND request_id = ?2
+   AND archive_id = ?3 AND finality_json = ?4 AND archived_at_utc = ?5`
+
 // finalityRetentionMarkSQL records the per-evidence-archive marker.
 const finalityRetentionMarkSQL = `
 INSERT INTO settlement_finality_archive_marks (evidence_archive_id, finality_archive_id, sha256, marked_at_utc)
@@ -602,8 +609,8 @@ UPDATE settlement_finality_archives SET status = ?, last_error = ?, updated_at_u
 }
 
 // finishFinalityArchive marks an archive pruned. When the delete re-check
-// kept any of its rows (the window was raised since the export, or a resumed
-// run met rows an earlier run already deleted), the export cursor moves back
+// kept any of its rows that are still present (the window was raised since
+// the export, or a request_log row came back), the export cursor moves back
 // to where the archive's walk started, in the same transaction, so rows it
 // kept are exported again once they are due.
 func (s *Store) finishFinalityArchive(ctx context.Context, archive *finalityArchiveRecord, skipped int64) error {
@@ -1006,7 +1013,7 @@ ON CONFLICT(id) DO UPDATE SET
 
 // pruneFinalityArchive streams the verified archive and deletes its rows in
 // paced transactions. It returns the rows deleted and the rows the re-check
-// kept.
+// kept; rows an earlier run already deleted count as neither.
 func (s *Store) pruneFinalityArchive(ctx context.Context, pacer *retentionPacer, opts FinalityRetentionOptions, archive *finalityArchiveRecord, verified verifiedarchive.Verified, deadline time.Time, mayRun func() error) (int64, int64, error) {
 	var pruned, skipped int64
 	var batch []finalityRow
@@ -1030,12 +1037,12 @@ func (s *Store) pruneFinalityArchive(ctx context.Context, pacer *retentionPacer,
 				}
 			}
 			chunk := batch[:min(len(batch), max(pacer.size, 1))]
-			handled, deleted, err := s.pruneFinalityBatch(ctx, pacer, archive.id, chunk, cutoff)
+			handled, deleted, gone, err := s.pruneFinalityBatch(ctx, pacer, archive.id, chunk, cutoff)
 			if err != nil {
 				return err
 			}
 			pruned += deleted
-			skipped += int64(handled) - deleted
+			skipped += int64(handled) - deleted - gone
 			batch = batch[handled:]
 		}
 		return nil
@@ -1066,18 +1073,19 @@ var finalityRetentionAfterBatchHook func()
 
 // pruneFinalityBatch deletes rows from the front of batch in one
 // transaction, which it commits early once the pacer's target duration is
-// spent. It returns how many rows it handled (at least one) and deleted.
-func (s *Store) pruneFinalityBatch(ctx context.Context, pacer *retentionPacer, archiveID int64, batch []finalityRow, cutoff time.Time) (int, int64, error) {
+// spent. It returns how many rows it handled (at least one), deleted, and
+// found already gone (deleted by an earlier, interrupted run).
+func (s *Store) pruneFinalityBatch(ctx context.Context, pacer *retentionPacer, archiveID int64, batch []finalityRow, cutoff time.Time) (int, int64, int64, error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	defer conn.Close()
 	hold := pacer.begin()
 	handled := 0
 	defer func() { hold.end(handled) }()
 	if err := sqliteutil.BeginImmediate(ctx, conn); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	committed := false
 	defer func() {
@@ -1086,7 +1094,7 @@ func (s *Store) pruneFinalityBatch(ctx context.Context, pacer *retentionPacer, a
 		}
 	}()
 	cutoffText := sqliteTimeText(cutoff)
-	var deleted int64
+	var deleted, gone int64
 	for _, r := range batch {
 		if hold.spent(handled) {
 			break
@@ -1094,11 +1102,22 @@ func (s *Store) pruneFinalityBatch(ctx context.Context, pacer *retentionPacer, a
 		handled++
 		res, err := conn.ExecContext(ctx, finalityRetentionDeleteSQL, r.scopeHash, r.requestID, r.archiveID, r.finalityJSON, r.archivedAt, cutoffText)
 		if err != nil {
-			return 0, 0, fmt.Errorf("finality retention: delete: %w", err)
+			return 0, 0, 0, fmt.Errorf("finality retention: delete: %w", err)
 		}
 		n, err := res.RowsAffected()
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
+		}
+		if n == 0 {
+			// A row an earlier, interrupted run already deleted is done, not
+			// kept: only a row that is still present counts as skipped.
+			var present int
+			if err := conn.QueryRowContext(ctx, finalityRetentionPresentSQL, r.scopeHash, r.requestID, r.archiveID, r.finalityJSON, r.archivedAt).Scan(&present); err != nil {
+				return 0, 0, 0, fmt.Errorf("finality retention: presence check: %w", err)
+			}
+			if present == 0 {
+				gone++
+			}
 		}
 		deleted += n
 	}
@@ -1107,22 +1126,22 @@ func (s *Store) pruneFinalityBatch(ctx context.Context, pacer *retentionPacer, a
 		// database; a contract-22 binary's specs and tools treat them as
 		// permanent.
 		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractFinalityRetention); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		if _, err := conn.ExecContext(ctx, `
 UPDATE settlement_finality_archives SET pruned_rows = pruned_rows + ?, updated_at_utc = ? WHERE id = ?`,
 			deleted, sqliteTimeText(s.nowUTC()), archiveID); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 	}
 	if err := sqliteutil.Commit(ctx, conn); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	committed = true
 	if finalityRetentionAfterBatchHook != nil {
 		finalityRetentionAfterBatchHook()
 	}
-	return handled, deleted, nil
+	return handled, deleted, gone, nil
 }
 
 // finalityRetentionLogLine is the nightly run's log line.

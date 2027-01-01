@@ -379,7 +379,9 @@ func TestFinalityRetentionVerifiedArchiveIsNeverFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, err = f.store.RunFinalityRetention(ctx, opts)
-	if err != nil || r.Status != FinalityRetentionStatusPruned || r.PrunedRows != 2 || r.Archives != 0 {
+	// The row the first run deleted counts as done, not skipped, so the
+	// archive finishes without rewinding the cursor.
+	if err != nil || r.Status != FinalityRetentionStatusPruned || r.PrunedRows != 2 || r.SkippedRows != 0 || r.Archives != 0 {
 		t.Fatalf("restored run=%+v err=%v", r, err)
 	}
 }

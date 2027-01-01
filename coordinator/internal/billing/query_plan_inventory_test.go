@@ -440,6 +440,8 @@ DELETE FROM settlement_route_snapshot_journal
 		{name: "finality retention delete", class: "periodic", sql: finalityRetentionDeleteSQL,
 			want: []string{"sqlite_autoindex_settlement_evidence_archived_finality_1 (account_scope_hash=? AND request_id=?)", "SEARCH a USING INTEGER PRIMARY KEY (rowid=?)", "rl USING COVERING INDEX idx_request_log_request_id_id (request_id=?)"}},
 		{name: "finality retention mark", class: "periodic", sql: finalityRetentionMarkSQL},
+		{name: "finality retention presence", class: "periodic", sql: finalityRetentionPresentSQL,
+			want: []string{"sqlite_autoindex_settlement_evidence_archived_finality_1 (account_scope_hash=? AND request_id=?)"}},
 		{name: "finality retention max rowid", class: "periodic", src: "finality_retention.go",
 			sql: `SELECT MAX(rowid) FROM settlement_evidence_archived_finality`},
 		{name: "finality retention pending archive", class: "periodic", src: "finality_retention.go",

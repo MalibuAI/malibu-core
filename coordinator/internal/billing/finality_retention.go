@@ -191,7 +191,8 @@ type FinalityRetentionReport struct {
 	PrunedRows   int64 `json:"pruned_rows"`
 	SkippedRows  int64 `json:"skipped_rows"`
 	// ExportCursor is the rowid the walk reached; CaughtUp reports that it
-	// met a younger row, a pending evidence archive, or the table's end.
+	// met a younger row, a pending evidence archive, a row whose request
+	// still has a request_log row, or the table's end.
 	ExportCursor int64 `json:"export_cursor"`
 	CaughtUp     bool  `json:"caught_up"`
 	CursorsReset bool  `json:"cursor_reset,omitempty"`

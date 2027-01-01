@@ -436,7 +436,7 @@ DELETE FROM settlement_route_snapshot_journal
 		// SPEC-022 R-15.12 finality retention: the rowid walk reads outside
 		// any write lock; each delete is a primary-key lookup.
 		{name: "finality retention walk", class: "periodic", sql: finalityRetentionWalkSQL,
-			want: []string{"f USING INTEGER PRIMARY KEY (rowid>?)", "a USING INTEGER PRIMARY KEY (rowid=?)"}},
+			want: []string{"f USING INTEGER PRIMARY KEY (rowid>?)", "a USING INTEGER PRIMARY KEY (rowid=?)", "rl USING COVERING INDEX idx_request_log_request_id_id (request_id=?)"}},
 		{name: "finality retention delete", class: "periodic", sql: finalityRetentionDeleteSQL,
 			want: []string{"sqlite_autoindex_settlement_evidence_archived_finality_1 (account_scope_hash=? AND request_id=?)", "SEARCH a USING INTEGER PRIMARY KEY (rowid=?)", "rl USING COVERING INDEX idx_request_log_request_id_id (request_id=?)"}},
 		{name: "finality retention mark", class: "periodic", sql: finalityRetentionMarkSQL},

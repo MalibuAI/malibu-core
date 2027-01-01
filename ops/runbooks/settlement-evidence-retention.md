@@ -623,7 +623,7 @@ archive and deletes them. It never touches tombstones.
   SIGHUP. `max_rows_per_archive` (default 100000) bounds one file and
   `run_budget_minutes` (default 60) one run. The retention archive
   directory, free-space floor, off-host verify command, batch size and pause
-  apply. Turning it off with SIGHUP stops it at the next transaction.
+  apply. Turning it off with SIGHUP stops it at the next step or transaction.
 - **Off-host copy.** Configure `billing.retention.offhost_verify_command`
   before enabling: otherwise the only copy of a pruned row is the local file.
 - **Report.** When enabled, the `nightly finality retention finished` line
@@ -644,6 +644,19 @@ SELECT status, COUNT(*), SUM(row_count), SUM(pruned_rows)
 SELECT export_cursor_rowid, finality_pruned_before_utc
   FROM settlement_finality_retention_state;
 SELECT contract FROM billing_compat_floor;
+```
+
+If `caught_up` stays true with `nothing_due` while old rows remain, the
+walk may be waiting on a row whose request still has a `request_log` row
+(the request_log pruner is behind). Find it read-only:
+
+```sql
+SELECT f.rowid, f.archived_at_utc
+  FROM settlement_evidence_archived_finality f
+ WHERE f.rowid > (SELECT export_cursor_rowid
+                    FROM settlement_finality_retention_state WHERE id = 1)
+   AND EXISTS (SELECT 1 FROM request_log rl WHERE rl.request_id = f.request_id)
+ ORDER BY f.rowid LIMIT 1;
 ```
 
 ## Done criteria

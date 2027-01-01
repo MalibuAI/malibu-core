@@ -146,8 +146,17 @@ type JournalMirrorSource struct {
 	// primary never fsynced are missing from it and carried effects stay
 	// unsealed in it on purpose; a later standby period therefore reuses
 	// such a mirror (its old segments go at the end of a pass) instead of
-	// archiving it. Cleared once those segments are gone.
-	Closed string `json:"closed,omitempty"`
+	// archiving it. The waiver covers only ClosedSegments, the segments
+	// the mirror held at the promotion; segments copied later are checked
+	// as usual. Cleared once those segments are gone, and by a promote
+	// without a final sync. Any other value is no mark.
+	Closed         string   `json:"closed,omitempty"`
+	ClosedSegments []string `json:"closed_segments,omitempty"`
+	// DeleteBlocked: a pass-end deletion had to archive the mirror and
+	// archiving was refused (rotate_wait, archive_limit). Until an archive
+	// succeeds the follower writes nothing and retries the archive on each
+	// pass. Kept here so a restart does not resume copying.
+	DeleteBlocked bool `json:"delete_blocked,omitempty"`
 }
 
 // JournalClosedPlannedPromote is JournalMirrorSource.Closed after a promote
@@ -259,9 +268,7 @@ type JournalFollower struct {
 	// fetched again yet.
 	mismatch map[string]bool
 	scanning sync.Mutex
-	// deleteBlocked: a pass-end deletion had to archive the mirror and
-	// archiving was refused. Until an archive succeeds every mirror segment
-	// counts toward the cap, so the mirror cannot grow past it.
+	// deleteBlocked is JournalMirrorSource.DeleteBlocked.
 	deleteBlocked bool
 
 	stMu sync.Mutex
@@ -410,6 +417,12 @@ func (f *JournalFollower) pass(ctx context.Context, full bool) (JournalPassResul
 	if err := f.settleGenerationLocked(listed); err != nil {
 		return res, err
 	}
+	if f.deleteBlocked {
+		// Nothing is written until the mirror is archived.
+		if err := f.archiveAndRestartLocked("a pass-end deletion was blocked"); err != nil {
+			return res, err
+		}
+	}
 
 	// The mirror after this pass is the listing: refuse to start copying
 	// what would not fit. Segments the listing no longer has are left out:
@@ -421,13 +434,6 @@ func (f *JournalFollower) pass(ctx context.Context, full bool) (JournalPassResul
 		projected += min(max(s, f.local[name]), f.capBytes()+1)
 		if projected > f.capBytes() {
 			break
-		}
-	}
-	if f.deleteBlocked {
-		for name, s := range f.local {
-			if _, ok := listed[name]; !ok {
-				projected += s
-			}
 		}
 	}
 	if projected > f.capBytes() {
@@ -508,7 +514,7 @@ func (f *JournalFollower) pass(ctx context.Context, full bool) (JournalPassResul
 			}
 			return res, err
 		}
-		if err := f.clearClosedLocked(listed); err != nil {
+		if err := f.clearClosedLocked(); err != nil {
 			f.pullError("write")
 			return res, err
 		}
@@ -657,6 +663,7 @@ func (f *JournalFollower) openLocked() error {
 		return err
 	}
 	f.lock, f.src, f.haveSrc, f.local, f.foreign = lock, src, ok, local, foreign
+	f.deleteBlocked = src.DeleteBlocked
 	f.verifiedSize, f.verifiedAt = map[string]int64{}, map[string]time.Time{}
 	f.refetchAt, f.mismatch = map[string]time.Time{}, map[string]bool{}
 	if err := f.trimAllLocked(); err != nil {
@@ -893,7 +900,7 @@ func (f *JournalFollower) settleGenerationLocked(listed map[string]int64) error 
 			break
 		}
 	}
-	if len(f.local) > 0 && !overlap && f.src.Closed == "" && !f.settledLocked() {
+	if len(f.local) > 0 && !overlap && !f.allClosedLocked() && !f.settledLocked() {
 		// Another journal (the other gateway after a switch) while the
 		// mirror still shows unsealed or quarantined effects: keep it aside.
 		// A mirror with none is left to the pass-end deletions, as after
@@ -972,6 +979,7 @@ func (f *JournalFollower) MarkPlannedPromote() error {
 	}
 	src := f.src
 	src.Closed = JournalClosedPlannedPromote
+	src.ClosedSegments = sortedNames(f.local)
 	if err := writeFileAtomic(filepath.Join(f.Dir, JournalMirrorSourceFile), encodeJournalSource(src)); err != nil {
 		return err
 	}
@@ -979,19 +987,99 @@ func (f *JournalFollower) MarkPlannedPromote() error {
 	return nil
 }
 
-// clearClosedLocked drops the planned-promote mark once the segments the
-// mirror held at the promotion are gone.
-func (f *JournalFollower) clearClosedLocked(listed map[string]int64) error {
-	if f.src.Closed == "" || f.hasDeletions(listed) {
+// ClearPlannedPromote drops a planned-promote mark left from an earlier
+// promotion: call it on a promote without a final sync, whose mirror may
+// hold the only copy of an unreachable primary's effects.
+func (f *JournalFollower) ClearPlannedPromote() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
 		return nil
 	}
+	if !f.opened {
+		if err := f.openLocked(); err != nil {
+			return err
+		}
+	}
+	if f.src.Closed == "" && len(f.src.ClosedSegments) == 0 {
+		return nil
+	}
+	return f.writeClosedLocked("", nil)
+}
+
+func (f *JournalFollower) writeClosedLocked(closed string, segs []string) error {
 	src := f.src
-	src.Closed = ""
+	src.Closed, src.ClosedSegments = closed, segs
 	if err := writeFileAtomic(filepath.Join(f.Dir, JournalMirrorSourceFile), encodeJournalSource(src)); err != nil {
 		return err
 	}
 	f.src = src
 	return nil
+}
+
+// closedSegLocked reports whether name is covered by a planned-promote
+// mark.
+func (f *JournalFollower) closedSegLocked(name string) bool {
+	return f.src.Closed == JournalClosedPlannedPromote && slices.Contains(f.src.ClosedSegments, name)
+}
+
+// allClosedLocked reports whether every mirror segment is covered by a
+// planned-promote mark.
+func (f *JournalFollower) allClosedLocked() bool {
+	if f.src.Closed != JournalClosedPlannedPromote {
+		return false
+	}
+	for name := range f.local {
+		if !f.closedSegLocked(name) {
+			return false
+		}
+	}
+	return true
+}
+
+// clearClosedLocked drops the planned-promote mark once the segments the
+// mirror held at the promotion are gone.
+func (f *JournalFollower) clearClosedLocked() error {
+	if f.src.Closed == "" && len(f.src.ClosedSegments) == 0 {
+		return nil
+	}
+	for _, name := range f.src.ClosedSegments {
+		if _, ok := f.local[name]; ok {
+			return nil
+		}
+	}
+	return f.writeClosedLocked("", nil)
+}
+
+// archiveAndRestartLocked archives the mirror and follows the same source
+// in a fresh one. A refused archive (rotate_wait, archive_limit) is kept in
+// source.json: until one succeeds the follower writes nothing.
+func (f *JournalFollower) archiveAndRestartLocked(reason string) error {
+	id, gen := f.src.DatabaseID, f.src.LastGeneration
+	if err := f.rotateLocked(reason); err != nil {
+		if (errors.Is(err, errJournalRotateWait) || errors.Is(err, errJournalArchives)) && !f.deleteBlocked && f.opened && f.haveSrc {
+			src := f.src
+			src.DeleteBlocked = true
+			if werr := writeFileAtomic(filepath.Join(f.Dir, JournalMirrorSourceFile), encodeJournalSource(src)); werr == nil {
+				f.src = src
+			}
+			f.deleteBlocked = true
+		}
+		return err
+	}
+	if id == "" {
+		return nil
+	}
+	return f.startSourceLocked(id, gen)
+}
+
+func sortedNames(m map[string]int64) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // rotateLocked renames the mirror directory to <dir>.<unix-ts> and starts
@@ -1004,7 +1092,13 @@ func (f *JournalFollower) clearClosedLocked(listed map[string]int64) error {
 // follower is no longer opened: the next pass opens the new directory.
 func (f *JournalFollower) rotateLocked(reason string) error {
 	if len(f.local) == 0 && !f.foreign {
+		// Reused: the old record goes, so a crash before the new one is
+		// written leaves no stale identity.
+		if err := os.Remove(filepath.Join(f.Dir, JournalMirrorSourceFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		f.haveSrc, f.src = false, JournalMirrorSource{}
+		f.deleteBlocked = false
 		return nil
 	}
 	if !f.lastRotate.IsZero() && f.now().Sub(f.lastRotate) < durOr(f.RotateEvery, journalRotateEvery) {
@@ -1239,7 +1333,7 @@ func (f *JournalFollower) fetchChunk(ctx context.Context, name string, q url.Val
 func (f *JournalFollower) totalLocked() int64 {
 	var n int64
 	for name, s := range f.local {
-		if _, ok := f.listed[name]; ok || f.listed == nil || f.deleteBlocked {
+		if _, ok := f.listed[name]; ok || f.listed == nil {
 			n += s
 		}
 	}
@@ -1426,10 +1520,16 @@ func (f *JournalFollower) applyDeletionsLocked(listed map[string]int64) error {
 	// holding its seals before the mirror copied them (a standby away
 	// longer than the retention): that too archives.
 	//
-	// After a planned promote (Closed) the mirror's unresolved effects are
-	// the old primary's to settle: no check.
+	// The segments a planned-promote mark covers hold the old primary's
+	// effects to settle: not checked.
+	check := false
+	for _, name := range gone {
+		if !f.closedSegLocked(name) {
+			check = true
+		}
+	}
 	var segs []journal.SegmentState
-	if f.src.Closed == "" {
+	if check {
 		scan, err := journal.ScanDir(f.Dir)
 		if err != nil {
 			return err
@@ -1437,18 +1537,8 @@ func (f *JournalFollower) applyDeletionsLocked(listed map[string]int64) error {
 		segs = scan.Segments
 	}
 	for _, seg := range segs {
-		if slices.Contains(gone, seg.Name) && (seg.Unsealed > 0 || seg.Quarantined > 0) {
-			id, gen := f.src.DatabaseID, f.src.LastGeneration
-			if err := f.rotateLocked("the primary no longer lists a mirror segment with unresolved effects"); err != nil {
-				if errors.Is(err, errJournalRotateWait) || errors.Is(err, errJournalArchives) {
-					f.deleteBlocked = true
-				}
-				return err
-			}
-			if id == "" {
-				return nil
-			}
-			return f.startSourceLocked(id, gen)
+		if slices.Contains(gone, seg.Name) && !f.closedSegLocked(seg.Name) && (seg.Unsealed > 0 || seg.Quarantined > 0) {
+			return f.archiveAndRestartLocked("the primary no longer lists a mirror segment with unresolved effects")
 		}
 	}
 	sort.Strings(gone)

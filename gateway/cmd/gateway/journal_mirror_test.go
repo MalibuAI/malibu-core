@@ -1664,6 +1664,16 @@ func TestJournalMirrorRefusedArchiveStaysUnderCap(t *testing.T) {
 	}
 	p.open()
 	for round := 0; round < 40; round++ {
+		if round == 20 {
+			// A restart keeps the follower blocked.
+			_ = f.Close()
+			if src, _, _ := replica.ReadJournalMirrorSource(mirror); !src.DeleteBlocked {
+				t.Fatalf("blocked state not kept: %+v", src)
+			}
+			cp := p.follower(mirror)
+			cp.Cap = f.Cap
+			f = cp
+		}
 		var ks []journal.Key
 		for i := 0; i < 4; i++ {
 			ks = append(ks, p.effect(journal.EffectSettle))
@@ -1687,6 +1697,27 @@ func TestJournalMirrorRefusedArchiveStaysUnderCap(t *testing.T) {
 	}
 	if n := len(unsealedKeys(t, mirror)); n < 5 {
 		t.Fatalf("the unsealed effects were lost: %d", n)
+	}
+	held := mirrorSegments(t, mirror)
+	// An operator removes old archives: the next pass archives the mirror
+	// with its unsealed effects and follows again.
+	for i := 0; i < replica.JournalMaxArchives; i++ {
+		if err := os.Remove(filepath.Join(parent, fmt.Sprintf("%s.%d", replica.JournalMirrorDirName, 100+i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _ = f.Pass(context.Background())
+	archives, _ := filepath.Glob(mirror + ".[0-9]*")
+	if len(archives) != 1 {
+		t.Fatalf("archives %v, want one", archives)
+	}
+	for name, b := range held {
+		if got, err := os.ReadFile(filepath.Join(archives[0], name)); err != nil || !bytes.Equal(got, b) {
+			t.Fatalf("archive lost %s", name)
+		}
+	}
+	if src, _, _ := replica.ReadJournalMirrorSource(mirror); src.DeleteBlocked || src.DatabaseID != "aaaaaaaaaaaa" {
+		t.Fatalf("source after the archive: %+v", src)
 	}
 }
 
@@ -1820,5 +1851,168 @@ func TestJournalMirrorArchiveCountIgnoresOtherCopies(t *testing.T) {
 	converge(t, f)
 	if src, _, _ := replica.ReadJournalMirrorSource(mirror); src.DatabaseID != "bbbbbbbbbbbb" {
 		t.Fatalf("the last archive slot was refused: %+v %+v", src, f.Status())
+	}
+}
+
+// The planned-promote mark waives the check only for the segments the
+// mirror held at the promotion: segments copied later from a primary that
+// then loses its journal are archived, not deleted.
+func TestJournalMirrorPlannedPromoteMarkCoversOnlyItsSegments(t *testing.T) {
+	p := newMirrorPrimary(t, 1500)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	p.effect(journal.EffectSettle)
+	f := p.follower(mirror)
+	converge(t, f)
+	if err := f.MarkPlannedPromote(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	// The gateway is a standby again; the primary (same database, newer
+	// generation) has unsealed effects in several segments.
+	next := newMirrorPrimary(t, 1500)
+	next.gen.Store("aaaaaaaaaaaa/5")
+	for i := 0; i < 12; i++ {
+		next.effect(journal.EffectSettle)
+	}
+	served := next.served()
+	newest := sortedKeys(served)[len(served)-1]
+	next.setWrap(func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, newest) {
+				http.Error(w, "busy", http.StatusServiceUnavailable)
+				return
+			}
+			h.ServeHTTP(w, r)
+		})
+	})
+	f = next.follower(mirror)
+	defer func() { _ = f.Close() }()
+	if _, err := f.Pass(context.Background()); err == nil {
+		t.Fatal("setup: the first pass completed")
+	}
+	copied := len(unsealedKeys(t, mirror))
+	if copied == 0 {
+		t.Fatal("setup: nothing copied")
+	}
+	next.setWrap(nil)
+	// The primary loses its journal.
+	if err := next.journal().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(next.dir); err != nil {
+		t.Fatal(err)
+	}
+	next.open()
+	for i := 0; i < 3; i++ {
+		_, _ = f.Pass(context.Background())
+	}
+	archives, _ := filepath.Glob(mirror + ".*")
+	if len(archives) != 1 {
+		t.Fatalf("archives %v, want one", archives)
+	}
+	if n := len(unsealedKeys(t, archives[0])); n < copied {
+		t.Fatalf("archive shows %d unsealed, copied %d", n, copied)
+	}
+}
+
+// A promote without a final sync drops a mark left from an earlier
+// planned promotion.
+func TestJournalMirrorUnplannedPromoteClearsMark(t *testing.T) {
+	h := newPromoteHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.ctrl.runJournalMirror(ctx)
+	h.waitMirror(t, h.p.effect(journal.EffectSettle))
+	if err := h.ctrl.journal.f.MarkPlannedPromote(); err != nil {
+		t.Fatal(err)
+	}
+	if src, _, _ := replica.ReadJournalMirrorSource(h.mirror); src.Closed == "" {
+		t.Fatal("setup: no mark")
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/replication/promote", bytes.NewBufferString(`{"dry_run":false,"sync_final":false}`))
+	req.Header.Set("Authorization", "Bearer op-token")
+	rr := httptest.NewRecorder()
+	// This harness's database copy cannot be promoted without a final
+	// sync; the mark goes before the databases are touched either way.
+	h.ctrl.handler().ServeHTTP(rr, req)
+	if src, _, _ := replica.ReadJournalMirrorSource(h.mirror); src.Closed != "" || len(src.ClosedSegments) != 0 {
+		t.Fatalf("mark kept after an unplanned promote: %+v", src)
+	}
+}
+
+// FinalPull copies only: segments the primary no longer lists stay until a
+// later pass.
+func TestJournalMirrorFinalPullDoesNotDelete(t *testing.T) {
+	p := newMirrorPrimary(t, 1500)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	var ks []journal.Key
+	for i := 0; i < 8; i++ {
+		ks = append(ks, p.effect(journal.EffectSettle))
+	}
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	before := mirrorSegments(t, mirror)
+	for _, k := range ks {
+		p.seal(k)
+	}
+	p.effect(journal.EffectSettle)
+	converge(t, f)
+	p.prune()
+	k := p.effect(journal.EffectSettle)
+	if _, err := f.FinalPull(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !mirrorHas(t, mirror, k) {
+		t.Fatal("final pull did not copy")
+	}
+	after := mirrorSegments(t, mirror)
+	for name := range before {
+		if _, ok := p.served()[name]; ok {
+			continue
+		}
+		if _, ok := after[name]; !ok {
+			t.Fatalf("final pull deleted %s", name)
+		}
+	}
+	converge(t, f)
+	assertMirrorEqual(t, p, mirror)
+}
+
+// pauseJournal takes an idle mirror even when the pause budget is spent.
+func TestJournalMirrorPauseIdleWithExpiredContext(t *testing.T) {
+	h := newPromoteHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := h.ctrl.pauseJournal(ctx); err != nil {
+		t.Fatalf("pause of an idle mirror: %v", err)
+	}
+	h.ctrl.resumeJournal()
+}
+
+// A "closed" value other than the planned-promote one is no mark: the
+// mirror with unsealed effects is archived on a role flip.
+func TestJournalMirrorUnknownClosedValueIsNoMark(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	p.effect(journal.EffectSettle)
+	f := p.follower(mirror)
+	converge(t, f)
+	_ = f.Close()
+	src, _, _ := replica.ReadJournalMirrorSource(mirror)
+	src.Closed = "later_reason"
+	src.ClosedSegments = sortedKeys(mirrorSegments(t, mirror))
+	b, _ := json.Marshal(src)
+	if err := os.WriteFile(filepath.Join(mirror, replica.JournalMirrorSourceFile), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	next := newMirrorPrimary(t, 4096)
+	next.gen.Store("aaaaaaaaaaaa/5")
+	next.effect(journal.EffectSettle)
+	f = next.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	if a, _ := filepath.Glob(mirror + ".*"); len(a) != 1 {
+		t.Fatalf("archives %v, want one", a)
 	}
 }

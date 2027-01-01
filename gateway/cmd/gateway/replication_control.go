@@ -600,6 +600,9 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		// adoption here).
 		c.finalJournalPull(r.Context())
 	}
+	if !req.DryRun && !syncFinal {
+		c.clearJournalPlannedPromote()
+	}
 	if !req.DryRun && !keepHalted && c.repl.Auto {
 		if err := recordPromotion(promoteCtx, c.repl, c.dbs[mainDatabase], syncFinal); err != nil {
 			slog.Error("standby HTTP promote: the owner record could not be prepared", "error", err)

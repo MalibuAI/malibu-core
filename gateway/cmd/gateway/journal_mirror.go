@@ -266,8 +266,6 @@ func (c *standbyController) finalJournalPull(parent context.Context) {
 	slog.Info("replication standby: final journal pull", "bytes", res.Written, "caught_up", res.CaughtUp)
 }
 
-// stopJournal closes the follower for good (the standby halted). The
-// caller holds the mirror, so no pass runs.
 // markJournalPlannedPromote records, before stopJournal, that this gateway
 // was promoted with a final sync: its mirror is then reused, not archived,
 // when it becomes a standby again (replica.JournalClosedPlannedPromote).
@@ -280,6 +278,20 @@ func (c *standbyController) markJournalPlannedPromote() {
 	}
 }
 
+// clearJournalPlannedPromote drops a mark left from an earlier planned
+// promotion: a promote without a final sync may leave the mirror holding
+// the only copy of an unreachable primary's effects.
+func (c *standbyController) clearJournalPlannedPromote() {
+	if c.journal == nil {
+		return
+	}
+	if err := c.journal.f.ClearPlannedPromote(); err != nil {
+		slog.Warn("replication standby: journal mirror planned-promote mark not cleared", "error", err)
+	}
+}
+
+// stopJournal closes the follower for good (the standby halted). The
+// caller holds the mirror, so no pass runs.
 func (c *standbyController) stopJournal() {
 	if c.journal == nil {
 		return

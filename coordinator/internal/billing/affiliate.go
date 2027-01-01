@@ -275,14 +275,16 @@ type AffiliateDashboard struct {
 	Ledger                   []AffiliateLedgerEntry `json:"ledger"`
 	Conversions              []AffiliateConversion  `json:"conversions"`
 
-	PaygCryptoBps    int64                      `json:"payg_crypto_bps"`
-	PaygCardBps      int64                      `json:"payg_card_bps"`
-	NewTermsSinceUTC string                     `json:"new_terms_since_utc"`
-	UnlimitedBps     int64                      `json:"unlimited_bps"`
-	NewTermsMonths   int                        `json:"new_terms_months"`
-	CardHoldDays     int                        `json:"card_hold_days"`
-	CommissionLedger []AffiliateCommissionEntry `json:"commission_ledger"`
-	BuyerGifts       BuyerGiftSummary           `json:"buyer_gifts"`
+	PaygCryptoBps int64 `json:"payg_crypto_bps"`
+	PaygCardBps   int64 `json:"payg_card_bps"`
+	// PaygCommissionCap is the payg limit per referred account on the limited terms.
+	PaygCommissionCap int64                      `json:"payg_commission_cap_credits"`
+	NewTermsSinceUTC  string                     `json:"new_terms_since_utc"`
+	UnlimitedBps      int64                      `json:"unlimited_bps"`
+	NewTermsMonths    int                        `json:"new_terms_months"`
+	CardHoldDays      int                        `json:"card_hold_days"`
+	CommissionLedger  []AffiliateCommissionEntry `json:"commission_ledger"`
+	BuyerGifts        BuyerGiftSummary           `json:"buyer_gifts"`
 }
 
 // AccountPayoutWallet stores an account's verified EIP-712 Base USDC destination.
@@ -1419,15 +1421,24 @@ SELECT referrer_account_id, blocked_reason, attributed_at_utc
 		if err != nil {
 			return err
 		}
-		margin := affiliateNetMargin(cfg, sourceType, model, normalizedModel, cardSpend, totalGrossCredits, providerCredits, memberDiscountBps)
-		commission := min(mulDivInt64(cardSpend, cfg.PaygCardBps, 10_000), mulDivInt64(margin, cfg.MaxNetMarginShareBps, 10_000))
+		left, err := paygCommissionLeftTx(ctx, conn, cfg, accountID)
+		if err != nil {
+			return err
+		}
+		earning, commission, over := splitPaygSpend(cardSpend, cfg.PaygCardBps, left)
 		if commission > 0 {
-			if err := accrueCardUsageCommissionTx(ctx, conn, cfg, referrerID, accountID, cardSpend, commission, now); err != nil {
+			if err := addPaygCommissionTx(ctx, conn, accountID, commission); err != nil {
+				return err
+			}
+			if err := accrueCardUsageCommissionTx(ctx, conn, cfg, referrerID, accountID, earning, commission, now); err != nil {
 				return err
 			}
 			if err := startAffiliatePaygTermTx(ctx, conn, accountID, now); err != nil {
 				return err
 			}
+		}
+		if err := addPaygOverLimitTx(ctx, conn, accountID, over, 0, now); err != nil {
+			return err
 		}
 	}
 
@@ -1439,14 +1450,22 @@ SELECT referrer_account_id, blocked_reason, attributed_at_utc
 
 	rawCommission := mulDivInt64(usdcSpendCredits, rateBps, 10_000)
 	capCommission := mulDivInt64(netMarginCredits, cfg.MaxNetMarginShareBps, 10_000)
-	commission := min(rawCommission, capCommission)
+	commission, over := min(rawCommission, capCommission), int64(0)
+	if newTerms && usdcSpendCredits > 0 {
+		// The limited terms have a fixed limit per referred account instead.
+		left, err := paygCommissionLeftTx(ctx, conn, cfg, accountID)
+		if err != nil {
+			return err
+		}
+		usdcSpendCredits, commission, over = splitPaygSpend(usdcSpendCredits, rateBps, left)
+	}
 	if commission <= 0 {
-		return nil
+		return addPaygOverLimitTx(ctx, conn, accountID, 0, over, now)
 	}
 
 	accruedAt := now.UTC()
 	matureAt := accruedAt.Add(time.Duration(cfg.SettlementHoldDays) * 24 * time.Hour)
-	_, err = conn.ExecContext(ctx, `
+	res, err := conn.ExecContext(ctx, `
 INSERT INTO affiliate_ledger (
     referrer_account_id, referred_account_id, source_type, source_ref_id, model,
     paid_spend_credits, net_margin_credits, rate_bps, commission_credits, settled_credits,
@@ -1459,10 +1478,19 @@ ON CONFLICT(source_ref_id) DO NOTHING`,
 	if err != nil {
 		return fmt.Errorf("affiliate: insert ledger commission: %w", err)
 	}
-	if newTerms {
-		return startAffiliatePaygTermTx(ctx, conn, accountID, now)
+	if !newTerms {
+		return nil
 	}
-	return nil
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err // a replay earns nothing more
+	}
+	if err := addPaygCommissionTx(ctx, conn, accountID, commission); err != nil {
+		return err
+	}
+	if err := addPaygOverLimitTx(ctx, conn, accountID, 0, over, now); err != nil {
+		return err
+	}
+	return startAffiliatePaygTermTx(ctx, conn, accountID, now)
 }
 
 // affiliateNetMargin estimates the operator margin on spendCredits of a charge.
@@ -1909,6 +1937,7 @@ SELECT id, commission_credits, promo_credits_granted, created_at_utc
 		Ledger:                   ledger,
 		PaygCryptoBps:            cfg.PaygCryptoBps,
 		PaygCardBps:              cfg.PaygCardBps,
+		PaygCommissionCap:        cfg.PaygCommissionCap,
 		NewTermsSinceUTC:         cfg.NewTermsSinceUTC,
 		UnlimitedBps:             cfg.UnlimitedBps,
 		NewTermsMonths:           cfg.NewTermsMonths,

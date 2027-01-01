@@ -63,15 +63,100 @@ func TestAffiliatePaygMixedFundingSplitsRates(t *testing.T) {
 	auWant(t, auDash(t, s, uDy(now, 8)), 250_000, 1_000_000, 1_250_000)
 }
 
-func TestAffiliatePaygMarginCap(t *testing.T) {
+func TestAffiliatePaygFullRateWhateverTheMargin(t *testing.T) {
 	s, _, now := auSetup(t)
 	cfg := s.AffiliateConfig()
+	cfg.FirstDepositBonusBps = 0
 	cfg.RoutedMarginBpsByModel = map[string]int64{"m": 600}
 	s.SetAffiliateConfig(cfg)
 	auAttr(t, s, "ref", "u1", now)
+	auAttr(t, s, "ref", "u2", now)
 	apCard(t, s, "u1", "pi1", 50_000_000, now)
 	apSpend(t, s, "u1", "r1", 10_000_000, uMn(now, 1))
-	auWant(t, auDash(t, s, uDy(now, 1)), 300_000, 0, 300_000)
+	seedAdditionalPrepaidDeposit(t, s, "u2", "n1", 10_000_001, now)
+	apSpend(t, s, "u2", "r2", 10_000_000, uMn(now, 1))
+	auWant(t, auDash(t, s, uDy(now, 1)), 1_500_000, 0, 1_500_000)
+}
+
+func TestAffiliatePaygCommissionCapPerAccount(t *testing.T) {
+	s, ctx, now := auSetup(t)
+	cfg := s.AffiliateConfig()
+	cfg.FirstDepositBonusBps = 0
+	cfg.PaygCommissionCap = 2_000_000
+	s.SetAffiliateConfig(cfg)
+	auAttr(t, s, "ref", "u1", now)
+	auAttr(t, s, "ref", "u2", now)
+	// Crypto and card share one limit: $1.50 by crypto leaves $0.50 for card.
+	seedAdditionalPrepaidDeposit(t, s, "u1", "n1", 15_000_001, now)
+	apSpend(t, s, "u1", "r1", 15_000_000, uMn(now, 1))
+	apCard(t, s, "u1", "pi1", 50_000_000, now)
+	apSpend(t, s, "u1", "r2", 20_000_000, uMn(now, 2))
+	apSpend(t, s, "u1", "r3", 10_000_000, uMn(now, 3))
+	auWant(t, auDash(t, s, uDy(now, 1)), 2_000_000, 0, 2_000_000)
+	// Unlimited does not count toward it, and another account has its own limit.
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), uMn(now, 4))
+	apCard(t, s, "u2", "pi2", 20_000_000, now)
+	apSpend(t, s, "u2", "r4", 10_000_000, uMn(now, 5))
+	auWant(t, auDash(t, s, uDy(now, 2)), 2_500_000+auShare, 0, 2_500_000+auShare)
+	// A refund of the whole card payment cancels the $0.50.
+	ok(t, e2(s.ApplyStripeRefund(ctx, "ev1", "pi1", 50_000_000, uDy(now, 2))))
+	auDash(t, s, uDy(now, 2))
+	if n := uQ(t, s, `SELECT commission_credits FROM affiliate_payg_totals WHERE referred_account_id = 'u1'`); n != 1_500_000 {
+		t.Fatalf("total after refund = %d", n)
+	}
+	// The total always equals the commission that stands.
+	if n := uQ(t, s, `
+SELECT (SELECT SUM(commission_credits) FROM affiliate_payg_totals)
+     - (SELECT SUM(commission_credits) FROM affiliate_ledger WHERE status <> 'void')
+     - (SELECT SUM(commission_credits - reversed_credits) FROM affiliate_commission_ledger WHERE kind = 'card_usage' AND status <> 'void')`); n != 0 {
+		t.Fatalf("total is off by %d", n)
+	}
+	// An account that earned before the total existed is added up at startup.
+	_, err := s.db.Exec(`DELETE FROM affiliate_payg_totals`)
+	ok(t, err)
+	_, err = s.db.Exec(affiliateCommissionSchema)
+	ok(t, err)
+	if n := uQ(t, s, `SELECT SUM(commission_credits) FROM affiliate_payg_totals`); n != 2_000_000 {
+		t.Fatalf("total after startup = %d", n)
+	}
+}
+
+// Commission that other paid usage still earns survives a returned payment.
+func TestAffiliatePaygReturnAfterTheLimit(t *testing.T) {
+	setup := func(t *testing.T) (*Store, context.Context, time.Time) {
+		s, ctx, now := auSetup(t)
+		cfg := s.AffiliateConfig()
+		cfg.FirstDepositBonusBps = 0
+		cfg.PaygCommissionCap = 1_000_000
+		s.SetAffiliateConfig(cfg)
+		auAttr(t, s, "ref", "u1", now)
+		return s, ctx, now
+	}
+	t.Run("second card payment", func(t *testing.T) {
+		s, ctx, now := setup(t)
+		apCard(t, s, "u1", "pi1", 20_000_000, now)
+		apCard(t, s, "u1", "pi2", 20_000_001, now)
+		apSpend(t, s, "u1", "r1", 30_000_000, uMn(now, 1))
+		apSpend(t, s, "u1", "r2", 10_000_000, uMn(now, 2))
+		auWant(t, auDash(t, s, uDy(now, 1)), 1_000_000, 0, 1_000_000)
+		ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev1", "dp1", "pi2", 20_000_001, uDy(now, 2))))
+		if d := auDash(t, s, uDy(now, 3)); d.LifetimeEarnedCredits < 999_990 || d.LifetimeEarnedCredits > 1_000_000 {
+			t.Fatalf("earned %d after the second payment came back", d.LifetimeEarnedCredits)
+		}
+		ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev2", "dp2", "pi1", 20_000_000, uDy(now, 4))))
+		auWant(t, auDash(t, s, uDy(now, 5)), 0, 0, 0)
+	})
+	t.Run("crypto over the limit", func(t *testing.T) {
+		s, ctx, now := setup(t)
+		apCard(t, s, "u1", "pi1", 20_000_001, now)
+		apSpend(t, s, "u1", "r1", 20_000_000, uMn(now, 1))
+		seedAdditionalPrepaidDeposit(t, s, "u1", "n1", 15_000_000, uMn(now, 2))
+		apSpend(t, s, "u1", "r2", 15_000_000, uMn(now, 3))
+		auWant(t, auDash(t, s, uDy(now, 1)), 1_000_000, 0, 1_000_000)
+		ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "ev1", "dp1", "pi1", 20_000_001, uDy(now, 2))))
+		auWant(t, auDash(t, s, uDy(now, 3)), 1_000_000, 0, 1_000_000)
+		auWant(t, auDash(t, s, uDy(now, 11)), 0, 1_000_000, 1_000_000)
+	})
 }
 
 func TestAffiliatePaygTermEndsAfterTwelveMonths(t *testing.T) {

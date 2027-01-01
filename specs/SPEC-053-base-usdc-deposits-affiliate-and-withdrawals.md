@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.10
+**Version:** 0.3.11
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.10",
+  "version": "0.3.11",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -162,7 +162,8 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
 - Public referral click tracking (`POST /v1/affiliate/click`) MUST be rate
   limited per client IP at the gateway.
 - Commissions accrue strictly on paid USDC spend (`paid_spend_credits > 0`) and
-  are capped at `<= 50%` of realized net margin. Explicit `0` configuration
+  are capped at `<= 50%` of realized net margin, except on the limited-term
+  program below. Explicit `0` configuration
   values for rates, margins, or bonuses MUST be preserved (not replaced by
   defaults).
 - Partner tier promotion requires qualifying active referrals whose paid spend
@@ -175,8 +176,13 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   and referrers with a partner record keep their existing terms. It pays for
   `new_terms_months` (default 12):
   - PAYG usage earns `payg_crypto_bps` on its crypto-funded part and
-    `payg_card_bps` on its card-funded part, both under the same net-margin cap.
-    The term starts with the first commissioned usage.
+    `payg_card_bps` on its card-funded part. Both together are limited to
+    `payg_commission_cap_credits` (default 50,000,000) per referred account, and
+    the net-margin cap does not apply (v0.3.11). Commission cancelled by a
+    returned payment no longer counts toward the limit, and Unlimited commission
+    never does. Usage over the limit is kept: a returned card payment uses up the
+    card-funded part of it first, and its crypto-funded part earns what a return
+    frees under the limit, with a new hold. The term starts with the first commissioned usage.
   - Every paid Unlimited fee earns `unlimited_bps`, by card or from the balance.
     The term starts with the first full payment. Each month of an annual invoice
     earns when that month starts. Trials and operator grants earn nothing.

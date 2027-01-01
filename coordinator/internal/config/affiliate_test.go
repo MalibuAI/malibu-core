@@ -18,6 +18,7 @@ func TestAffiliateNewTermsValidation(t *testing.T) {
 			*a = DefaultAffiliateConfig()
 			a.BuyerCardTopupBps = 1
 		}, false},
+		"no payg cap":   {func(a *AffiliateConfig) { a.PaygCommissionCap = 0 }, false},
 		"negative hold": {func(a *AffiliateConfig) { a.CardHoldDays = -1 }, false},
 	} {
 		c := Config{Affiliate: DefaultAffiliateConfig()}

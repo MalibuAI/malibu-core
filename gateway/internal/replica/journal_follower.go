@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -275,6 +276,9 @@ type JournalFollower struct {
 	scanning sync.Mutex
 	// deleteBlocked is JournalMirrorSource.DeleteBlocked.
 	deleteBlocked bool
+	// heldAt is the listing when a pass-end deletion was held (see
+	// applyDeletionsLocked); nil when none is held.
+	heldAt map[string]int64
 
 	stMu sync.Mutex
 	st   JournalFollowerStatus
@@ -712,9 +716,9 @@ func readMirrorDir(dir string) (local map[string]int64, foreign bool, err error)
 			}
 			continue
 		}
-		if name == JournalMirrorSourceFile || name == journalMirrorLockFile || strings.HasPrefix(name, ".") {
-			// Hidden files (a desktop's .DS_Store, an editor's swap file)
-			// are neither segments nor foreign.
+		if name == JournalMirrorSourceFile || name == journalMirrorLockFile || name == ".DS_Store" || strings.HasPrefix(name, "._") {
+			// A desktop's metadata files are neither segments nor
+			// foreign; any other file is foreign.
 			continue
 		}
 		if !journal.ValidSegmentName(name) {
@@ -1094,6 +1098,17 @@ func (f *JournalFollower) archiveAndRestartLocked(reason string) error {
 	return f.startSourceLocked(id, gen)
 }
 
+// servedMore reports whether listed shows bytes that then did not: a
+// segment grew or a new one appeared.
+func servedMore(listed, then map[string]int64) bool {
+	for name, size := range listed {
+		if old, ok := then[name]; !ok || size > old {
+			return true
+		}
+	}
+	return false
+}
+
 func sortedNames(m map[string]int64) []string {
 	names := make([]string, 0, len(m))
 	for name := range m {
@@ -1190,7 +1205,7 @@ func (f *JournalFollower) rotateLocked(reason string) error {
 	f.verifiedSize, f.verifiedAt = map[string]int64{}, map[string]time.Time{}
 	f.refetchAt, f.mismatch = map[string]time.Time{}, map[string]bool{}
 	f.haveSrc, f.src, f.foreign = false, JournalMirrorSource{}, false
-	f.deleteBlocked = false
+	f.deleteBlocked, f.heldAt = false, nil
 	f.writes++
 	f.setStatus(func(st *JournalFollowerStatus) {
 		st.SourceDatabase = ""
@@ -1568,11 +1583,30 @@ func (f *JournalFollower) applyDeletionsLocked(listed map[string]int64) error {
 		}
 		segs = scan.Segments
 	}
+	//
+	// The primary does not fsync a seal, and its Prune unlinks a segment
+	// without an fsync when it carries nothing: right after a prune the
+	// listing can lack a segment whose seals are not served yet. So the
+	// deletion is first held (nothing deleted, nothing archived) with the
+	// listing of that moment, and the mirror is archived only when the
+	// segment still shows unresolved effects after the primary served more
+	// (an fsync, which makes every earlier seal durable). An idle or fenced
+	// primary keeps the deletion held.
 	for _, seg := range segs {
 		if slices.Contains(gone, seg.Name) && !f.closedSegLocked(seg.Name) && (seg.Unsealed > 0 || seg.Quarantined > 0) {
+			if f.heldAt == nil {
+				f.heldAt = maps.Clone(listed)
+				slog.Info("replication standby: journal mirror holds a deletion until the primary serves more", "segment", seg.Name)
+				return nil
+			}
+			if !servedMore(listed, f.heldAt) {
+				return nil
+			}
+			f.heldAt = nil
 			return f.archiveAndRestartLocked("the primary no longer lists a mirror segment with unresolved effects")
 		}
 	}
+	f.heldAt = nil
 	sort.Strings(gone)
 	for _, name := range gone {
 		if !journal.ValidSegmentName(name) {

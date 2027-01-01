@@ -340,6 +340,9 @@ func TestJournalMirrorPropertyConverges(t *testing.T) {
 			// the primary's files are what it serves.
 			p.effect(journal.EffectSettle)
 			converge(t, f)
+			// A held deletion is decided once the primary serves more.
+			p.effect(journal.EffectSettle)
+			converge(t, f)
 			assertMirrorEqual(t, p, mirror)
 			final := mirrorSegments(t, mirror)
 			for name := range seen {
@@ -491,6 +494,7 @@ func TestJournalMirrorPruneRace(t *testing.T) {
 		p.seal(k)
 	}
 	p.effect(journal.EffectSettle)
+	converge(t, f) // the mirror has the seals before the primary prunes
 	p.prune()
 	listing, err := p.journal().ReplicationListing()
 	if err != nil {
@@ -558,6 +562,9 @@ func TestJournalMirrorPruneRace(t *testing.T) {
 	// primary has sealed: the mirror only lags.
 	gone.Store(false)
 	converge(t, f)
+	if a, _ := filepath.Glob(mirror + ".*"); len(a) != 0 {
+		t.Fatalf("archived on a prune race: %v", a)
+	}
 	if _, ok := mirrorSegments(t, mirror)[first]; ok {
 		t.Fatalf("%s kept after the pass caught up", first)
 	}
@@ -1517,6 +1524,7 @@ func TestJournalMirrorCapIgnoresSegmentsToDelete(t *testing.T) {
 		p.seal(k)
 	}
 	p.effect(journal.EffectSettle)
+	converge(t, f) // the mirror has the seals before the primary prunes
 	p.prune()
 	served := p.served()
 	var listed int
@@ -1566,6 +1574,15 @@ func TestJournalMirrorPrimaryLosingItsJournalArchives(t *testing.T) {
 			if newID {
 				p.gen.Store("eeeeeeeeeeee/1")
 			}
+			p.effect(journal.EffectRoutedDispatch) // it goes on serving
+			for i := 0; i < 3; i++ {
+				_, _ = f.Pass(context.Background())
+			}
+			// Held until the primary serves more.
+			if a, _ := filepath.Glob(mirror + ".*"); len(a) != 0 && !newID {
+				t.Fatalf("archived before the primary served more: %v", a)
+			}
+			p.effect(journal.EffectRoutedDispatch)
 			for i := 0; i < 3; i++ {
 				_, _ = f.Pass(context.Background())
 			}
@@ -1578,8 +1595,8 @@ func TestJournalMirrorPrimaryLosingItsJournalArchives(t *testing.T) {
 					t.Fatalf("unsealed segment %s lost", name)
 				}
 			}
-			if n := len(unsealedKeys(t, archives[0])); n != 5 {
-				t.Fatalf("archive shows %d unsealed, want 5", n)
+			if n := len(unsealedKeys(t, archives[0])); n < 5 {
+				t.Fatalf("archive shows %d unsealed, want the 5 lost ones at least", n)
 			}
 		})
 	}
@@ -1912,6 +1929,11 @@ func TestJournalMirrorPlannedPromoteMarkCoversOnlyItsSegments(t *testing.T) {
 		t.Fatal(err)
 	}
 	next.open()
+	next.effect(journal.EffectRoutedDispatch) // it goes on serving
+	for i := 0; i < 3; i++ {
+		_, _ = f.Pass(context.Background())
+	}
+	next.effect(journal.EffectRoutedDispatch)
 	for i := 0; i < 3; i++ {
 		_, _ = f.Pass(context.Background())
 	}
@@ -2335,5 +2357,131 @@ func TestJournalMirrorLargeMarkReadsBack(t *testing.T) {
 	got, ok, err := replica.ReadJournalMirrorSource(dir)
 	if err != nil || !ok || len(got.ClosedSegments) != 4096 {
 		t.Fatalf("read back: ok=%v err=%v n=%d", ok, err, len(got.ClosedSegments))
+	}
+}
+
+// A prune right after a seal the primary did not fsync: the listing lacks
+// the segment while its seal is not served yet. The deletion is held, not
+// archived, and goes through once the seal is served.
+func TestJournalMirrorLateSealPruneIsHeldNotArchived(t *testing.T) {
+	p := newMirrorPrimary(t, 1200)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	var keys []journal.Key
+	for i := 0; i < 10; i++ {
+		keys = append(keys, p.effect(journal.EffectSettle))
+	}
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	first := sortedKeys(mirrorSegments(t, mirror))[0]
+	// Seal every effect but the last (which keeps a later segment); the
+	// seals stay unfsynced and Prune, carrying nothing, unlinks the oldest
+	// segments.
+	for _, k := range keys[:len(keys)-1] {
+		p.seal(k)
+	}
+	p.prune()
+	listing, err := p.journal().ReplicationListing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seg := range listing {
+		if seg.Name == first {
+			t.Fatal("setup: nothing pruned")
+		}
+	}
+	for i := 0; i < 3; i++ {
+		_, _ = f.Pass(context.Background())
+	}
+	if a, _ := filepath.Glob(mirror + ".*"); len(a) != 0 {
+		t.Fatalf("archived on a routine prune: %v", a)
+	}
+	if _, ok := mirrorSegments(t, mirror)[first]; !ok {
+		t.Fatal("deleted while its seal was not served")
+	}
+	// The next effect's fsync serves the seals.
+	p.effect(journal.EffectSettle)
+	converge(t, f)
+	if a, _ := filepath.Glob(mirror + ".*"); len(a) != 0 {
+		t.Fatalf("archived after the seals were served: %v", a)
+	}
+	assertMirrorEqual(t, p, mirror)
+}
+
+// Only a desktop's metadata files are ignored: any other hidden file (say
+// an instance marker) makes the mirror foreign.
+func TestJournalMirrorOtherHiddenFileIsForeign(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	p.effect(journal.EffectSettle)
+	f := p.follower(mirror)
+	converge(t, f)
+	_ = f.Close()
+	if err := os.WriteFile(filepath.Join(mirror, ".retired"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f = p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	if a, _ := filepath.Glob(mirror + ".*"); len(a) != 1 {
+		t.Fatalf("archives %v, want one", a)
+	}
+}
+
+// A primary's recovery seals the last open effect of an old segment (the
+// seal is not fsynced) and prunes in the same recovery pass: Prune unlinks
+// the segment without fsyncing the active one. A mirror pass in that window
+// sees the segment gone while its effect still looks unsealed; it must hold
+// the deletion, not archive the healthy mirror.
+func TestJournalMirrorUnfsyncedSealRecoveryPruneKeepsMirror(t *testing.T) {
+	p := newMirrorPrimary(t, 600)
+	parent := t.TempDir()
+	mirror := filepath.Join(parent, replica.JournalMirrorDirName)
+	var keys []journal.Key
+	for i := 0; i < 8; i++ {
+		keys = append(keys, p.effect(journal.EffectSettle))
+	}
+	for _, k := range keys[1:] {
+		p.seal(k)
+	}
+	p.effect(journal.EffectSettle) // seals durable
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	before, _ := filepath.Glob(mirror + ".*")
+	// The recovery pass finally settles keys[0] (seal, no fsync), then prunes.
+	p.seal(keys[0])
+	p.prune()
+	if p.pruned == 0 {
+		t.Fatal("setup: nothing pruned")
+	}
+	_, err := f.Pass(context.Background())
+	after, _ := filepath.Glob(mirror + ".*")
+	t.Logf("pass err=%v status=%+v archives before=%d after=%d", err, f.Status(), len(before), len(after))
+	if len(after) > len(before) {
+		t.Fatalf("healthy mirror archived in normal operation (unfsynced seal + prune)")
+	}
+}
+
+// with the identity check not due, a new segment from an older
+// (stale) primary generation must not be written into the mirror.
+func TestJournalMirrorFreshSegmentChecksIdentity(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	p.gen.Store("aaaaaaaaaaaa/5")
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	p.effect(journal.EffectSettle)
+	f := p.follower(mirror)
+	f.ManifestInterval = time.Hour
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	before := len(mirrorSegments(t, mirror))
+	p.gen.Store("aaaaaaaaaaaa/3") // an old primary answers
+	p.restart()
+	p.effect(journal.EffectSettle)
+	for i := 0; i < 3; i++ {
+		_, _ = f.Pass(context.Background())
+	}
+	if n := len(mirrorSegments(t, mirror)); n != before {
+		t.Fatalf("stale primary's new segment written: %d -> %d (%+v)", before, n, f.Status())
 	}
 }

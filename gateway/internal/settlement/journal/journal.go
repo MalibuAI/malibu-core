@@ -592,8 +592,9 @@ func (j *Journal) waitForSyncBatch(batch *syncBatch) error {
 	}
 }
 
-// appendRecord writes one record. capped=false skips the size cap; only
-// Prune uses it, for records it carries out of a segment it then unlinks.
+// appendRecord writes one record. capped=false skips the size cap: Prune
+// uses it for records it carries out of a segment it then unlinks, and an
+// adopter for its seals and quarantines (see append).
 func (j *Journal) appendRecord(rec Record, sync, capped bool) error {
 	rec.Version = RecordVersion
 	if rec.WrittenAtUnixMS == 0 {

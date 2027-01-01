@@ -38,7 +38,8 @@ func TestScanWithRevalidatesSealedSettleEffects(t *testing.T) {
 		}
 	}
 	oldSeal := write("old-seal", EffectSettle, 0)
-	lateSeal := write("late-seal", EffectSettle, time.Minute) // written early, sealed late
+	early := write("early-media", EffectMediaAdmit, 30*time.Second) // before the settle effects
+	lateSeal := write("late-seal", EffectSettle, time.Minute)       // written early, sealed late
 	fresh := write("fresh", EffectSettle, 9*time.Minute)
 	write("unsealed", EffectSettle, 9*time.Minute)
 	quar := write("quarantined", EffectSettle, 9*time.Minute)
@@ -46,7 +47,8 @@ func TestScanWithRevalidatesSealedSettleEffects(t *testing.T) {
 	adopted := write("adopted", EffectSettle, 9*time.Minute)
 	media := write("media", EffectMediaAdmit, 9*time.Minute)
 	closedAdmit := write("closed-job", EffectMediaAdmit, 9*time.Minute)
-	closedJob := write("closed-job", EffectMediaClose, 9*time.Minute) // its close decides the hold
+	closedJob := write("closed-job", EffectMediaClose, 9*time.Minute)  // its close decides the hold
+	phantom := write("phantom-close", EffectMediaAdmit, 9*time.Minute) // its close key holds a seal only
 	seal(j, oldSeal, 2*time.Minute)
 	seal(j, lateSeal, 10*time.Minute)
 	seal(j, fresh, 10*time.Minute)
@@ -59,6 +61,9 @@ func TestScanWithRevalidatesSealedSettleEffects(t *testing.T) {
 	seal(j, media, 10*time.Minute)
 	seal(j, closedAdmit, 10*time.Minute)
 	seal(j, closedJob, 10*time.Minute)
+	seal(j, phantom, 10*time.Minute)
+	seal(j, early, 10*time.Minute)
+	seal(j, Key{AccountID: "a", RequestID: "phantom-close", Effect: EffectMediaClose}, 10*time.Minute)
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -83,8 +88,8 @@ func TestScanWithRevalidatesSealedSettleEffects(t *testing.T) {
 		opts ScanOptions
 		want []string
 	}{
-		{"since_cutoff", ScanOptions{Revalidate: true, SealedSince: base.Add(5 * time.Minute)}, []string{"fresh", "late-seal", "media"}},
-		{"no_watermark", ScanOptions{Revalidate: true}, []string{"fresh", "late-seal", "media", "old-seal"}},
+		{"since_cutoff", ScanOptions{Revalidate: true, SealedSince: base.Add(5 * time.Minute)}, []string{"early-media", "fresh", "late-seal", "media", "phantom-close"}},
+		{"no_watermark", ScanOptions{Revalidate: true}, []string{"early-media", "fresh", "late-seal", "media", "old-seal", "phantom-close"}},
 		{"off", ScanOptions{SealedSince: base}, []string{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -106,8 +111,13 @@ func TestScanWithRevalidatesSealedSettleEffects(t *testing.T) {
 		})
 	}
 	capped, err := a.ScanWith(ScanOptions{Revalidate: true, RevalidateLimit: 2})
-	if err != nil || len(capped.Revalidate) != 2 || capped.RevalidateTotal != 4 || len(capped.Unsealed) != 1 {
-		t.Fatalf("capped scan: %d decoded of %d, %d unsealed, err %v; want 2 of 4 and the unsealed one", len(capped.Revalidate), capped.RevalidateTotal, len(capped.Unsealed), err)
+	if err != nil || len(capped.Revalidate) != 2 || capped.RevalidateTotal != 6 || len(capped.Unsealed) != 1 {
+		t.Fatalf("capped scan: %d decoded of %d, %d unsealed, err %v; want 2 of 6 and the unsealed one", len(capped.Revalidate), capped.RevalidateTotal, len(capped.Unsealed), err)
+	}
+	for _, r := range capped.Revalidate {
+		if r.Effect != EffectSettle {
+			t.Fatalf("capped scan decoded %s before the settle effects", r.Effect)
+		}
 	}
 	plain, err := a.Scan()
 	if err != nil || len(plain.Revalidate) != 0 {
@@ -140,6 +150,9 @@ func TestAdopterSealsAFullJournal(t *testing.T) {
 	}
 	if err := a.WriteSeal(rec.Key(), SealSettled); err != nil {
 		t.Fatalf("adopter seal on a full journal: %v", err)
+	}
+	if err := a.WriteQuarantine(Key{AccountID: "a", RequestID: "r2", Effect: EffectSettle}, "usage_event_conflict", 10); err != nil {
+		t.Fatalf("adopter quarantine on a full journal: %v", err)
 	}
 	res, err := a.Scan()
 	if err != nil || len(res.Unsealed) != 0 {

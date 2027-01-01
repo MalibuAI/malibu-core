@@ -174,15 +174,33 @@ func (s *Server) revalidateAdopted(ctx context.Context, j SettlementJournal, rec
 			return
 		}
 		if rec.Effect == journal.EffectMediaAdmit && rec.MediaKind != "video" {
+			// Image and audio admits are sealed only once the coordinator
+			// answered their close (or refused the admit finally): the hold
+			// is decided there, not in a database that may lag. Only video
+			// seals its admit at the job row insert.
 			n++ // local and cheap, but within the same budget
 			s.sealSettlementEffectIn(j, rec.Key(), journal.SealSettled)
 			continue
 		}
-		if rec.Effect == journal.EffectMediaAdmit && now.Sub(rec.WrittenAt()) < adoptedVideoAdmitGrace {
-			// The job may still be polled by a former primary cut off from
-			// the peer channel only.
-			summary.Skipped++
-			continue
+		if rec.Effect == journal.EffectMediaAdmit {
+			// With the job row in this database copy the poller here owns
+			// the job: the admit alone is marked checked (never its close).
+			found, err := s.videoJobRecorded(ctx, rec.RequestID)
+			if err != nil {
+				summary.Skipped++
+				continue
+			}
+			if found {
+				n++
+				s.sealSettlementEffectIn(j, rec.Key(), journal.SealSettled)
+				continue
+			}
+			if now.Sub(rec.WrittenAt()) < adoptedVideoAdmitGrace {
+				// The job may still be polled by a former primary cut off
+				// from the peer channel only.
+				summary.Skipped++
+				continue
+			}
 		}
 		if !s.adoptPace.due(rec.Key(), now, every) {
 			summary.Skipped++
@@ -195,25 +213,11 @@ func (s *Server) revalidateAdopted(ctx context.Context, j SettlementJournal, rec
 			err    error
 		)
 		if rec.Effect == journal.EffectMediaAdmit {
-			result, err = s.recheckVideoAdmit(ctx, j, rec)
+			// No job row here: the admit ladder refunds the hold.
+			result, err = s.redriveMediaAdmitEffect(ctx, j, rec)
 		} else {
 			result, err = s.redriveSettlementEffect(ctx, j, rec)
 		}
 		s.tallyRecovery(j, summary, rec, result, err)
 	}
-}
-
-// recheckVideoAdmit: with the job row in this database the admit alone is
-// marked checked (never its close); without it the admit ladder refunds
-// the hold.
-func (s *Server) recheckVideoAdmit(ctx context.Context, j SettlementJournal, rec journal.Record) (string, error) {
-	found, err := s.videoJobRecorded(ctx, rec.RequestID)
-	if err != nil {
-		return "", errMediaJournalTransient
-	}
-	if found {
-		s.sealSettlementEffectIn(j, rec.Key(), journal.SealSettled)
-		return journal.RecoveredSettled, nil
-	}
-	return s.redriveMediaAdmitEffect(ctx, j, rec)
 }

@@ -269,6 +269,15 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 				summary.Skipped++
 				continue
 			}
+			if adopt != nil && rec.Effect == journal.EffectMediaAdmit && rec.MediaKind == "video" {
+				// Its job row in this copy: the poller here owns the job, so
+				// the admit alone is resolved at once.
+				if found, err := s.videoJobRecorded(ctx, rec.RequestID); err == nil && found {
+					s.sealSettlementEffectIn(j, rec.Key(), journal.SealSettled)
+					summary.Scanned++
+					continue
+				}
+			}
 			if adopt != nil && rec.Effect == journal.EffectMediaAdmit && now.Sub(rec.WrittenAt()) < adoptedMediaGrace(rec) {
 				// The job may still run on the gateway that wrote it.
 				summary.Skipped++

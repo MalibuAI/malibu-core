@@ -185,7 +185,7 @@ func TestAdoptedJournalCrashFailoverEndToEnd(t *testing.T) {
 	write(journal.Record{AccountID: "acct-r", RequestID: "offline", Effect: journal.EffectRoutedOfflineAdmit, RoutedHoldID: "rh_offline", RoutedLateAdmitBody: json.RawMessage(`{"hold_id":"rh_offline","request_id":"offline"}`)})
 	write(journal.Record{AccountID: "acct-r", RequestID: "offline", Effect: journal.EffectRoutedClose, RoutedHoldID: "rh_offline", PromptTokens: 3, CompletionTokens: 4, RoutedSettleReason: "success"})
 	write(journal.Record{AccountID: "acct-m", RequestID: "video", Effect: journal.EffectMediaAdmit, MediaKind: "video", MediaModel: "m", MediaUnits: 1})
-	write(journal.Record{AccountID: "acct-m", RequestID: "video", Effect: journal.EffectMediaClose, MediaKind: "video", MediaModel: "m", MediaUnits: 1, MediaHoldID: "mh_video", MediaOutcome: "delivered", MediaDeliveredUnits: 1})
+	write(journal.Record{AccountID: "acct-m", RequestID: "video", Effect: journal.EffectMediaClose, MediaKind: "video", MediaModel: "m", MediaUnits: 1, MediaHoldID: "mh_video", MediaOutcome: "succeeded", MediaDeliveredUnits: 1})
 	watermark := start.Add(10 * time.Minute) // last verified database pass
 	at(11 * time.Minute)
 	// Sealed after the watermark: the database copy has no usage row.
@@ -397,6 +397,10 @@ func TestAdoptedJournalRechecksSealedVideoAdmits(t *testing.T) {
 	if ok, err := store.InsertVideoJob(context.Background(), job, 2, 32); err != nil || !ok {
 		t.Fatalf("insert video job: %v %v", ok, err)
 	}
+	job.JobID, job.RequestID, job.HoldID = "video_fedcba9876543210fedcba9876543210", "vid-unsealed", "mh_unsealed"
+	if ok, err := store.InsertVideoJob(context.Background(), job, 2, 32); err != nil || !ok {
+		t.Fatalf("insert video job: %v %v", ok, err)
+	}
 	dir := t.TempDir()
 	primary, err := journal.Open(journal.Options{Dir: dir, Fsync: true, Now: now})
 	if err != nil {
@@ -415,8 +419,16 @@ func TestAdoptedJournalRechecksSealedVideoAdmits(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Admitted, no row in this copy, seal lost: may still run there.
+	if err := primary.WriteEffect(journal.Record{AccountID: "acct-m", RequestID: "vid-unsealed-missing", Effect: journal.EffectMediaAdmit, MediaKind: "video", MediaModel: "m", MediaUnits: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// Admitted with its row, but the seal never reached the mirror.
+	if err := primary.WriteEffect(journal.Record{AccountID: "acct-m", RequestID: "vid-unsealed", Effect: journal.EffectMediaAdmit, MediaKind: "video", MediaModel: "m", MediaUnits: 1}); err != nil {
+		t.Fatal(err)
+	}
 	// Delivered on the former primary; its close never reached the coordinator.
-	if err := primary.WriteEffect(journal.Record{AccountID: "acct-m", RequestID: "vid-delivered", Effect: journal.EffectMediaClose, MediaKind: "video", MediaModel: "m", MediaUnits: 1, MediaHoldID: "mh_delivered", MediaOutcome: "delivered", MediaDeliveredUnits: 1}); err != nil {
+	if err := primary.WriteEffect(journal.Record{AccountID: "acct-m", RequestID: "vid-delivered", Effect: journal.EffectMediaClose, MediaKind: "video", MediaModel: "m", MediaUnits: 1, MediaHoldID: "mh_delivered", MediaOutcome: "succeeded", MediaDeliveredUnits: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := primary.Close(); err != nil {
@@ -440,6 +452,15 @@ func TestAdoptedJournalRechecksSealedVideoAdmits(t *testing.T) {
 	if coord.seen(mediaBillingAdmitPath + " vid-missing") {
 		t.Fatalf("video admit re-checked inside its grace: %v", coord.calls)
 	}
+	// The row is here: checked at once, without waiting the grace.
+	if res, err := mirror.ScanWith(journal.ScanOptions{Revalidate: true}); err != nil ||
+		slices.ContainsFunc(res.Revalidate, func(r journal.Record) bool { return r.RequestID == "vid-present" }) ||
+		slices.ContainsFunc(res.Unsealed, func(r journal.Record) bool { return r.RequestID == "vid-unsealed" }) {
+		t.Fatalf("video admit with its job row still waiting (err %v)", err)
+	}
+	if coord.seen(mediaBillingAdmitPath + " vid-unsealed") {
+		t.Fatal("unsealed video admit with its job row sent to the coordinator")
+	}
 	_ = cfg
 	// Past the image grace the video admits still wait.
 	mid := start.Add(adoptedMediaAdmitGrace + time.Minute)
@@ -448,10 +469,27 @@ func TestAdoptedJournalRechecksSealedVideoAdmits(t *testing.T) {
 	if coord.seen(mediaBillingAdmitPath + " vid-missing") {
 		t.Fatal("video admit re-checked after the image grace, before the video grace")
 	}
-	later := start.Add(adoptedVideoAdmitGrace)
+	// Literal bounds: the longest video job (4 h) still waits; at 4 h 10 min
+	// the holds are refunded, below the coordinator's 6 h media reaper.
+	if adoptedVideoAdmitGrace < 4*time.Hour || adoptedVideoAdmitGrace >= 6*time.Hour {
+		t.Fatalf("video grace %v outside [4h, 6h)", adoptedVideoAdmitGrace)
+	}
+	almost := start.Add(4 * time.Hour)
+	clock.Store(&almost)
+	pass()
+	if coord.seen(mediaBillingAdmitPath+" vid-missing") || coord.seen(mediaBillingAdmitPath+" vid-unsealed-missing") {
+		t.Fatalf("video admit re-driven while the longest video job may still run: %v", coord.calls)
+	}
+	later := start.Add(4*time.Hour + 10*time.Minute)
 	clock.Store(&later)
 	pass()
-	if coord.seen(mediaBillingAdmitPath+" vid-delivered") || coord.bodies[mediaBillingClosePath+" mh_delivered"]["outcome"] != "delivered" {
+	if _, n := coord.find(mediaBillingClosePath + " mh_vid-unsealed-missing"); n != 1 || coord.bodies[mediaBillingClosePath+" mh_vid-unsealed-missing"]["outcome"] != "failed" {
+		t.Fatalf("unsealed missing-row video hold refunded %d times at the grace, want once as failed", n)
+	}
+	if _, n := coord.find(mediaBillingClosePath + " mh_vid-missing"); n != 1 {
+		t.Fatalf("missing-row video hold refunded %d times at the grace, want once", n)
+	}
+	if coord.seen(mediaBillingAdmitPath+" vid-delivered") || coord.bodies[mediaBillingClosePath+" mh_delivered"]["outcome"] != "succeeded" {
 		t.Fatalf("a video admit whose delivered close is pending was re-checked: %v", coord.calls)
 	}
 	if open, err := mirror.Scan(); err != nil || !slices.ContainsFunc(open.Unsealed, func(r journal.Record) bool {
@@ -471,8 +509,8 @@ func TestAdoptedJournalRechecksSealedVideoAdmits(t *testing.T) {
 	if c := coord.bodies[mediaBillingClosePath+" mh_vid-missing"]; c["outcome"] != "failed" {
 		t.Fatalf("missing-row video close %v, want the failed (refund) outcome", c)
 	}
-	if coord.bodies[mediaBillingClosePath+" mh_delivered"]["outcome"] != "delivered" {
-		t.Fatalf("delivered close %v, want delivered", coord.bodies[mediaBillingClosePath+" mh_delivered"])
+	if coord.bodies[mediaBillingClosePath+" mh_delivered"]["outcome"] != "succeeded" {
+		t.Fatalf("delivered close %v, want succeeded", coord.bodies[mediaBillingClosePath+" mh_delivered"])
 	}
 	if coord.seen(mediaBillingAdmitPath + " vid-delivered") {
 		t.Fatal("a video admit whose close is journaled was re-checked (refund of delivered work)")
@@ -556,7 +594,13 @@ func TestAdoptedJournalPacesRedrivesPerEffect(t *testing.T) {
 			t.Fatalf("%s tried %d times in five 1 s passes, want once (calls %v)", path, first[path], first)
 		}
 	}
-	pass(start.Add(time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds) * time.Second))
+	// A wall clock stepped back does not stall the effect for the step.
+	pass(start.Add(-time.Hour))
+	if back := snapshot(); back[routedBillingClosePath] <= first[routedBillingClosePath] {
+		t.Fatalf("close stalled after a backward clock step (calls %v)", back)
+	}
+	first = snapshot()
+	pass(start.Add(-time.Hour + time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds)*time.Second))
 	again := snapshot()
 	for _, path := range []string{routedBillingClosePath, mediaBillingAdmitPath} {
 		if again[path] <= first[path] {

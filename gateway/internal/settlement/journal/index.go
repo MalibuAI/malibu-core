@@ -649,8 +649,9 @@ func (ix *index) revalidate(since time.Time) map[*keyState]struct{} {
 			continue
 		}
 		if ks.key.Effect == EffectMediaAdmit {
-			// The job's close record, in any state, decides its hold.
-			if _, ok := ix.keys[Key{AccountID: ks.key.AccountID, RequestID: ks.key.RequestID, Effect: EffectMediaClose}]; ok {
+			// The job's close record, in any state, decides its hold (a
+			// seal-only close key is not a close record).
+			if c, ok := ix.keys[Key{AccountID: ks.key.AccountID, RequestID: ks.key.RequestID, Effect: EffectMediaClose}]; ok && len(c.occ) > 0 {
 				continue
 			}
 		}
@@ -721,6 +722,11 @@ func (ix *index) render(files []segmentFile, opts ScanOptions) (ScanResult, []pa
 	}
 	if opts.Revalidate {
 		sel := sortByFirst(ix.revalidate(opts.SealedSince))
+		// Settle effects first: a media admit may wait a long grace and
+		// must not hold a settle re-check behind the cap.
+		sort.SliceStable(sel, func(a, b int) bool {
+			return sel[a].ks.key.Effect == EffectSettle && sel[b].ks.key.Effect != EffectSettle
+		})
 		result.RevalidateTotal = len(sel)
 		if opts.RevalidateLimit > 0 && len(sel) > opts.RevalidateLimit {
 			sel = sel[:opts.RevalidateLimit]

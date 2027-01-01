@@ -249,8 +249,10 @@ class RollbackSeparationGrandfatherTests(unittest.TestCase):
         self.assertIn('"--rollback-target"', source)
         self.assertIn("args.rollback_target", source)
         lane = (REPO_ROOT / "scripts/catalog-content-release.sh").read_text()
-        self.assertIn('verify-directory --rollback-target --directory "$LIVE"', lane)
+        # $live_expiry_args is empty unless --allow-expired-live-tier2 opts in.
+        self.assertIn('verify-directory --rollback-target $live_expiry_args --directory "$LIVE"', lane)
         self.assertIn('verify-directory --directory "$REL"', lane)  # incoming stays strict
+        self.assertNotIn('$live_expiry_args --directory "$REL"', lane)
         # The deploy's live check and the pricing-recovery helper judge an
         # already-live release with --allow-expired-tier2, which implies it.
         self.assertIn("rollback_target=rollback_target or allow_expired_tier2", source)

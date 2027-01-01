@@ -698,12 +698,18 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ? AND car
 		{name: "buyer gift payer reused later", src: "code", class: "periodic", sql: buyerGiftPayerReusedLaterSQL, args: []any{"a", "[]", "2026-01-01T00:00:00Z"},
 			allowScan: []string{"mine", "others", "json_each"}},
 		{name: "buyer gift shared payers", src: "code", class: "periodic", sql: buyerGiftSharedPayersSQL, want: []string{"(account_id=?"}},
-		{name: "buyer gift list granted for dedupe", class: "periodic", src: "affiliate_buyer_gifts.go",
+		{name: "buyer gift for dedupe", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
-SELECT credits - taken_credits - collected_credits, granted_at_utc FROM affiliate_buyer_gifts WHERE account_id = ? AND status = 'granted'`, want: []string{"(account_id=?"}},
-		{name: "buyer gift block duplicate", class: "periodic", src: "affiliate_buyer_gifts.go",
+SELECT credits - taken_credits - collected_credits, granted_at_utc, status = 'granted' FROM affiliate_buyer_gifts WHERE account_id = ?`, want: []string{"(account_id=?)"}},
+		{name: "buyer gift github age", class: "hot", src: "affiliate_buyer_gifts.go",
 			sql: `
-UPDATE affiliate_buyer_gifts SET status = 'blocked', taken_credits = taken_credits + ?, updated_at_utc = ? WHERE account_id = ?`, want: []string{"(account_id=?)"}},
+SELECT COALESCE(a.github_created_at_utc, '') FROM account_github_links l
+  LEFT JOIN account_github_ages a ON a.account_id = l.account_id AND a.github_user_id = l.github_user_id
+ WHERE l.account_id = ? AND l.github_user_id > 0`, want: []string{"(account_id=?)"}},
+		{name: "promo credit after the buyer gift", class: "periodic", src: "code", sql: laterPromoCreditSQL,
+			want: []string{"idx_pce_account", "idx_promo_credit_clawbacks_acct"}, allowScan: []string{"gift"}},
+		{name: "buyer gift pass cards", class: "periodic", src: "affiliate_buyer_gifts.go",
+			sql: `SELECT DISTINCT card_fingerprint FROM pass_subscription_invoices WHERE account_id = ? AND card_fingerprint <> ''`, want: []string{"idx_pass_sub_invoices_account"}},
 		{name: "buyer gifts of a shared payer", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
 SELECT COUNT(*) FROM affiliate_buyer_gifts g JOIN affiliate_attributions aa ON aa.referred_account_id = g.account_id

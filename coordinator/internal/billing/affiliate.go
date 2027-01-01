@@ -436,16 +436,23 @@ func syncAccountGitHubTx(ctx context.Context, conn *sql.Conn, accountID string, 
 		return nil
 	}
 	stamp := now.UTC().Format(time.RFC3339Nano)
-	if _, err := conn.ExecContext(ctx, `
+	res, err := conn.ExecContext(ctx, `
 INSERT INTO account_github_links (account_id, github_user_id, updated_at_utc)
 VALUES (?, ?, ?)
 ON CONFLICT(account_id) DO UPDATE SET
     github_user_id = excluded.github_user_id,
-    updated_at_utc = excluded.updated_at_utc`,
-		accountID, githubUserID, stamp); err != nil {
+    updated_at_utc = excluded.updated_at_utc
+ WHERE github_user_id <> excluded.github_user_id`,
+		accountID, githubUserID, stamp)
+	if err != nil {
 		return fmt.Errorf("affiliate: sync github link: %w", err)
 	}
-	return nil
+	// Only a new or changed link is checked: the check reads every referral of the
+	// account under the write lock, and some routes sync on each request.
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	return reconcileAccountSelfReferralsTx(ctx, conn, accountID)
 }
 
 // SyncAccountGitHub links a gateway buyer account to its verified GitHub user ID
@@ -1184,6 +1191,9 @@ SELECT EXISTS(
 		return 0, false, err
 	}
 	if newTerms {
+		if lock, err := cryptoGiftLockQ(ctx, conn, accountID, now); err != nil || lock != "" {
+			return 0, false, err
+		}
 		if payer, err := buyerGiftPayerQ(ctx, conn, accountID, referrerID, now); err != nil || payer.refused {
 			return 0, false, err
 		}
@@ -1335,7 +1345,7 @@ SELECT referrer_account_id, referred_account_id
 			}
 		}
 	}
-	return nil
+	return reclaimDuplicateBuyerGiftsTx(ctx, conn, accountID)
 }
 
 // accrueAffiliateCommissionTx is kept for isolated affiliate unit tests;

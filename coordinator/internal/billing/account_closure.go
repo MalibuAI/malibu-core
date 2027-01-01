@@ -82,6 +82,7 @@ END;
 // request that was in flight then must not name the person again.
 var closureErasedTables = [][2]string{
 	{"account_github_links", "account_id"},
+	{"account_github_ages", "account_id"},
 	{"account_google_links", "account_id"},
 	{"account_wallet_links", "account_id"},
 	{"affiliate_profiles", "account_id"},

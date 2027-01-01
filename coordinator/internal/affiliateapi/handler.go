@@ -28,6 +28,7 @@ const (
 
 	AccountIDHeader     = "X-MacProvider-Affiliate-Account-ID"
 	GitHubUserIDHeader  = "X-MacProvider-GitHub-User-ID"
+	GitHubCreatedHeader = "X-MacProvider-GitHub-Created-At"
 	GoogleUserIDHeader  = "X-MacProvider-Google-User-ID"
 	WalletChainHeader   = "X-MacProvider-Internal-Wallet-Chain"
 	WalletAddressHeader = "X-MacProvider-Internal-Wallet-Address"
@@ -148,6 +149,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !h.syncGoogleIdentityHeader(w, r, accountID) {
 			return
 		}
+		if !h.syncGitHubAgeHeader(w, r, accountID, ghID) {
+			return
+		}
 		switch {
 		case route == "identity" && r.Method == http.MethodPost:
 			h.handleIdentitySync(w, r, accountID, ghID)
@@ -244,6 +248,23 @@ func (h *Handler) syncWalletIdentityHeader(w http.ResponseWriter, r *http.Reques
 	}
 	if err := h.deps.Store.SyncAccountWallet(r.Context(), accountID, chain, canonicalAddr, h.deps.Now()); err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "wallet_sync_failed", "Could not sync wallet identity")
+		return false
+	}
+	return true
+}
+
+func (h *Handler) syncGitHubAgeHeader(w http.ResponseWriter, r *http.Request, accountID string, ghID int64) bool {
+	raw := strings.TrimSpace(r.Header.Get(GitHubCreatedHeader))
+	if raw == "" || ghID <= 0 {
+		return true
+	}
+	created, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_github_created_at", "Invalid GitHub creation time")
+		return false
+	}
+	if err := h.deps.Store.SyncAccountGitHubAge(r.Context(), accountID, ghID, created, h.deps.Now()); err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "github_sync_failed", "Could not sync GitHub identity")
 		return false
 	}
 	return true

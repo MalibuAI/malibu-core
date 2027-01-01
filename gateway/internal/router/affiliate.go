@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -25,6 +26,7 @@ const (
 
 	affiliateAccountHeader      = "X-MacProvider-Affiliate-Account-ID"
 	affiliateGitHubHeader       = "X-MacProvider-GitHub-User-ID"
+	affiliateGitHubAgeHeader    = "X-MacProvider-GitHub-Created-At"
 	affiliateGoogleHeader       = "X-MacProvider-Google-User-ID"
 	internalWalletChainHeader   = "X-MacProvider-Internal-Wallet-Chain"
 	internalWalletAddressHeader = "X-MacProvider-Internal-Wallet-Address"
@@ -49,19 +51,28 @@ func (s *Server) rejectEphemeralTokensForBilling(w http.ResponseWriter, r *http.
 }
 
 func (s *Server) lookupGitHubUserIDHeader(ctx context.Context, accountID string) (string, error) {
+	id, _, err := s.lookupGitHubIdentity(ctx, accountID)
+	return id, err
+}
+
+// lookupGitHubIdentity returns the account's GitHub user ID and, when known, when
+// that user signed up at GitHub.
+func (s *Server) lookupGitHubIdentity(ctx context.Context, accountID string) (id, createdAt string, err error) {
 	lookup, ok := s.store.(accountIdentityLookup)
 	if !ok {
-		return "", nil
+		return "", "", nil
 	}
 	identity, err := lookup.LookupAccountIdentityByProvider(ctx, accountID, "github")
-	switch {
-	case err == nil:
-		return strings.TrimSpace(identity.ProviderUserID), nil
-	case errors.Is(err, storage.ErrNotFound):
-		return "", nil
-	default:
-		return "", err
+	if errors.Is(err, storage.ErrNotFound) {
+		return "", "", nil
 	}
+	if err != nil {
+		return "", "", err
+	}
+	if identity.ProviderCreatedAt != nil && !identity.ProviderCreatedAt.IsZero() {
+		createdAt = identity.ProviderCreatedAt.UTC().Format(time.RFC3339)
+	}
+	return strings.TrimSpace(identity.ProviderUserID), createdAt, nil
 }
 
 func (s *Server) lookupGoogleUserIDHeader(ctx context.Context, accountID string) (string, error) {
@@ -372,7 +383,7 @@ func (s *Server) buildCoordinatorAccountRequestWithQuery(ctx context.Context, me
 // coordinatorIdentity is the account's verified sign-in identity, as the
 // gateway forwards it to the coordinator's internal account routes.
 type coordinatorIdentity struct {
-	GitHubUserID, GoogleUserID, WalletChain, WalletAddress string
+	GitHubUserID, GitHubCreatedAt, GoogleUserID, WalletChain, WalletAddress string
 }
 
 func (ids coordinatorIdentity) empty() bool {
@@ -382,7 +393,7 @@ func (ids coordinatorIdentity) empty() bool {
 func (s *Server) lookupCoordinatorIdentity(ctx context.Context, accountID, overrideChain, overrideAddr string) (coordinatorIdentity, error) {
 	var ids coordinatorIdentity
 	var err error
-	if ids.GitHubUserID, err = s.lookupGitHubUserIDHeader(ctx, accountID); err != nil {
+	if ids.GitHubUserID, ids.GitHubCreatedAt, err = s.lookupGitHubIdentity(ctx, accountID); err != nil {
 		return ids, fmt.Errorf("%w: github: %v", errAccountIdentityLookup, err)
 	}
 	if ids.GoogleUserID, err = s.lookupGoogleUserIDHeader(ctx, accountID); err != nil {
@@ -415,6 +426,9 @@ func (s *Server) newCoordinatorAccountRequest(ctx context.Context, method, upstr
 	upReq.Header.Set(affiliateAccountHeader, accountID)
 	if ids.GitHubUserID != "" {
 		upReq.Header.Set(affiliateGitHubHeader, ids.GitHubUserID)
+		if ids.GitHubCreatedAt != "" {
+			upReq.Header.Set(affiliateGitHubAgeHeader, ids.GitHubCreatedAt)
+		}
 	}
 	if ids.GoogleUserID != "" {
 		upReq.Header.Set(affiliateGoogleHeader, ids.GoogleUserID)

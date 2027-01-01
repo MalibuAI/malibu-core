@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"testing"
 	"time"
 )
@@ -27,6 +28,10 @@ func auAttr(t *testing.T, s *Store, referrer, buyer string, at time.Time) {
 		buyer, referrer, "code_"+referrer, at.Format(time.RFC3339Nano), at.AddDate(0, 3, 0).Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
+	// Every buyer has its own GitHub user that is old enough for the crypto gift.
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(buyer))
+	ok(t, s.SyncAccountGitHubAge(context.Background(), buyer, int64(h.Sum32())+1_000_000, at.AddDate(-1, 0, 0), at))
 }
 
 func auDash(t *testing.T, s *Store, at time.Time) AffiliateDashboard {

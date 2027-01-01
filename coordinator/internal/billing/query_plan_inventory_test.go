@@ -379,7 +379,7 @@ DELETE FROM settlement_route_snapshot_journal
 			want: []string{"idx_subscription_bans_active", "idx_plan_renewal_locks_active"}},
 		{name: "drop unused plan lock signals", src: "code", class: "admin", sql: dropPlanLockSignalsSQL},
 		{name: "record stopped plan subscription", src: "code", class: "periodic", sql: recordStoppedPlanSubscriptionSQL,
-			want: []string{"idx_plan_renewal_locks_operator (account_id=? AND plan=?)"}},
+			want: []string{"idx_plan_renewal_locks_operator (account_id=? AND plan=?)", "idx_plan_renewal_locks_automatic (stripe_subscription_id=?)"}},
 		{name: "direct plan renewal lock", src: "code", class: "admin", sql: planRenewalLockDirectSQL,
 			want: []string{"idx_plan_renewal_locks_account (account_id=? AND plan=?)"}},
 		{name: "status matched locks", src: "code", class: "admin", allowScan: []string{"subscription_bans"},

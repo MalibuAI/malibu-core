@@ -1327,6 +1327,10 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 		if st, lockErr = s.stripeClient.RetrieveSubscription(ctx, subID); lockErr != nil {
 			return
 		}
+		if acct, ok := unlimitedSubscriptionAccount(st); st.ID != subID || !ok || acct != accountID {
+			lockErr = billing.ErrStripeCustomerMismatch
+			return
+		}
 		// Before the ledger sync, so that a locked plan never shows there as running
 		// to the end of a period that is not paid.
 		if !alreadyCanceled {

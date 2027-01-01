@@ -443,11 +443,13 @@ const recordStoppedPlanSubscriptionSQL = `
 INSERT OR IGNORE INTO plan_stopped_subscriptions (stripe_subscription_id, account_id, plan, stopped_at_utc)
 SELECT ?1, ?2, ?3, ?4
  WHERE EXISTS (SELECT 1 FROM plan_renewal_locks WHERE account_id = ?2 AND plan = ?3 AND source = 'operator' AND released_at_utc = '' AND ` + lockCountsSQL + `)
+    OR EXISTS (SELECT 1 FROM plan_renewal_locks WHERE stripe_subscription_id = ?1 AND account_id = ?2 AND plan = ?3 AND source = 'automatic' AND released_at_utc = '')
     OR EXISTS (SELECT 1 FROM subscription_bans WHERE account_id = ?2 AND released_at_utc = '')`
 
-// RecordStoppedPlanSubscription records that an operator lock or ban ended
-// subID, so late payments remain recognized as Malibu-stopped even after a
-// matched lock is released or matching is turned off.
+// RecordStoppedPlanSubscription records that an operator lock, automatic Pass
+// lock, or ban ended subID, so late payments remain recognized as Malibu-stopped
+// (refunded without a rejection strike) even after a lock is released or
+// matching is turned off.
 func (s *Store) RecordStoppedPlanSubscription(ctx context.Context, accountID, plan, subID string, now time.Time) error {
 	accountID, subID = strings.TrimSpace(accountID), strings.TrimSpace(subID)
 	if accountID == "" || !ValidRenewalLockPlan(plan) || subID == "" {

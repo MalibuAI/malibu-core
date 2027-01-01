@@ -336,6 +336,27 @@ func TestAutomaticPassStop(t *testing.T) {
 			if left, err := p.store.UnfinishedPlanStops(ctx, 10, *p.now); err != nil || len(left) != 0 {
 				t.Fatalf("unfinished %+v %v", left, err)
 			}
+			// An automatic Pass stop that ends an unpaid period records the
+			// subscription as Malibu-stopped, so a late payment is refused
+			// without a strike even after the lock is unlocked.
+			if tc.ended {
+				if _, err := p.store.UnlockPlanRenewal(ctx, "acct_x", billing.RenewalLockPlanPass, "released", *p.now); err != nil {
+					t.Fatal(err)
+				}
+				_, _, err := p.store.CheckAndMintPassInvoice(ctx, billing.PassInvoiceInput{
+					InvoiceID:      "in_late",
+					SubscriptionID: "sub_x",
+					AccountID:      "acct_x",
+					Tier:           row.Tier,
+					AmountCents:    499,
+					PeriodStartMs:  p.now.UnixMilli(),
+					PeriodEndMs:    p.now.Add(billing.PlanDuration).UnixMilli(),
+					Card:           billing.PassCardTelemetry{Fingerprint: "fp_late"},
+				}, *p.now)
+				if !errors.Is(err, billing.ErrPlanNotRenewed) {
+					t.Fatalf("late payment after unlock: got %v, want ErrPlanNotRenewed", err)
+				}
+			}
 		})
 	}
 }

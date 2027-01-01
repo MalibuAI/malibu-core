@@ -486,7 +486,9 @@ func (s *Service) SetPassCancelAtPeriodEnd(ctx context.Context, subID string, ca
 		if !found {
 			return ErrPassNoSubscription
 		}
-		return s.stopPass(ctx, sub.AccountID, subID, false, stillStoppedCheck(ps, sub.AccountID, billing.RenewalLockPlanPass))
+		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), planStopCap)
+		defer stopCancel()
+		return s.stopPass(stopCtx, sub.AccountID, subID, false, stillStoppedCheck(ps, sub.AccountID, billing.RenewalLockPlanPass))
 	}
 	st, err := s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, subID, cancel)
 	if err != nil {
@@ -897,6 +899,10 @@ func (s *Service) handlePassSubscriptionEvent(ctx context.Context, eventID, subI
 		if !alreadyRevoked {
 			// Again: a payment may have succeeded, or a stop ended it, during the wait.
 			if st, syncErr = s.stripeClient.RetrieveSubscription(ctx, subID); syncErr != nil {
+				return
+			}
+			if acct, _, ok := passSubscriptionAccount(st); st.ID != subID || !ok || acct != accountID {
+				syncErr = billing.ErrStripeCustomerMismatch
 				return
 			}
 			if st, syncErr = s.reapplyRenewalLock(ctx, ps, st, accountID, billing.RenewalLockPlanPass); syncErr != nil {

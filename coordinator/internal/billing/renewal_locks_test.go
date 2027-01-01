@@ -732,6 +732,39 @@ func TestRecordFailedPlanPayment(t *testing.T) {
 	}
 }
 
+// An automatic Pass lock records only its own subscription in
+// plan_stopped_subscriptions so late payments stay non-strike after unlock,
+// and records no failed payment.
+func TestRecordStoppedPlanSubscriptionAutomatic(t *testing.T) {
+	ctx, now := context.Background(), time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	store := newTestStripeBillingStore(t)
+	if _, err := store.LockPlanRenewal(ctx, "acct_a", RenewalLockPlanPass, RenewalLockSourceAutomatic, RenewalLockModePeriodEnd, "sub_a", "auto", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordFailedPlanPayment(ctx, "acct_a", RenewalLockPlanPass, "sub_a", 0, now); err != nil {
+		t.Fatal(err)
+	}
+	var failedN int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plan_failed_payments`).Scan(&failedN); err != nil || failedN != 0 {
+		t.Fatalf("plan_failed_payments %d, want 0: %v", failedN, err)
+	}
+	if err := store.RecordStoppedPlanSubscription(ctx, "acct_a", RenewalLockPlanPass, "sub_other", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordStoppedPlanSubscription(ctx, "acct_a", RenewalLockPlanPass, "sub_a", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UnlockPlanRenewal(ctx, "acct_a", RenewalLockPlanPass, "released", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := subscriptionStoppedQ(ctx, store.db, "acct_a", RenewalLockPlanPass, "sub_a"); !errors.Is(err, ErrPlanNotRenewed) {
+		t.Fatalf("sub_a after unlock: got %v, want ErrPlanNotRenewed", err)
+	}
+	if err := subscriptionStoppedQ(ctx, store.db, "acct_a", RenewalLockPlanPass, "sub_other"); err != nil {
+		t.Fatalf("sub_other after unlock: got %v, want nil", err)
+	}
+}
+
 // The checks run on every plan purchase and plan summary, and the reminder every
 // few hours: none may read a whole table.
 func TestPlanRefusalQueryPlans(t *testing.T) {

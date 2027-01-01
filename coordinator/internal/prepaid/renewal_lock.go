@@ -168,8 +168,11 @@ func (s *Service) BanSubscriptions(ctx context.Context, accountID, mode, note st
 	for _, plan := range plans {
 		// Again, for a plan that started while the ban was written, gated on
 		// this exact ban still being active so a concurrent unban leaves no
-		// orphan lock.
-		c, pErr := s.lockAndStopPlanForBan(stopCtx, ls, accountID, plan, mode, note, banID)
+		// orphan lock. Bound each plan individually so one stalled call cannot
+		// consume the whole ban budget.
+		planCtx, planCancel := context.WithTimeout(stopCtx, planStopCap)
+		c, pErr := s.lockAndStopPlanForBan(planCtx, ls, accountID, plan, mode, note, banID)
+		planCancel()
 		changed, err = changed || c, errors.Join(err, pErr)
 	}
 	s.closeRefusedCheckouts(stopCtx, accountID, "")
@@ -413,9 +416,10 @@ func (s *Service) recordFailedPlanPayment(ctx context.Context, st stripeSubscrip
 	return ls.RecordFailedPlanPayment(ctx, accountID, plan, st.ID, stripeSecToMs(st.CurrentPeriodStart), s.now().UTC())
 }
 
-// recordStoppedPlanSubscription keeps, before an operator or matched lock ends
-// subID, that Malibu stopped it, so late payments are refunded without a strike
-// even after a matched lock is released or matching is turned off.
+// recordStoppedPlanSubscription keeps, before an operator, automatic Pass, or
+// matched lock ends subID, that Malibu stopped it, so late payments are
+// refunded without a strike even after a lock is released or matching is turned
+// off.
 func (s *Service) recordStoppedPlanSubscription(ctx context.Context, accountID, plan, subID string) error {
 	ls, ok := s.store.(renewalLockStore)
 	if !ok || accountID == "" || subID == "" {

@@ -269,6 +269,11 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, ret
 	case idErr != nil || mainID != src.DatabaseID:
 		m.Reason = adoptBlockedSourceMismatch
 	}
+	if m.Reason == adoptBlockedStaleMarker {
+		blockStaleJournalAdoptions(dir) // a blocked marker keeps its reason
+		slog.Warn("replication standby: the journal mirror already carries an adoption marker; not adopted on its own")
+		return
+	}
 	name := replica.JournalAdoptPendingFile
 	if m.Reason != "" {
 		name = replica.JournalAdoptBlockedFile
@@ -276,12 +281,6 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, ret
 	if err := writeJournalAdoptMarker(dir, name, m); err != nil {
 		slog.Error("CRITICAL replication standby: journal adoption marker not written; use POST /admin/replication/adopt-journal", "error", err)
 		return
-	}
-	if name == replica.JournalAdoptBlockedFile {
-		// A stale pending marker must not outlive this decision.
-		if err := removeJournalAdoptMarker(dir, replica.JournalAdoptPendingFile); err != nil {
-			slog.Error("replication standby: stale adopt.pending not removed beside adopt.blocked", "error", err)
-		}
 	}
 	slog.Warn("replication standby: settlement journal mirror marked for the new primary", "marker", name, "reason", m.Reason, "watermark_known", m.DBWatermark != nil)
 }
@@ -294,14 +293,18 @@ func blockStaleJournalAdoptions(dir string) {
 		return
 	}
 	if _, bok, berr := readJournalAdoptMarker(dir, replica.JournalAdoptBlockedFile); !bok && berr == nil {
+		if err != nil {
+			src, _, _ := replica.ReadJournalMirrorSource(dir)
+			m = journalAdoptMarker{SourceDatabase: src.DatabaseID}
+		}
 		m.Reason = adoptBlockedStaleMarker
 		if err := writeJournalAdoptMarker(dir, replica.JournalAdoptBlockedFile, m); err != nil {
-			slog.Error("replication standby: stale adopt.pending not blocked", "error", err)
-			return
+			slog.Error("replication standby: stale adopt.pending not blocked; removing it", "error", err)
 		}
 	}
+	// Even unblocked, a mirror without a marker is never adopted on its own.
 	if err := removeJournalAdoptMarker(dir, replica.JournalAdoptPendingFile); err != nil {
-		slog.Error("replication standby: stale adopt.pending not removed", "error", err)
+		slog.Error("CRITICAL replication standby: stale adopt.pending not removed", "error", err)
 	}
 }
 
@@ -727,7 +730,7 @@ func (a *journalAdopter) discard(ctx context.Context) (router.JournalAdoptionSta
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.status().State != router.JournalAdoptionBlocked {
+	if a.status().State != router.JournalAdoptionBlocked || a.j != nil { // blocked never holds it open
 		return refuse("journal_adoption_not_blocked", "Only a blocked journal mirror is discarded")
 	}
 	if fi, err := os.Lstat(a.dir); err != nil || !fi.IsDir() {

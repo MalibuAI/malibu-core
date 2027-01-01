@@ -51,14 +51,18 @@ type standbyJournal struct {
 }
 
 // newStandbyJournal returns the journal mirror of a standby whose main
-// database is at mainDBPath, or nil when envJournalReplication is off.
+// database is at mainDBPath, or nil when envJournalReplication is off. Stale
+// pending markers are blocked either way.
 func newStandbyJournal(o replicationOptions, mainDBPath string, client *http.Client) *standbyJournal {
-	if !o.JournalReplication || strings.TrimSpace(mainDBPath) == "" {
+	if strings.TrimSpace(mainDBPath) == "" {
 		return nil
 	}
 	dir := replica.JournalMirrorDir(mainDBPath)
 	blockStaleJournalAdoptions(dir)
 	blockStaleJournalAdoptions(replica.JournalMirrorHeldDir(dir))
+	if !o.JournalReplication {
+		return nil
+	}
 	sem := make(chan struct{}, 1)
 	sem <- struct{}{}
 	return &standbyJournal{

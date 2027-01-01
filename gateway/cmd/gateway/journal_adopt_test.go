@@ -381,10 +381,10 @@ func TestJournalAdoptMarkerGuards(t *testing.T) {
 			}
 		}, adoptBlockedStaleMarker, false},
 		{"stale_blocked", func(_ *standbyController, mirror string, _ *replica.PromoteResult) {
-			if err := writeJournalAdoptMarker(mirror, replica.JournalAdoptBlockedFile, journalAdoptMarker{Reason: adoptBlockedPeerAnswered, SourceDatabase: "0123456789ab"}); err != nil {
+			if err := writeJournalAdoptMarker(mirror, replica.JournalAdoptBlockedFile, journalAdoptMarker{Reason: adoptBlockedSourceMismatch, SourceDatabase: "0123456789ab"}); err != nil {
 				t.Fatal(err)
 			}
-		}, adoptBlockedStaleMarker, false},
+		}, adoptBlockedSourceMismatch, false}, // kept: never turned adoptable
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, mirror, main := newCtrl(t)
@@ -628,11 +628,18 @@ func TestStandbyStartBlocksStaleAdoptions(t *testing.T) {
 	if err := writeJournalAdoptMarker(held, replica.JournalAdoptBlockedFile, journalAdoptMarker{Reason: adoptBlockedSourceMismatch}); err != nil {
 		t.Fatal(err)
 	}
-	j := newStandbyJournal(replicationOptions{Role: roleStandby, JournalReplication: true}, db, http.DefaultClient)
-	t.Cleanup(func() { _ = j.f.Close() })
+	// An unreadable pending takes its source from the mirror.
+	liveMirror(t, live, "0123456789ab", replica.JournalAdoptPendingFile, "")
+	if err := os.WriteFile(filepath.Join(live, replica.JournalAdoptPendingFile), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Also with journal replication off at this start.
+	if j := newStandbyJournal(replicationOptions{Role: roleStandby}, db, http.DefaultClient); j != nil {
+		t.Fatal("journal mirror on with replication off")
+	}
 	for d, want := range map[string]string{live: adoptBlockedStaleMarker, held: adoptBlockedSourceMismatch} {
 		m, _, _ := readJournalAdoptMarker(d, replica.JournalAdoptBlockedFile)
-		if p, _ := markerFiles(d); p || m.Reason != want {
+		if p, _ := markerFiles(d); p || m.Reason != want || d == live && m.SourceDatabase != "0123456789ab" {
 			t.Fatalf("%s: pending=%v blocked reason %q, want %q", filepath.Base(d), p, m.Reason, want)
 		}
 	}
@@ -659,6 +666,8 @@ func TestJournalAdoptRetriedPromoteIsBlocked(t *testing.T) {
 	}
 	id, _, _ := replica.ReadSourceIdentity(h.db)
 	h.ctrl.halted.Store(true)
+	h.ctrl.adoptPeerGone = true // without the retry rule this would write adopt.pending
+	h.ctrl.noteJournalArchives()
 	h.ctrl.completedDBs[mainDatabase] = replica.PromoteResult{DBPath: h.db, Identity: id}
 	h.promoteWith(t, `{"dry_run":false,"sync_final":false}`)
 	if m, ok, _ := readJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile); !ok || m.Reason != adoptBlockedPromoteRetried {

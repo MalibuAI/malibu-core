@@ -310,7 +310,7 @@ func (s *Server) handleAdminReplicationAdoptJournal(w http.ResponseWriter, r *ht
 		phrase = DiscardJournalConfirmPhrase
 	}
 	if req.Confirm != phrase || !req.Force && !req.Discard {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_adopt_confirmation", "confirm must equal \""+phrase+"\"")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_adopt_confirmation", "send \"force\":true (or \"discard\":true) with confirm \""+phrase+"\"")
 		return
 	}
 	if s.ReplicationFenced() || s.ReplicationDemotingOrDemoted() {

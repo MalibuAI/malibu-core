@@ -137,6 +137,13 @@ WHERE account_scope = ?
       OR (attempt_n > ? AND output_prefix_start_byte < ?)
   )`, want: []string{"(account_scope=? AND request_id=?"}},
 
+		{name: "tron deposit watch", class: "periodic", src: "prepaid_tron.go",
+			sql: `SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.created_at_utc
+  FROM prepaid_tron_watch w
+  JOIN prepaid_tron_deposit_addresses a ON a.account_id = w.account_id
+ WHERE w.viewed_at_utc >= ? AND w.viewed_at_utc < ? AND w.checked_at_utc < ?
+ ORDER BY w.checked_at_utc ASC, w.viewed_at_utc DESC
+ LIMIT ?`, want: []string{"idx_prepaid_tron_watch_recent"}},
 		{name: "recovery mutable ledger row probe", class: "periodic", src: "recovery.go",
 			srcText: "`\nSELECT EXISTS(\n    SELECT 1\n      FROM ledger_request_credits\n     WHERE +quarantined = 0\n       AND settled = 0\n       AND settlement_id IS NULL\n       AND `+requestAttemptMatchPredicateSQL+`\n)`"},
 		// The recovery orphan scan reads and quarantines one batch of credit

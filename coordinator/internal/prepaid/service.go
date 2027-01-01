@@ -72,7 +72,8 @@ const (
 	baseHDCatchUpScansPerTick = 6
 	tronWatchPerTick          = 20
 	// Tron addresses are checked every tick for 2 hours after the buyer viewed
-	// them, then every 10 minutes for 7 days.
+	// them, then every 10 minutes for 7 days. When more are due than fit in a
+	// tick, the recently viewed ones go first.
 	tronActiveWindow            = 2 * time.Hour
 	tronWatchWindow             = 7 * 24 * time.Hour
 	tronIdleCheckInterval       = 10 * time.Minute
@@ -673,7 +674,6 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 			tronMeta["pending_deposit"] = map[string]any{
 				"amount_usdt":   formatUSDC(p.credits),
 				"confirmations": p.confirmations,
-				"tx_hash":       p.txID,
 			}
 		}
 		body["tron_trc20"] = tronMeta
@@ -1478,7 +1478,8 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 				continue
 			}
 			verifiedForAddr := 0
-			for _, txid := range candidates {
+			// Oldest first: new small transfers must not hold up an older deposit.
+			for _, txid := range slices.Backward(candidates) {
 				if alreadyCredited[txid] || alreadyRejected[txid] {
 					settled[txid] = true
 					continue
@@ -1519,7 +1520,11 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 				s.cfg.Logger.Info().Str("account_id", addr.AccountID).Int64("credits", v.amountCredits).Int64("bonus", bonus).Str("txid", txid).Msg("Tron TRC-20 USDT deposit credited")
 			}
 		}
-		if p, ok := s.pendingTronDeposit(addr.AccountID); ok && settled[p.txID] {
+		if p, ok := s.pendingTronDeposit(addr.AccountID); ok {
+			if !settled[p.txID] {
+				// Not marked as checked, so it is due again next tick.
+				continue
+			}
 			s.tronPending.Delete(addr.AccountID)
 		}
 		_ = ts.TouchTronDepositWatchCheck(ctx, addr.AccountID, s.now().UTC())

@@ -198,8 +198,8 @@ func (c *httpTronRPCClient) GetTransactionInfoByID(ctx context.Context, txid str
 
 // ListRecentTRC20To queries TronGrid's v1 TRC-20 transfer listing for candidate
 // txid discovery. Results are NEVER trusted for crediting; every returned txid
-// MUST pass full dual-RPC verification across all configured endpoints.
-// ListRecentTRC20To includes transfers that are still confirming, so the buyer
+// MUST pass full dual-RPC verification across all configured endpoints. The list
+// is newest first and includes transfers that are still confirming, so the buyer
 // can see them. verifyTronTRC20Tx decides when one is final.
 func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, usdtContract string, limit int) ([]string, error) {
 	if limit <= 0 || limit > 50 {

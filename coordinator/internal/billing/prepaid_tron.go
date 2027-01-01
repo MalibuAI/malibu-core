@@ -146,23 +146,44 @@ SELECT account_id, derivation_index, tron_address, tron_hex_address, created_at_
 	return out, nil
 }
 
-// RecentlyViewedTronDepositAddresses returns up to limit recently viewed Tron
-// deposit addresses in least-recently-checked order for bounded background
-// polling. Addresses viewed since activeSince are always due. Older ones, back
-// to since, are due only when their last check is before idleCheckedBefore.
+// tronIdleWatchShare keeps a quarter of each background poll for idle addresses
+// when more are due than fit.
+const tronIdleWatchShare = 4
+
+// farFutureStamp sorts after every stored timestamp.
+const farFutureStamp = "9999"
+
+// RecentlyViewedTronDepositAddresses returns up to limit Tron deposit addresses
+// for bounded background polling. Addresses viewed since activeSince are always
+// due and come first. Older ones, back to since, are due only when their last
+// check is before idleCheckedBefore. Each group is in least-recently-checked
+// order.
 func (s *Store) RecentlyViewedTronDepositAddresses(ctx context.Context, since, activeSince, idleCheckedBefore time.Time, limit int) ([]TronDepositAddress, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
+	activeFrom := activeSince.UTC().Format(time.RFC3339Nano)
+	active, err := s.listTronWatch(ctx, activeFrom, farFutureStamp, farFutureStamp, limit)
+	if err != nil {
+		return nil, err
+	}
+	idle, err := s.listTronWatch(ctx, since.UTC().Format(time.RFC3339Nano), activeFrom,
+		idleCheckedBefore.UTC().Format(time.RFC3339Nano), limit)
+	if err != nil {
+		return nil, err
+	}
+	active = active[:min(len(active), limit-min(len(idle), limit/tronIdleWatchShare))]
+	return append(active, idle[:min(len(idle), limit-len(active))]...), nil
+}
+
+func (s *Store) listTronWatch(ctx context.Context, viewedFrom, viewedBefore, checkedBefore string, limit int) ([]TronDepositAddress, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.created_at_utc
   FROM prepaid_tron_watch w
   JOIN prepaid_tron_deposit_addresses a ON a.account_id = w.account_id
- WHERE w.viewed_at_utc >= ?
-   AND (w.viewed_at_utc >= ? OR w.checked_at_utc < ?)
+ WHERE w.viewed_at_utc >= ? AND w.viewed_at_utc < ? AND w.checked_at_utc < ?
  ORDER BY w.checked_at_utc ASC, w.viewed_at_utc DESC
- LIMIT ?`, since.UTC().Format(time.RFC3339Nano), activeSince.UTC().Format(time.RFC3339Nano),
-		idleCheckedBefore.UTC().Format(time.RFC3339Nano), limit)
+ LIMIT ?`, viewedFrom, viewedBefore, checkedBefore, limit)
 	if err != nil {
 		return nil, fmt.Errorf("prepaid: list tron watched addresses: %w", err)
 	}

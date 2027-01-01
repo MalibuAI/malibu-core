@@ -770,7 +770,7 @@ func TestTronDeposits_BalanceShowsConfirmingDeposit(t *testing.T) {
 
 	svc.tick(context.Background())
 	p := tronPendingFromBalance(t, svc, "acct_pending")
-	if p["tx_hash"] != txid || p["confirmations"] != float64(8) || !strings.HasPrefix(p["amount_usdt"].(string), "25") {
+	if p["confirmations"] != float64(8) || !strings.HasPrefix(p["amount_usdt"].(string), "25") {
 		t.Fatalf("pending_deposit = %v, want 25 USDT with 8 confirmations", p)
 	}
 	if other := tronPendingFromBalance(t, svc, "acct_other"); other != nil {
@@ -834,5 +834,111 @@ func TestTronDeposits_WatchWindowSlowsThenEnds(t *testing.T) {
 		if got := due(now); got != tc.want {
 			t.Errorf("%s: due = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestTronDeposits_OpenAddressIsCheckedBeforeIdleBacklog(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	start := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	add := func(accountID string, at time.Time) {
+		t.Helper()
+		derive := func(i uint32) (string, string, error) {
+			return fmt.Sprintf("T%d", i), fmt.Sprintf("41%d", i), nil
+		}
+		if _, err := store.GetOrCreateTronDepositAddress(ctx, accountID, derive, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 60; i++ {
+		add(fmt.Sprintf("idle%d", i), start)
+	}
+	now := start.Add(3 * time.Hour)
+	add("open0", now)
+	poll := func() (open, idle int) {
+		t.Helper()
+		got, err := store.RecentlyViewedTronDepositAddresses(ctx, now.Add(-tronWatchWindow), now.Add(-tronActiveWindow), now.Add(-tronIdleCheckInterval), tronWatchPerTick)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, a := range got {
+			if strings.HasPrefix(a.AccountID, "open") {
+				if open++; i >= open {
+					t.Fatalf("open address is at place %d, after an idle one", i)
+				}
+			} else {
+				idle++
+			}
+			if err := store.TouchTronDepositWatchCheck(ctx, a.AccountID, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		now = now.Add(20 * time.Second)
+		return open, idle
+	}
+	for i := 0; i < 3; i++ {
+		if open, idle := poll(); open != 1 || idle != tronWatchPerTick-1 {
+			t.Fatalf("tick %d checked %d open and %d idle addresses", i, open, idle)
+		}
+	}
+	// Many open addresses still leave room for idle ones.
+	for i := 1; i < 30; i++ {
+		add(fmt.Sprintf("open%d", i), now)
+	}
+	now = now.Add(tronIdleCheckInterval)
+	if open, idle := poll(); open != 15 || idle != 5 {
+		t.Fatalf("checked %d open and %d idle addresses, want 15 and 5", open, idle)
+	}
+}
+
+func TestTronDeposits_IdleAddressIsFollowedWhileConfirming(t *testing.T) {
+	newState := func() *mockTronRPCState {
+		return &mockTronRPCState{headBlock: 68_000_108, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	}
+	s1, s2 := newState(), newState()
+	svc, store, _, _ := newTestTronService(t, s1, s2)
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+	rec := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_idle", map[string]any{"rail": "tron_trc20"})
+	var resp struct {
+		DepositAddress string `json:"deposit_address"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	hex20, _ := TronAddressToHex20(resp.DepositAddress)
+
+	// The list is newest first: five new small transfers, then the deposit.
+	var txids []string
+	for i := 0; i < 6; i++ {
+		amount := int64(1)
+		if i == 5 {
+			amount = 25_000_000
+		}
+		txid := fmt.Sprintf("%064x", i+1)
+		tx, info := makeTronTransferFixture(txid, testTronUSDTContractHex20, testTronSenderHex20, hex20, big.NewInt(amount), 68_000_100, "SUCCESS", "SUCCESS", true)
+		for _, st := range []*mockTronRPCState{s1, s2} {
+			st.txs[txid], st.infos[txid] = tx, info
+		}
+		txids = append(txids, txid)
+	}
+	for _, st := range []*mockTronRPCState{s1, s2} {
+		st.mu.Lock()
+		st.recentByAddr[resp.DepositAddress] = txids
+		st.mu.Unlock()
+	}
+
+	now = now.Add(3 * time.Hour)
+	svc.tick(context.Background())
+	if p := tronPendingFromBalance(t, svc, "acct_idle"); p == nil {
+		t.Fatal("confirming deposit is hidden behind newer small transfers")
+	}
+	for _, st := range []*mockTronRPCState{s1, s2} {
+		st.mu.Lock()
+		st.headBlock = 68_000_200
+		st.mu.Unlock()
+	}
+	now = now.Add(20 * time.Second)
+	svc.tick(context.Background())
+	if bal, _ := store.PrepaidBalanceFor(context.Background(), "acct_idle"); bal.PaidCredits != 25_000_000 {
+		t.Fatalf("PaidCredits = %d one tick later, want 25000000", bal.PaidCredits)
 	}
 }

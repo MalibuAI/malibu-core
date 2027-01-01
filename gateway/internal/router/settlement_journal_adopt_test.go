@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,10 +25,11 @@ type adoptCoordinator struct {
 	mu     sync.Mutex
 	calls  []string // path + " " + hold or request id, in order
 	bodies map[string]map[string]any
+	fail   map[string]bool // calls answered 503 (still recorded)
 }
 
 func newAdoptCoordinator(t *testing.T) (*adoptCoordinator, string) {
-	c := &adoptCoordinator{bodies: map[string]map[string]any{}}
+	c := &adoptCoordinator{bodies: map[string]map[string]any{}, fail: map[string]bool{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -38,7 +40,12 @@ func newAdoptCoordinator(t *testing.T) (*adoptCoordinator, string) {
 		c.mu.Lock()
 		c.calls = append(c.calls, r.URL.Path+" "+id)
 		c.bodies[r.URL.Path+" "+id] = body
+		failed := c.fail[r.URL.Path+" "+id]
 		c.mu.Unlock()
+		if failed {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		if r.URL.Path == mediaBillingAdmitPath {
 			writeJSON(w, http.StatusOK, map[string]any{"hold_id": "mh_" + id, "status": "active"})
 			return
@@ -72,13 +79,14 @@ func TestJournalAdoptionPendingBlocksFenceAndDemote(t *testing.T) {
 	var adoption atomic.Pointer[JournalAdoptionStatus]
 	set := func(st JournalAdoptionStatus) { adoption.Store(&st) }
 	set(JournalAdoptionStatus{State: JournalAdoptionPending, Quarantined: 2})
+	var demotes atomic.Int32
 	h, srv := newReadinessHarness(t, func(cfg *config.Config) {
 		cfg.Coordinator.OperatorKey = "op_secret"
 	}, WithReplicationFence(ReplicationFenceHooks{
 		Role:            "primary",
 		Generations:     func() map[string]string { return map[string]string{"gateway": "abcd1234/5"} },
-		DemoteReset:     func(context.Context) ([]string, error) { return nil, nil },
-		TriggerShutdown: func() {},
+		DemoteReset:     func(context.Context) ([]string, error) { demotes.Add(1); return nil, nil },
+		TriggerShutdown: func() { demotes.Add(1) },
 		JournalAdoption: func() JournalAdoptionStatus { return *adoption.Load() },
 	}))
 	call := func(method, path, body string) (int, map[string]any) {
@@ -125,7 +133,7 @@ func TestJournalAdoptionPendingBlocksFenceAndDemote(t *testing.T) {
 	set(JournalAdoptionStatus{State: JournalAdoptionPending})
 	srv.replicationFence.carry.Store(true)
 	demote := `{"confirm":"reset-fenced-primary","expected_generations":{"gateway":"abcd1234/5"}}`
-	if code, out := call(http.MethodPost, "/admin/replication/demote-reset", demote); code != http.StatusConflict || errCode(out) != "replication_journal_not_empty" {
+	if code, out := call(http.MethodPost, "/admin/replication/demote-reset", demote); code != http.StatusConflict || errCode(out) != "replication_journal_not_empty" || demotes.Load() != 0 {
 		t.Fatalf("demote-reset with adoption pending %d %v", code, out)
 	}
 	srv.replicationFence.carry.Store(false)
@@ -213,6 +221,8 @@ func TestAdoptedJournalCrashFailoverEndToEnd(t *testing.T) {
 	}
 	mirror := open()
 	since := watermark.Add(-5 * time.Minute)
+	// The delivered close fails at first, so it stays in the mirror while
+	// the re-checks run.
 	pass := func() {
 		t.Helper()
 		if _, err := srv.RecoverAdoptedSettlementJournal(context.Background(), mirror, 0, since); err != nil {
@@ -334,15 +344,21 @@ func TestAdoptedJournalRevalidateHasItsOwnBudget(t *testing.T) {
 		testRouterBackendConfig(down.URL, "http://127.0.0.1:1")(cfg)
 	})
 	seedJournalReservation(t, store, "acct-late", "late", 20)
-	mirror, err := journal.Open(journal.Options{Dir: t.TempDir(), Fsync: true, Now: fixedNow})
+	dir := t.TempDir()
+	primary, err := journal.Open(journal.Options{Dir: dir, Fsync: true, Now: fixedNow})
 	if err != nil {
 		t.Fatal(err)
 	}
 	late := journalSettleEffect("acct-late", "late")
-	if err := mirror.WriteEffect(late); err != nil {
+	if err := primary.WriteEffect(late); err != nil {
 		t.Fatal(err)
 	}
-	if err := mirror.WriteSeal(late.Key(), journal.SealSettled); err != nil {
+	if err := primary.WriteSeal(late.Key(), journal.SealSettled); err != nil {
+		t.Fatal(err)
+	}
+	_ = primary.Close()
+	mirror, err := journal.Open(journal.Options{Dir: dir, Fsync: true, Adopter: true, Now: fixedNow})
+	if err != nil {
 		t.Fatal(err)
 	}
 	for _, hold := range []string{"rh_1", "rh_2", "rh_3"} {
@@ -356,6 +372,9 @@ func TestAdoptedJournalRevalidateHasItsOwnBudget(t *testing.T) {
 	}
 	if rows, _ := usageTokenTotals(t, dbPath, "acct-late"); rows != 1 {
 		t.Fatalf("late-sealed settle usage rows %d, want 1 although the routed closes used the whole batch", rows)
+	} // The re-check seal lands in an adopter segment: nothing is left to re-check.
+	if res, err := mirror.ScanWith(journal.ScanOptions{Revalidate: true}); err != nil || res.RevalidateTotal != 0 {
+		t.Fatalf("re-check did not converge: %d left, err %v", res.RevalidateTotal, err)
 	}
 }
 
@@ -387,6 +406,7 @@ func TestAdoptedJournalRechecksSealedVideoAdmits(t *testing.T) {
 		{AccountID: "acct-m", RequestID: "vid-missing", Effect: journal.EffectMediaAdmit, MediaKind: "video", MediaModel: "m", MediaUnits: 1},
 		{AccountID: "acct-m", RequestID: "vid-present", Effect: journal.EffectMediaAdmit, MediaKind: "video", MediaModel: "m", MediaUnits: 1},
 		{AccountID: "acct-m", RequestID: "img", Effect: journal.EffectMediaAdmit, MediaKind: "image", MediaModel: "m", MediaUnits: 1},
+		{AccountID: "acct-m", RequestID: "vid-delivered", Effect: journal.EffectMediaAdmit, MediaKind: "video", MediaModel: "m", MediaUnits: 1},
 	} {
 		if err := primary.WriteEffect(rec); err != nil {
 			t.Fatal(err)
@@ -394,6 +414,10 @@ func TestAdoptedJournalRechecksSealedVideoAdmits(t *testing.T) {
 		if err := primary.WriteSeal(rec.Key(), journal.SealSettled); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Delivered on the former primary; its close never reached the coordinator.
+	if err := primary.WriteEffect(journal.Record{AccountID: "acct-m", RequestID: "vid-delivered", Effect: journal.EffectMediaClose, MediaKind: "video", MediaModel: "m", MediaUnits: 1, MediaHoldID: "mh_delivered", MediaOutcome: "delivered", MediaDeliveredUnits: 1}); err != nil {
+		t.Fatal(err)
 	}
 	if err := primary.Close(); err != nil {
 		t.Fatal(err)
@@ -409,12 +433,37 @@ func TestAdoptedJournalRechecksSealedVideoAdmits(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	coord.mu.Lock()
+	coord.fail[mediaBillingClosePath+" mh_delivered"] = true
+	coord.mu.Unlock()
 	pass()
-	if coord.seen(mediaBillingAdmitPath+" vid-missing") || len(coord.calls) != 0 {
+	if coord.seen(mediaBillingAdmitPath + " vid-missing") {
 		t.Fatalf("video admit re-checked inside its grace: %v", coord.calls)
 	}
-	later := start.Add(srv.adoptedDispatchGrace(time.Duration(cfg.RouterBackend.TimeoutSeconds+30) * time.Second))
+	_ = cfg
+	// Past the image grace the video admits still wait.
+	mid := start.Add(adoptedMediaAdmitGrace + time.Minute)
+	clock.Store(&mid)
+	pass()
+	if coord.seen(mediaBillingAdmitPath + " vid-missing") {
+		t.Fatal("video admit re-checked after the image grace, before the video grace")
+	}
+	later := start.Add(adoptedVideoAdmitGrace)
 	clock.Store(&later)
+	pass()
+	if coord.seen(mediaBillingAdmitPath+" vid-delivered") || coord.bodies[mediaBillingClosePath+" mh_delivered"]["outcome"] != "delivered" {
+		t.Fatalf("a video admit whose delivered close is pending was re-checked: %v", coord.calls)
+	}
+	if open, err := mirror.Scan(); err != nil || !slices.ContainsFunc(open.Unsealed, func(r journal.Record) bool {
+		return r.RequestID == "vid-delivered" && r.Effect == journal.EffectMediaClose
+	}) {
+		t.Fatalf("pending delivered close sealed without reaching the coordinator (err %v)", err)
+	}
+	coord.mu.Lock()
+	delete(coord.fail, mediaBillingClosePath+" mh_delivered")
+	coord.mu.Unlock()
+	last := later.Add(time.Hour)
+	clock.Store(&last)
 	pass()
 	if _, n := coord.find(mediaBillingClosePath + " mh_vid-missing"); n != 1 {
 		t.Fatalf("missing-row video hold refunded %d times, want once; calls %v", n, coord.calls)
@@ -422,61 +471,160 @@ func TestAdoptedJournalRechecksSealedVideoAdmits(t *testing.T) {
 	if c := coord.bodies[mediaBillingClosePath+" mh_vid-missing"]; c["outcome"] != "failed" {
 		t.Fatalf("missing-row video close %v, want the failed (refund) outcome", c)
 	}
+	if coord.bodies[mediaBillingClosePath+" mh_delivered"]["outcome"] != "delivered" {
+		t.Fatalf("delivered close %v, want delivered", coord.bodies[mediaBillingClosePath+" mh_delivered"])
+	}
+	if coord.seen(mediaBillingAdmitPath + " vid-delivered") {
+		t.Fatal("a video admit whose close is journaled was re-checked (refund of delivered work)")
+	}
 	if coord.seen(mediaBillingAdmitPath+" vid-present") || coord.seen(mediaBillingAdmitPath+" img") {
 		t.Fatalf("admit with a row, or an image admit, sent to the coordinator: %v", coord.calls)
 	}
 	res, err := mirror.ScanWith(journal.ScanOptions{Revalidate: true, SealedSince: start})
-	if err != nil || res.RevalidateTotal != 0 {
-		t.Fatalf("revalidate left %d err %v, want every media admit checked", res.RevalidateTotal, err)
+	if err != nil || res.RevalidateTotal != 0 || len(res.Unsealed) != 0 {
+		t.Fatalf("revalidate left %d, unsealed %d, err %v; want every media effect resolved", res.RevalidateTotal, len(res.Unsealed), err)
 	}
 }
 
 // One adopted effect is re-driven at most once per recovery interval
-// although adoption passes run every second.
+// although adoption passes run every second: in the main loop, the re-check
+// loop and the offline admit lane.
 func TestAdoptedJournalPacesRedrivesPerEffect(t *testing.T) {
-	var closes atomic.Int32
+	var mu sync.Mutex
+	calls := map[string]int{}
 	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		closes.Add(1)
+		mu.Lock()
+		calls[r.URL.Path]++
+		mu.Unlock()
 		http.Error(w, "down", http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(down.Close)
+	snapshot := func() map[string]int {
+		mu.Lock()
+		defer mu.Unlock()
+		out := map[string]int{}
+		for k, v := range calls {
+			out[k] = v
+		}
+		return out
+	}
 	start := fixedNow()
 	clock := &atomic.Pointer[time.Time]{}
 	clock.Store(&start)
 	srv, _, _, _, cfg := newJournalHarness(t, func(cfg *config.Config) {
 		testRouterBackendConfig(down.URL, "http://127.0.0.1:1")(cfg)
 	}, WithNow(func() time.Time { return *clock.Load() }))
-	mirror, err := journal.Open(journal.Options{Dir: t.TempDir(), Fsync: true, Now: fixedNow})
+	dir := t.TempDir()
+	old := func() time.Time { return start.Add(-adoptedVideoAdmitGrace - time.Hour) }
+	primary, err := journal.Open(journal.Options{Dir: dir, Fsync: true, Now: old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vid := journal.Record{AccountID: "acct-m", RequestID: "vid", Effect: journal.EffectMediaAdmit, MediaKind: "video", MediaModel: "m", MediaUnits: 1}
+	for _, rec := range []journal.Record{
+		{AccountID: "acct-r", RequestID: "m", Effect: journal.EffectRoutedClose, RoutedHoldID: "rh_m", PromptTokens: 1, RoutedSettleReason: "success"},
+		{AccountID: "acct-r", RequestID: "off", Effect: journal.EffectRoutedOfflineAdmit, RoutedHoldID: "rh_off", RoutedLateAdmitBody: json.RawMessage(`{"hold_id":"rh_off","request_id":"off"}`)},
+		{AccountID: "acct-r", RequestID: "off", Effect: journal.EffectRoutedClose, RoutedHoldID: "rh_off", PromptTokens: 1, RoutedSettleReason: "success"},
+		vid,
+	} {
+		if err := primary.WriteEffect(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := primary.WriteSeal(vid.Key(), journal.SealSettled); err != nil {
+		t.Fatal(err)
+	}
+	_ = primary.Close()
+	mirror, err := journal.Open(journal.Options{Dir: dir, Fsync: true, Adopter: true, Now: fixedNow})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = mirror.Close() })
-	if err := mirror.WriteEffect(journal.Record{AccountID: "acct-r", RequestID: "m", Effect: journal.EffectRoutedClose, RoutedHoldID: "rh_m", PromptTokens: 1, RoutedSettleReason: "success"}); err != nil {
-		t.Fatal(err)
-	}
-	every := time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds) * time.Second
-	for i := 0; i < 5; i++ {
-		t0 := start.Add(time.Duration(i) * time.Second)
-		clock.Store(&t0)
+	pass := func(at time.Time) {
+		t.Helper()
+		clock.Store(&at)
 		if _, err := srv.RecoverAdoptedSettlementJournal(context.Background(), mirror, 0, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	first := closes.Load()
-	if first < 1 {
-		t.Fatal("setup: the close was never tried")
+	for i := 0; i < 5; i++ {
+		pass(start.Add(time.Duration(i) * time.Second))
 	}
-	t1 := start.Add(every)
-	clock.Store(&t1)
+	first := snapshot()
+	for _, path := range []string{routedBillingClosePath, routedLateAdmitPath, mediaBillingAdmitPath} {
+		if first[path] != 1 {
+			t.Fatalf("%s tried %d times in five 1 s passes, want once (calls %v)", path, first[path], first)
+		}
+	}
+	pass(start.Add(time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds) * time.Second))
+	again := snapshot()
+	for _, path := range []string{routedBillingClosePath, mediaBillingAdmitPath} {
+		if again[path] <= first[path] {
+			t.Fatalf("%s not tried again after the interval (calls %v)", path, again)
+		}
+	}
+}
+
+// The common re-check: the database copy already has the settlement (plain
+// and wallet-session). The re-check verifies it, adds nothing and
+// quarantines nothing.
+func TestAdoptedJournalRecheckOfSettledUsageIsANoop(t *testing.T) {
+	srv, store, dbPath, own, _ := newJournalHarness(t, nil)
+	seedJournalReservation(t, store, "acct-done", "done", 20)
+	seedJournalWalletReservation(t, store, "acct-wdone", "ws_done", "wdone", 20)
+	plain := journalSettleEffect("acct-done", "done")
+	wallet := journalSettleEffect("acct-wdone", "wdone")
+	wallet.WalletSessionID = "ws_done"
+	recs := []journal.Record{plain, wallet}
+	for _, rec := range recs {
+		if err := own.WriteEffect(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := srv.RecoverSettlementJournal(context.Background(), 10); err != nil {
+		t.Fatal(err)
+	}
+	accounts := []string{"acct-done", "acct-wdone"}
+	before := map[string]int64{}
+	for _, acct := range accounts {
+		rows, total := usageTokenTotals(t, dbPath, acct)
+		if rows != 1 {
+			t.Fatalf("setup: %s has %d usage rows", acct, rows)
+		}
+		before[acct] = total
+	}
+	if _, err := srv.RecoverAdoptedSettlementJournal(context.Background(), own, 0, time.Time{}); err == nil {
+		t.Fatal("a journal not opened as an adopter was accepted: its re-check seals would never drain")
+	}
+	dir := t.TempDir()
+	primary, err := journal.Open(journal.Options{Dir: dir, Fsync: true, Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range recs {
+		if err := primary.WriteEffect(rec); err != nil {
+			t.Fatal(err)
+		}
+		if err := primary.WriteSeal(rec.Key(), journal.SealSettled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = primary.Close()
+	mirror, err := journal.Open(journal.Options{Dir: dir, Fsync: true, Adopter: true, Now: fixedNow})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mirror.Close() })
 	if _, err := srv.RecoverAdoptedSettlementJournal(context.Background(), mirror, 0, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := closes.Load(); got <= first {
-		t.Fatalf("close not tried again after the interval (%d calls)", got)
+	for _, acct := range accounts {
+		if rows, total := usageTokenTotals(t, dbPath, acct); rows != 1 || total != before[acct] {
+			t.Fatalf("%s: usage rows %d total %d after the re-check, want the one row unchanged", acct, rows, total)
+		}
 	}
-	// Five passes one second apart cost what one pass costs.
-	perPass := closes.Load() - first
-	if first != perPass {
-		t.Fatalf("five 1 s passes made %d close calls, one pass makes %d: not paced", first, perPass)
+	res, err := mirror.ScanWith(journal.ScanOptions{Revalidate: true})
+	if err != nil || res.RevalidateTotal != 0 || res.Quarantined != 0 {
+		t.Fatalf("re-check left %d, quarantined %d, err %v; want verified and sealed", res.RevalidateTotal, res.Quarantined, err)
 	}
 }

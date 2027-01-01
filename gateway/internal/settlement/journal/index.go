@@ -648,6 +648,12 @@ func (ix *index) revalidate(since time.Time) map[*keyState]struct{} {
 		if (ks.key.Effect != EffectSettle && ks.key.Effect != EffectMediaAdmit) || ks.quars > 0 || ks.seals == 0 || len(ks.occ) == 0 {
 			continue
 		}
+		if ks.key.Effect == EffectMediaAdmit {
+			// The job's close record, in any state, decides its hold.
+			if _, ok := ix.keys[Key{AccountID: ks.key.AccountID, RequestID: ks.key.RequestID, Effect: EffectMediaClose}]; ok {
+				continue
+			}
+		}
 		adopted, newest := false, int64(0)
 		for _, r := range ks.res {
 			if IsAdopterSegment(r.seg.name) {

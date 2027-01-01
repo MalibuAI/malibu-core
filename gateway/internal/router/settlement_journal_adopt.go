@@ -14,20 +14,34 @@ import (
 // Adopting a former primary's journal mirror after an unplanned promotion:
 // a peer pass, except that effects which may still be live on the old
 // primary keep a grace window (routed_dispatch, ambiguous admit cancels,
-// media_admit), and settle effects sealed after the promoted database copy's
-// watermark are re-driven once (journal.ScanOptions.Revalidate), since a
+// media_admit), and settle effects and video media admits sealed after the
+// promoted database copy's watermark are re-driven once (journal.ScanOptions.Revalidate), since a
 // seal proves only that the old primary's database had them. The mirror is
 // never pruned: cmd/gateway renames it whole once settled.
 
 const (
 	// adoptedUnlimitedDispatchGrace: an Unlimited or Pass dispatch runs for
 	// at most unlimitedMaxRequestBudget after its record is written, plus
-	// its close; still below the coordinator's 25 min stale-hold reaper.
+	// its close. It is a floor only: the longest routed bound usually
+	// exceeds it, so a coordinator reaper may close such a hold first; the
+	// coordinator keeps the first close either way.
 	adoptedUnlimitedDispatchGrace = unlimitedMaxRequestBudget + 2*time.Minute
 	// adoptedMediaAdmitGrace: the longest media job (an image or audio
 	// request: the upstream timeout plus the write timeout).
 	adoptedMediaAdmitGrace = time.Duration(config.MaxImageModelTimeoutSeconds)*time.Second + imageWriteTimeout + time.Minute
+	// adoptedVideoAdmitGrace: the longest video job a model may run, plus a
+	// margin; below the coordinator's 6 h media hold reaper.
+	adoptedVideoAdmitGrace = time.Duration(config.MaxVideoModelTimeoutSeconds)*time.Second + 10*time.Minute
 )
+
+// adoptedMediaGrace is how long an adopted media admit waits for a job that
+// may still run on the former primary.
+func adoptedMediaGrace(rec journal.Record) time.Duration {
+	if rec.MediaKind == "video" {
+		return adoptedVideoAdmitGrace
+	}
+	return adoptedMediaAdmitGrace
+}
 
 // adoptedDispatchGrace is how long an adopted hold without its close waits:
 // past the longest routed request bound (stream ceiling, non-stream
@@ -64,6 +78,10 @@ func scanForRecovery(j SettlementJournal, adopt *journal.ScanOptions) (journal.S
 func (s *Server) RecoverAdoptedSettlementJournal(ctx context.Context, j SettlementJournal, limit int, sealedSince time.Time) (SettlementJournalRecoverySummary, error) {
 	if j == nil {
 		return SettlementJournalRecoverySummary{}, fmt.Errorf("adopted settlement journal must be set")
+	}
+	// Re-check seals must land in adopter segments, or they never drain.
+	if a, ok := j.(interface{ IsAdopter() bool }); !ok || !a.IsAdopter() {
+		return SettlementJournalRecoverySummary{}, fmt.Errorf("adopted settlement journal must be opened with Adopter")
 	}
 	return s.recoverSettlementJournalIn(ctx, j, limit, false, true, false, &journal.ScanOptions{Revalidate: true, SealedSince: sealedSince})
 }
@@ -117,7 +135,8 @@ type adoptedRedrivePace struct {
 func (p *adoptedRedrivePace) due(k journal.Key, now time.Time, every time.Duration) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if t, ok := p.last[k]; ok && now.Sub(t) < every {
+	// A wall clock stepped back (now before t) counts as due.
+	if t, ok := p.last[k]; ok && now.Sub(t) >= 0 && now.Sub(t) < every {
 		return false
 	}
 	if p.last == nil {
@@ -145,17 +164,21 @@ func (p *adoptedRedrivePace) prune(now time.Time, older time.Duration) {
 // reaper). Other media admits hold nothing in this database and are only
 // marked checked. Each re-check's seal lands in an adopter segment. These
 // have their own budget: effects the pass retries must not starve them.
-func (s *Server) revalidateAdopted(ctx context.Context, j SettlementJournal, recs []journal.Record, limit int, now time.Time, every, videoGrace time.Duration, summary *SettlementJournalRecoverySummary) {
+//
+// A media admit with a close record in the journal is never listed (the
+// close carries the outcome; see ScanOptions.Revalidate).
+func (s *Server) revalidateAdopted(ctx context.Context, j SettlementJournal, recs []journal.Record, limit int, now time.Time, every time.Duration, summary *SettlementJournalRecoverySummary) {
 	n := 0
 	for _, rec := range recs {
 		if n >= limit || ctx.Err() != nil {
 			return
 		}
 		if rec.Effect == journal.EffectMediaAdmit && rec.MediaKind != "video" {
+			n++ // local and cheap, but within the same budget
 			s.sealSettlementEffectIn(j, rec.Key(), journal.SealSettled)
 			continue
 		}
-		if rec.Effect == journal.EffectMediaAdmit && now.Sub(rec.WrittenAt()) < videoGrace {
+		if rec.Effect == journal.EffectMediaAdmit && now.Sub(rec.WrittenAt()) < adoptedVideoAdmitGrace {
 			// The job may still be polled by a former primary cut off from
 			// the peer channel only.
 			summary.Skipped++
@@ -167,7 +190,30 @@ func (s *Server) revalidateAdopted(ctx context.Context, j SettlementJournal, rec
 		}
 		n++
 		summary.Scanned++
-		result, err := s.redriveSettlementEffect(ctx, j, rec) // by effect kind
+		var (
+			result string
+			err    error
+		)
+		if rec.Effect == journal.EffectMediaAdmit {
+			result, err = s.recheckVideoAdmit(ctx, j, rec)
+		} else {
+			result, err = s.redriveSettlementEffect(ctx, j, rec)
+		}
 		s.tallyRecovery(j, summary, rec, result, err)
 	}
+}
+
+// recheckVideoAdmit: with the job row in this database the admit alone is
+// marked checked (never its close); without it the admit ladder refunds
+// the hold.
+func (s *Server) recheckVideoAdmit(ctx context.Context, j SettlementJournal, rec journal.Record) (string, error) {
+	found, err := s.videoJobRecorded(ctx, rec.RequestID)
+	if err != nil {
+		return "", errMediaJournalTransient
+	}
+	if found {
+		s.sealSettlementEffectIn(j, rec.Key(), journal.SealSettled)
+		return journal.RecoveredSettled, nil
+	}
+	return s.redriveMediaAdmitEffect(ctx, j, rec)
 }

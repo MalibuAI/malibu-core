@@ -498,8 +498,15 @@ func (j *Journal) WriteQuarantine(key Key, reason string, attempts int) error {
 	return nil
 }
 
+// IsAdopter reports whether the handle was opened with Options.Adopter.
+func (j *Journal) IsAdopter() bool { return j.adopter }
+
 func (j *Journal) append(rec Record, sync bool) error {
-	return j.appendRecord(rec, sync, true)
+	// An adopter resolves a journal another instance filled, possibly to its
+	// cap: its seals and quarantines (at most one each per existing key, so
+	// bounded by what is there) are never refused, or the journal could
+	// never drain. New effects stay capped.
+	return j.appendRecord(rec, sync, !j.adopter || rec.Kind == KindEffect)
 }
 
 // syncActive fsyncs the active segment using the group-commit barrier.
@@ -950,10 +957,12 @@ func (j *Journal) Scan() (ScanResult, error) {
 // ScanOptions adds read-side output to ScanWith. The zero value is Scan.
 type ScanOptions struct {
 	// Revalidate also lists, in ScanResult.Revalidate, every EffectSettle
-	// and EffectMediaAdmit effect that has no quarantine and whose seals were all written by the
-	// journal's own instance, the newest at or after SealedSince (zero: any
-	// time). A seal written in an adopter segment (IsAdopterSegment) takes
-	// the effect out of the list. A seal only proves that the effect reached
+	// and EffectMediaAdmit effect that has no quarantine and whose seals
+	// were all written by the journal's own instance, the newest at or
+	// after SealedSince (zero: any time). A seal written in an adopter
+	// segment (IsAdopterSegment) takes the effect out of the list, and so
+	// does, for a media admit, an EffectMediaClose record in any state (the
+	// close decides the hold). A seal only proves that the effect reached
 	// the database of the gateway that wrote it; an adopting gateway whose
 	// database copy may lag re-drives these once, idempotently, and its own
 	// seal then lands in an adopter segment. A seal is written after its

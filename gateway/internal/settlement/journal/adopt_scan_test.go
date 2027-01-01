@@ -1,6 +1,7 @@
 package journal
 
 import (
+	"errors"
 	"slices"
 	"sort"
 	"testing"
@@ -8,7 +9,8 @@ import (
 )
 
 // ScanOptions.Revalidate lists sealed settle and media admit effects by seal time, leaves
-// out quarantined and adopter-sealed ones and other effect kinds, and
+// out quarantined and adopter-sealed ones, media admits with a close record
+// and other effect kinds, and
 // changes nothing Scan returns.
 func TestScanWithRevalidatesSealedSettleEffects(t *testing.T) {
 	dir := t.TempDir()
@@ -43,6 +45,8 @@ func TestScanWithRevalidatesSealedSettleEffects(t *testing.T) {
 	routed := write("routed", EffectRoutedClose, 9*time.Minute)
 	adopted := write("adopted", EffectSettle, 9*time.Minute)
 	media := write("media", EffectMediaAdmit, 9*time.Minute)
+	closedAdmit := write("closed-job", EffectMediaAdmit, 9*time.Minute)
+	closedJob := write("closed-job", EffectMediaClose, 9*time.Minute) // its close decides the hold
 	seal(j, oldSeal, 2*time.Minute)
 	seal(j, lateSeal, 10*time.Minute)
 	seal(j, fresh, 10*time.Minute)
@@ -53,6 +57,8 @@ func TestScanWithRevalidatesSealedSettleEffects(t *testing.T) {
 	seal(j, routed, 10*time.Minute)
 	seal(j, adopted, 10*time.Minute)
 	seal(j, media, 10*time.Minute)
+	seal(j, closedAdmit, 10*time.Minute)
+	seal(j, closedJob, 10*time.Minute)
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -106,5 +112,37 @@ func TestScanWithRevalidatesSealedSettleEffects(t *testing.T) {
 	plain, err := a.Scan()
 	if err != nil || len(plain.Revalidate) != 0 {
 		t.Fatalf("Scan Revalidate = %d err %v, want none", len(plain.Revalidate), err)
+	}
+}
+
+// An adopter can seal a journal another instance filled to its cap; new
+// effects are still refused.
+func TestAdopterSealsAFullJournal(t *testing.T) {
+	dir := t.TempDir()
+	j, err := Open(Options{Dir: dir, Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := Record{AccountID: "a", RequestID: "r", Effect: EffectSettle, TotalTokens: 3}
+	if err := j.WriteEffect(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := Open(Options{Dir: dir, Fsync: true, Adopter: true, MaxTotalBytes: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.WriteEffect(Record{AccountID: "a", RequestID: "new", Effect: EffectSettle}); !errors.Is(err, ErrFull) {
+		t.Fatalf("new effect on a full journal: %v, want ErrFull", err)
+	}
+	if err := a.WriteSeal(rec.Key(), SealSettled); err != nil {
+		t.Fatalf("adopter seal on a full journal: %v", err)
+	}
+	res, err := a.Scan()
+	if err != nil || len(res.Unsealed) != 0 {
+		t.Fatalf("unsealed %d err %v after the adopter seal", len(res.Unsealed), err)
 	}
 }

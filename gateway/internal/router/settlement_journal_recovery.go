@@ -269,7 +269,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 				summary.Skipped++
 				continue
 			}
-			if adopt != nil && rec.Effect == journal.EffectMediaAdmit && now.Sub(rec.WrittenAt()) < adoptedMediaAdmitGrace {
+			if adopt != nil && rec.Effect == journal.EffectMediaAdmit && now.Sub(rec.WrittenAt()) < adoptedMediaGrace(rec) {
 				// The job may still run on the gateway that wrote it.
 				summary.Skipped++
 				continue
@@ -290,7 +290,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		s.tallyRecovery(j, &summary, rec, result, err)
 	}
 	if adopt != nil {
-		s.revalidateAdopted(ctx, j, scan.Revalidate, limit, now, adoptPaceInterval, s.adoptedDispatchGrace(routedGrace), &summary)
+		s.revalidateAdopted(ctx, j, scan.Revalidate, limit, now, adoptPaceInterval, &summary)
 	}
 	offlineGrace := routedGrace
 	if fenced {

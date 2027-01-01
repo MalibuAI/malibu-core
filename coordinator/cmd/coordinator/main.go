@@ -573,7 +573,7 @@ func runCoordinator() (exitCode int) {
 	billingStore.SetVideoInputRateCard(cfg.Billing.VideoInputRateCard)
 	billingStore.SetHardwareClassProviderShares(cfg.Billing.HardwareClassProviderShares)
 	billingStore.SetLongContextPrefillTiers(cfg.Billing.LongContextPrefillTiers)
-	billingStore.SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
+	billingStore.SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement).WithTerminalHoldFloorDays(config.TerminalHoldFloorDays(cfg)))
 	billingStore.SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays, cfg.Payout.Security.HotWalletAddress))
 	billingStore.SetFinalityRetentionOptions(billing.FinalityRetentionOptionsFromConfig(cfg.Billing.FinalityRetention, cfg.Billing.Retention, cfg.Storage.RequestLogRetentionDays))
 	billingStore.SetRequestLogRetention(time.Duration(cfg.Storage.RequestLogRetentionDays) * 24 * time.Hour)
@@ -2016,6 +2016,30 @@ func runCoordinator() (exitCode int) {
 			Int64("wal_wait_ms", report.WALWaitMS).
 			Str("archive_sha256", report.ArchiveSHA256).
 			Msg("nightly settlement evidence retention finished")
+		if u := report.Unpayable; u != nil {
+			// SPEC-022 R-15.13 never-payable stage of the same run.
+			uevent := logger.Info()
+			switch {
+			case err != nil && u.Error != "":
+				uevent = logger.Error().Str("reason", u.Error)
+			case strings.HasPrefix(u.Status, "refused_"):
+				uevent = logger.Warn().Str("reason", u.Error)
+			}
+			uevent.Str("event", "settlement_evidence_unpayable_archive").
+				Str("status", u.Status).
+				Str("cutoff_utc", u.CutoffUTC).
+				Int("floor_days", u.FloorDays).
+				Int("eligible_requests", u.EligibleRequests).
+				Int("deleted_requests", u.DeletedRequests).
+				Int("archives", u.Archives).
+				Interface("skipped_requests", u.SkippedRequests).
+				Int64("holds_cursor", u.HoldsCursor).
+				Bool("walk_completed", u.WalkCompleted).
+				Str("stop_reason", u.StopReason).
+				Int64("pending_archive_id", u.PendingArchiveID).
+				Str("archive_sha256", u.ArchiveSHA256).
+				Msg("nightly never-payable evidence archive finished")
+		}
 	}, func(report billing.LedgerRollupReport, err error) {
 		event := logger.Info()
 		if err != nil {
@@ -5560,7 +5584,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		billingStores[0].SetVideoInputRateCard(cfg.Billing.VideoInputRateCard)
 		billingStores[0].SetHardwareClassProviderShares(cfg.Billing.HardwareClassProviderShares)
 		billingStores[0].SetLongContextPrefillTiers(cfg.Billing.LongContextPrefillTiers)
-		billingStores[0].SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
+		billingStores[0].SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement).WithTerminalHoldFloorDays(config.TerminalHoldFloorDays(cfg)))
 		if job := routedRetentionJob.Load(); job != nil {
 			job.SetOptions(billing.RoutedRetentionOptionsFromConfig(cfg.Billing.RoutedRetention))
 		}

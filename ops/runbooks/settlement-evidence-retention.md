@@ -58,6 +58,11 @@ one of these is true:
   records it, the request stays hot
   (`skipped_requests.pool_proven_rollup_pending`).
 
+With `billing.retention.terminal_holds.payable_enabled` (off by default,
+§8c), a request whose credits are all settled into a live payout, and whose
+credits and verdicts are all older than `after_days`, is no longer held for a
+quarantined verdict, a scope without a route snapshot, or an open finality.
+
 ## Configuration
 
 `coordinator.yaml`, `billing.retention` (all reloadable with SIGHUP):
@@ -657,6 +662,96 @@ SELECT f.rowid, f.archived_at_utc
                     FROM settlement_finality_retention_state WHERE id = 1)
    AND EXISTS (SELECT 1 FROM request_log rl WHERE rl.request_id = f.request_id)
  ORDER BY f.rowid LIMIT 1;
+```
+
+## 8c. Terminal holds (SPEC-022 R-15.2 v0.4.29 and R-15.13, off by default)
+
+Some holds never clear, so those requests stay hot for good. Two switches
+under `billing.retention.terminal_holds` archive them once every credit and
+verdict is older than `after_days` (default 90):
+
+- **`payable_enabled`.** A request whose credits are all settled into a
+  `ready` or `consumed` payout, held only as `verdict_quarantined`,
+  `settlement_scope_unresolved` or `settlement_finality_open`, goes through
+  the normal archive of this runbook. Its credits are tombstoned and stay
+  payable exactly as before. Only the finality of scopes that closed is
+  frozen. Unsettled credits are never taken this way. The first deletion
+  that needed the waiver records billing compat contract 24: roll forward
+  only after that. The ledger rollup then
+  sees these requests as archived; a `ready` payout still needs §8a to roll
+  up.
+- **`unpayable_enabled`.** A stage of the same nightly run, after the main
+  lap, walks the holds held as `credit_quarantined` or `credit_not_payable`.
+  It archives a request only when every credit can never be paid: an
+  unresolved quarantine (no resolution; counted as abandoned once
+  `after_days` have passed since the quarantine was applied) or a
+  `force_void` whose correction window closed, or an enforce credit whose
+  attempt has closed verdicts, none `verified`. A held compute-integrity
+  hold of the provider, a force-credited credit, any settled or
+  qualified credit, a card-funded credit not voided (an open review),
+  an open or pending verdict, an undelivered outbox row, an open journal row,
+  a relay-blind attempt, and the provider's first verified verdict all keep
+  the request hot. The stage writes its own files
+  (`settlement-evidence-unpayable-*.jsonl.gz`, `kind = 'unpayable'` in
+  `settlement_evidence_archives`), verifies them and runs the off-host command
+  like the main archive, then writes one marker per credit in
+  `settlement_evidence_archived_unpayable_credits` and deletes the evidence
+  and the hold. The first deletion records billing compat contract 24: roll
+  forward only after that.
+- **Markers are not tombstones.** They never make a credit payable.
+  Triggers refuse a tombstone for a marked credit, a change of its money
+  columns, `settled = 1`, a payout id, or leaving quarantine. A force-credit
+  of a marked credit answers 422 `evidence_archived_unpayable`; force-void
+  still works.
+- **Floor.** `after_days` must be at least the largest of 60 days, the
+  verdict-close grace plus the reconcile horizon, the force-credit hold
+  window, and `storage.request_log_retention_days` + 7. Config below it is
+  refused at load, and the run refuses it (`refused_below_floor`).
+- **Kill switch.** Turn either switch off and send SIGHUP. The change applies
+  at the next delete batch; a cut-short never-payable archive stays pending
+  and resumes once the switch is back on. The main lap never resumes it.
+  While it is pending, finality retention (§8b) waits behind its rows, and
+  every run's report names it as `pending_archive_id`: turn the switch back
+  on to finish it. Raising `after_days` by SIGHUP applies at the next delete
+  batch; lowering it waits for the next run.
+- **Preview before enabling.** `GET
+  /admin/ledger/settlement-evidence-retention?stage=unpayable&after=0&limit=20000`
+  (operator bearer) evaluates the stage read-only, on or off, and reports
+  `eligible_requests`, `eligible_credits` by marker reason, skip counts and
+  `holds_cursor`; pass that cursor as `after` to page on.
+- **Order and budget.** The stage runs after the main lap, in the same run
+  budget. Enable `payable_enabled` first and let the main backlog drain; a
+  run whose budget the main lap spends reports the stage as
+  `run_budget_spent`.
+- **Rollback.** Contract 24 refuses a binary without this release once a
+  marker exists or a waived payable request was deleted. Before that, a rolled-back binary that resumes a pending
+  `unpayable` archive deletes nothing (it holds every request) and may mark
+  it `deleted`; the requests it skipped stay hot and are walked again.
+- **Startup.** The release adds the `kind` column (default `payable`) to
+  `settlement_evidence_archives` and a cursor column to the retention state,
+  creates the empty marker table with one index, and adds six triggers (on
+  the marker table, the tombstone table, `ledger_quarantine_resolutions`
+  and `ledger_request_credits`). No index build on an existing table, no
+  backfill.
+- **Report.** The stage logs `nightly never-payable evidence archive
+  finished` with `status` (`off`, `nothing_eligible`, `deleted`,
+  `run_budget_spent`, `disabled`, `refused_below_floor`,
+  `refused_archive_disk_low`, `refused_archive_invalid`,
+  `refused_offhost_unverified`), `cutoff_utc`, `floor_days`,
+  `eligible_requests`, `deleted_requests`, `archives`, `skipped_requests`,
+  `holds_cursor`, `walk_completed`, `stop_reason` and `pending_archive_id`.
+  The run report carries it as `unpayable`.
+- **Verify a file.** `coordinator-cli settlement-evidence-archive verify
+  --archive <file>` works on these files. `rederive` refuses their credits.
+
+Read-only checks:
+
+```sql
+SELECT kind, status, COUNT(*), SUM(request_count), SUM(deleted_requests)
+  FROM settlement_evidence_archives GROUP BY kind, status;
+SELECT reason, COUNT(*) FROM settlement_evidence_archived_unpayable_credits GROUP BY reason;
+SELECT reason, COUNT(*) FROM settlement_evidence_retention_holds GROUP BY reason;
+SELECT contract FROM billing_compat_floor;
 ```
 
 ## Done criteria

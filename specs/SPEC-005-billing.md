@@ -1,7 +1,9 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.128 (2027-01-01, Subscription refusal routes)
+**Version:** 0.6.129 (2027-01-01, Force-credit refusal for never-payable archived credits)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.129 (2027-01-01):** §11.6.1, §11.6.2: force-credit answers HTTP 422 `evidence_archived_unpayable` for a credit whose evidence the SPEC-022 R-15.13 never-payable archive removed (it has a row in `settlement_evidence_archived_unpayable_credits`); a trigger refuses such a resolution insert too. Force-void is unchanged. No balance, price, payable sum or payout amount changes.
 
 **Change log v0.6.128 (2027-01-01):** §2.1j items 3 and 6, §2.1k items 1, 3, 4, 6 and 11: staff refuse subscriptions on one route and always name which: `pass`, `unlimited` or `all`. Refusing one plan leaves the other available, and works before the account has the plan. These routes replace the four `non-renewal` and `subscription-ban` routes and the match release before their first use. The wording is now "subscription refusal". No balance, price or customer text changes.
 
@@ -3240,6 +3242,7 @@ in §11.6.1.1 (no echo of submitted values to avoid log-injection).
 | 413 | `request_too_large` | body > 4 KiB |
 | 415 | `unsupported_media_type` | `Content-Type` not `application/json` |
 | 422 | `not_quarantined` | row exists but `quarantined=0` |
+| 422 | `evidence_archived_unpayable` | force-credit only (v0.6.129): the credit's evidence was archived as never payable (SPEC-022 R-15.13) |
 | 422 | `empty_reason` | `reason` is whitespace-only after trim |
 | 422 | `reason_too_long` | trimmed `reason` length > 500 |
 | 422 | `unsanitized_reason` | `reason` contains a rejected codepoint per §11.6.3 |
@@ -3309,6 +3312,11 @@ transaction that performs the resolution INSERT:
   the given `id`.
 - HTTP 422 `not_quarantined` when the row exists but
   `quarantined=0`.
+- (v0.6.129) For force-credit, HTTP 422 `evidence_archived_unpayable`
+  when the credit has a never-payable marker
+  (`settlement_evidence_archived_unpayable_credits`, SPEC-022 R-15.13).
+  Its evidence is gone, so it could not be paid correctly. A trigger on
+  `ledger_quarantine_resolutions` refuses such an insert as well.
 
 Both checks happen on `ledger_request_credits` (the base ledger
 row); they are NOT a TOCTOU pre-check on

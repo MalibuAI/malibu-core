@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
@@ -48,6 +49,23 @@ func (h *handler) evidenceRetentionHandler(w http.ResponseWriter, r *http.Reques
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), evidenceRetentionDryRunTimeout)
 		defer cancel()
+		if r.URL.Query().Get("stage") == "unpayable" {
+			// SPEC-022 R-15.13 preview: read-only, from ?after=<credit id>,
+			// at most ?limit=<holds> (default and cap unpayablePreviewMaxHolds).
+			after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+			limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+			if limit <= 0 || limit > unpayablePreviewMaxHolds {
+				limit = unpayablePreviewMaxHolds
+			}
+			report, err := h.store.PreviewUnpayableArchive(ctx, opts, max(after, 0), limit)
+			if err != nil {
+				h.log.Warn().Err(err).Msg("never-payable evidence archive preview failed")
+				writeError(w, http.StatusInternalServerError, "retention_dry_run_failed", "never-payable evidence archive preview failed")
+				return
+			}
+			writeJSON(w, http.StatusOK, report)
+			return
+		}
 		report, err := h.store.DryRunEvidenceRetention(ctx, opts)
 		if err != nil {
 			h.log.Warn().Err(err).Msg("settlement evidence retention dry run failed")
@@ -110,4 +128,17 @@ func logEvidenceRetention(h *handler, report EvidenceRetentionReport, err error)
 		Int64("archive_id", report.ArchiveID).
 		Str("archive_sha256", report.ArchiveSHA256).
 		Msg("settlement evidence retention run finished")
+	if u := report.Unpayable; u != nil {
+		h.log.Info().Str("event", "settlement_evidence_unpayable_archive").
+			Str("status", u.Status).
+			Str("stop_reason", u.StopReason).
+			Int("eligible_requests", u.EligibleRequests).
+			Int("deleted_requests", u.DeletedRequests).
+			Int("archives", u.Archives).
+			Int64("pending_archive_id", u.PendingArchiveID).
+			Int64("holds_cursor", u.HoldsCursor).
+			Bool("walk_completed", u.WalkCompleted).
+			Str("cutoff_utc", u.CutoffUTC).
+			Msg("never-payable evidence archive finished")
+	}
 }

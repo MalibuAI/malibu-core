@@ -141,7 +141,14 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // tools treat those rows as permanent and would recreate the unconditional
 // no-delete trigger only on a fresh table. Recorded in the transaction that
 // deletes the first row.
-const billingCompatContract = billingCompatContractFinalityRetention
+// 24 = SPEC-022 R-15.13 never-payable evidence archive: evidence of credits
+// that can never be paid is archived and deleted, and each such credit gets
+// a marker in settlement_evidence_archived_unpayable_credits that refuses a
+// later force-credit (evidence_archived_unpayable). A contract-23 binary's
+// force-credit handler does not check the marker (the trigger still refuses
+// the insert) and its specs and tools assume that evidence is hot. Recorded
+// in the transaction that deletes the first such request.
+const billingCompatContract = billingCompatContractUnpayableArchive
 
 // billingCompatContractP15Retention is contract 22 (Epic #355 P1.5
 // retention stages; SPEC-022 R-15.11a first).

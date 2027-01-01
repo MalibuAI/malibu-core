@@ -193,6 +193,20 @@ SELECT 1, quarantined, request_id, attempt_n, provider_id, quarantine_reason
 		writeValidationError(w, "not_quarantined", "ledger_request_credits row is not quarantined")
 		return
 	}
+	// SPEC-005 §11.6 / SPEC-022 R-15.13: the never-payable archive removed
+	// this credit's evidence, so it can no longer be force-credited. A
+	// trigger refuses the insert too; this gives the operator the code.
+	if resolutionKind == resolutionKindCredit {
+		marked, err := creditArchivedUnpayable(ctx, conn, requestCreditID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal_error", "unpayable marker lookup: "+err.Error())
+			return
+		}
+		if marked {
+			writeValidationError(w, evidenceArchivedUnpayableCode, "the credit's evidence was archived as never payable; force-credit is refused")
+			return
+		}
+	}
 
 	// Resolution INSERT. v0.5 relaxes UNIQUE(request_credit_id) so
 	// the handler owns the corrective-resolution rule: first

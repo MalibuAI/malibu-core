@@ -91,8 +91,8 @@ func TestFinalityRetentionExportsVerifiesAndPrunes(t *testing.T) {
 	if n := finalityRows(t, f.store); n != 1 {
 		t.Fatalf("rows left=%d want 1", n)
 	}
-	if got := compatFloorForTest(t, f.store); got != billingCompatContractFinalityRetention || billingCompatContract != 23 {
-		t.Fatalf("compat floor=%d contract=%d, want 23", got, billingCompatContract)
+	if got := compatFloorForTest(t, f.store); got != 23 || billingCompatContractFinalityRetention != 23 {
+		t.Fatalf("compat floor=%d (finality contract %d), want 23", got, billingCompatContractFinalityRetention)
 	}
 	if r.HorizonUTC != r.CutoffUTC {
 		t.Fatalf("horizon=%q want the cutoff %q", r.HorizonUTC, r.CutoffUTC)

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
@@ -128,16 +129,8 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 
 	orphanUncheckpointed := 0
 	orphanFloorLogged := false
+	var orphanFloorSeen time.Time
 	for run.phase == "orphan" {
-		// The pruner keeps moving, so the floor is taken again per batch.
-		orphanIn, clamped := s.orphanScanInput(in, time.Now().UTC())
-		if clamped && !orphanFloorLogged {
-			orphanFloorLogged = true
-			slog.Warn("ledger recovery orphan scan starts inside the request_log window",
-				"source", in.Source,
-				"window_start", sqliteTimeText(in.ScanFrom),
-				"orphan_scan_start", sqliteTimeText(orphanIn.ScanFrom))
-		}
 		if recoveryBudgetLow(ctx, "orphan") {
 			if orphanUncheckpointed > 0 {
 				if err := s.checkpointRecoveryOrphanPause(ctx, in, &run); err != nil {
@@ -145,6 +138,21 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 				}
 			}
 			return ErrRecoveryBudgetExhausted
+		}
+		// The pruner keeps moving, so the floor is taken again per batch; it
+		// never moves back within one run.
+		floorCtx, cancelFloor := context.WithTimeout(ctx, recoverLedgerBatchBudget)
+		orphanIn, floor, err := s.orphanScanInput(floorCtx, in, time.Now().UTC(), orphanFloorSeen)
+		cancelFloor()
+		if err != nil {
+			return err
+		}
+		if floor.at.After(orphanFloorSeen) {
+			orphanFloorSeen = floor.at
+		}
+		if floor.clamped && !orphanFloorLogged {
+			orphanFloorLogged = true
+			s.logOrphanScanFloor(in, orphanIn, floor)
 		}
 		batchBegan := time.Now()
 		batchCtx, cancel := context.WithTimeout(ctx, recoverLedgerBatchBudget)
@@ -338,24 +346,165 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 // to delete is not read as an orphan.
 const recoverOrphanRetentionMargin = 24 * time.Hour
 
+// orphanScanFloor is the lower bound orphanScanInput applied to one orphan
+// batch: at is the floor (zero when retention is unknown), source names what
+// set it, and clamped reports whether it raised the window start.
+type orphanScanFloor struct {
+	at      time.Time
+	source  string
+	clamped bool
+}
+
+const (
+	orphanFloorSourceRetention     = "retention"
+	orphanFloorSourceOldestLog     = "request_log_oldest"
+	orphanFloorSourcePreviousBatch = "previous_batch"
+)
+
 // orphanScanInput bounds the orphan phase to credits whose request_log rows
 // still exist (SPEC-005 §2.1b, as the admin reconcile does). A failed run is
 // resumed with the window it started with; once that window reaches past
 // storage.request_log_retention_days, a credit there has lost its
 // request_log rows to retention, not to a missing request, and must not be
 // quarantined as missing_request_log. Unknown retention (zero) leaves the
-// window as it is. It reports whether it raised the window start.
-func (s *Store) orphanScanInput(in RecoverInput, now time.Time) (RecoverInput, bool) {
+// window as it is.
+//
+// The floor is also never before the oldest request_log row actually
+// present: a credit older than every surviving request_log row cannot have
+// one, so it is not read as an orphan. This covers raising
+// request_log_retention_days, which moves the retention floor back across
+// rows the shorter retention already pruned. The pruner (and the wholesale
+// fold, with the same cutoff) deletes oldest-first, so after a raise nothing
+// near the oldest row is still being deleted. The bound holds only while no
+// row older than the last prune cutoff survives. Stragglers lower the
+// minimum: an account request whose attempts straddle the cutoff (the fold
+// keeps the whole request while any row is young, the pruner still deletes
+// the account-less rows around it) and restored rows. The floor then falls
+// back toward the retention floor, never below it, so a raise can still
+// expose credits a few seconds before the old cutoff; origin/main exposed
+// the whole gap. An empty
+// request_log carries no such mark and leaves the retention floor alone.
+// prev is the floor an earlier batch of the same run applied: the floor
+// never moves back within a run, even if an older request_log row appears
+// later.
+func (s *Store) orphanScanInput(ctx context.Context, in RecoverInput, now, prev time.Time) (RecoverInput, orphanScanFloor, error) {
 	keep := time.Duration(s.requestLogRetention.Load())
 	if keep <= recoverOrphanRetentionMargin {
-		return in, false
+		return in, orphanScanFloor{}, nil
 	}
-	floor := now.Add(-keep + recoverOrphanRetentionMargin)
-	if !in.ScanFrom.Before(floor) {
-		return in, false
+	floor := orphanScanFloor{at: now.Add(-keep + recoverOrphanRetentionMargin), source: orphanFloorSourceRetention}
+	oldest, ok, err := s.oldestRequestLogTS(ctx)
+	if err != nil {
+		return in, orphanScanFloor{}, err
 	}
-	in.ScanFrom = floor
-	return in, true
+	if ok {
+		if oldest.After(floor.at) {
+			floor.at, floor.source = oldest, orphanFloorSourceOldestLog
+		}
+	}
+	if prev.After(floor.at) {
+		floor.at, floor.source = prev, orphanFloorSourcePreviousBatch
+	}
+	if !in.ScanFrom.Before(floor.at) {
+		return in, floor, nil
+	}
+	in.ScanFrom = floor.at
+	floor.clamped = true
+	return in, floor, nil
+}
+
+// recoverOrphanOldestLogProbes bounds how many malformed ts_utc values
+// oldestRequestLogTS steps over before it gives up on the oldest-row floor.
+const recoverOrphanOldestLogProbes = 8
+
+// oldestRequestLogTS returns the ts_utc of the oldest request_log row, read
+// as an index min-seek on idx_request_log_ts_utc. A value that does not parse
+// as written (legacy or corrupt rows, which sort lexically; surrounding
+// whitespace counts as corrupt, since it would sort first yet parse to any
+// time) is stepped over, up to recoverOrphanOldestLogProbes values; ok is
+// false when the table is empty or no parseable value was found, and the
+// caller then keeps the retention floor alone, as before this bound existed.
+// request_log writes fixed-width UTC text, which sorts in time order; a
+// legacy value that sorts out of order can only raise the floor.
+func (s *Store) oldestRequestLogTS(ctx context.Context) (time.Time, bool, error) {
+	var raw sql.NullString
+	if err := s.reader().QueryRowContext(ctx, oldestRequestLogTSSQL).Scan(&raw); err != nil {
+		return time.Time{}, false, err
+	}
+	for probe := 0; raw.Valid; probe++ {
+		if probe == recoverOrphanOldestLogProbes {
+			warnOrphanFloorProbesExhausted()
+			break
+		}
+		if ts, err := time.Parse(time.RFC3339Nano, raw.String); err == nil {
+			return ts.UTC(), true, nil
+		}
+		prev := raw.String
+		raw = sql.NullString{}
+		if err := s.reader().QueryRowContext(ctx, oldestRequestLogTSAfterSQL, prev).Scan(&raw); err != nil {
+			return time.Time{}, false, err
+		}
+	}
+	return time.Time{}, false, nil
+}
+
+// orphanFloorProbeWarnEvery rate-limits the probe-exhaustion Warn: the floor
+// is taken once per orphan batch, and the same malformed rows would
+// otherwise warn on every batch of a run.
+const orphanFloorProbeWarnEvery = time.Hour
+
+var orphanFloorProbeWarnedAt atomic.Int64
+
+func warnOrphanFloorProbesExhausted() {
+	now := time.Now().UnixNano()
+	last := orphanFloorProbeWarnedAt.Load()
+	if last != 0 && now-last < int64(orphanFloorProbeWarnEvery) {
+		return
+	}
+	if !orphanFloorProbeWarnedAt.CompareAndSwap(last, now) {
+		return
+	}
+	slog.Warn("ledger recovery orphan floor: oldest request_log timestamps do not parse; keeping the retention floor",
+		"probes", recoverOrphanOldestLogProbes)
+}
+
+const (
+	oldestRequestLogTSSQL      = `SELECT MIN(ts_utc) FROM request_log`
+	oldestRequestLogTSAfterSQL = `SELECT MIN(ts_utc) FROM request_log WHERE ts_utc > ?`
+)
+
+// recoverOrphanFloorLogSlack is how far past recovery_grace_seconds the
+// orphan floor may raise a window start and still log at Info: the nightly
+// window ends recovery_grace_seconds before the run starts, so with
+// request_log_retention_days = nightly window + 1 day every nightly run is
+// raised by about that much, plus the seconds between computing the window
+// and the first batch.
+const recoverOrphanFloorLogSlack = 15 * time.Minute
+
+// logOrphanScanFloor reports that the orphan floor raised the window start.
+// A raise within recovery_grace_seconds plus recoverOrphanFloorLogSlack is
+// the expected nightly shape and logs at Info; a larger one (a resumed old
+// window, a raised retention) stays a Warn.
+func (s *Store) logOrphanScanFloor(in, orphanIn RecoverInput, floor orphanScanFloor) {
+	shift := orphanIn.ScanFrom.Sub(in.ScanFrom)
+	grace := time.Duration(s.SettlementConfig(SettlementConfig{}).RecoveryGraceSeconds) * time.Second
+	level := orphanScanFloorLogLevel(shift, grace)
+	slog.Log(context.Background(), level, "ledger recovery orphan scan starts inside the request_log window",
+		"source", in.Source,
+		"window_start", sqliteTimeText(in.ScanFrom),
+		"orphan_scan_start", sqliteTimeText(orphanIn.ScanFrom),
+		"floor_source", floor.source,
+		"shift_seconds", int64(shift/time.Second))
+}
+
+func orphanScanFloorLogLevel(shift, grace time.Duration) slog.Level {
+	if grace < 0 {
+		grace = 0
+	}
+	if shift <= grace+recoverOrphanFloorLogSlack {
+		return slog.LevelInfo
+	}
+	return slog.LevelWarn
 }
 
 // recoveryBudgetLow reports whether the caller's deadline leaves less than
@@ -878,19 +1027,43 @@ func lookupRecoveryProviderIdentityQueryer(ctx context.Context, q snapshotQuerye
 
 func resolveRecoverySnapshotQueryer(ctx context.Context, q snapshotQueryer, row recoveryRequestRow, ts time.Time, identityConfigSnapshotID sql.NullInt64) (int64, RewardsConfig, int64, int64, bool, error) {
 	defer observeRecoveryLookup("ledger_recovery_lookup_config_snapshot", time.Now())
+	// Use the caller's queryer — at MaxOpenConns(1), calling s.snapshotAt
+	// (which uses s.db) while a tx pins the only connection would deadlock.
+	// Issue #21 / ARCH-3.
+	return resolveRecoverySnapshotFrom(ctx, queryerRecoverySnapshots{q: q}, row, ts, identityConfigSnapshotID)
+}
+
+// recoverySnapshotSource reads ledger_config_snapshots for
+// resolveRecoverySnapshotFrom: directly per call (queryerRecoverySnapshots,
+// the write path) or through the prefilter's per-batch cache.
+type recoverySnapshotSource interface {
+	snapshotByID(ctx context.Context, id int64) (RewardsConfig, int64, int64, error)
+	snapshotAt(ctx context.Context, ts time.Time) (int64, RewardsConfig, int64, int64, error)
+}
+
+type queryerRecoverySnapshots struct{ q snapshotQueryer }
+
+func (s queryerRecoverySnapshots) snapshotByID(ctx context.Context, id int64) (RewardsConfig, int64, int64, error) {
+	return snapshotByIDQueryer(ctx, s.q, id)
+}
+
+func (s queryerRecoverySnapshots) snapshotAt(ctx context.Context, ts time.Time) (int64, RewardsConfig, int64, int64, error) {
+	return snapshotAtQueryer(ctx, s.q, ts)
+}
+
+// resolveRecoverySnapshotFrom is the one snapshot-selection rule of the
+// prefilter and the write path.
+func resolveRecoverySnapshotFrom(ctx context.Context, src recoverySnapshotSource, row recoveryRequestRow, ts time.Time, identityConfigSnapshotID sql.NullInt64) (int64, RewardsConfig, int64, int64, bool, error) {
 	cacheProvenanceRequired := row.cached.Valid && row.cached.Int64 > 0 && row.attemptN == 0
 	if identityConfigSnapshotID.Valid {
 		snapshotID := identityConfigSnapshotID.Int64
-		rewards, multiplier, share, err := snapshotByIDQueryer(ctx, q, snapshotID)
+		rewards, multiplier, share, err := src.snapshotByID(ctx, snapshotID)
 		return snapshotID, rewards, multiplier, share, cacheProvenanceRequired, err
 	}
 	if cacheProvenanceRequired {
 		return 0, RewardsConfig{}, 0, 0, true, ErrNoSnapshot
 	}
-	// Use the caller's queryer — at MaxOpenConns(1), calling s.snapshotAt
-	// (which uses s.db) while a tx pins the only connection would deadlock.
-	// Issue #21 / ARCH-3.
-	snapshotID, rewards, multiplier, share, err := snapshotAtQueryer(ctx, q, ts)
+	snapshotID, rewards, multiplier, share, err := src.snapshotAt(ctx, ts)
 	return snapshotID, rewards, multiplier, share, false, err
 }
 
@@ -961,6 +1134,13 @@ func buildRecoveryHotPathInput(row recoveryRequestRow, ts time.Time, providerID 
 // identities, mismatches, and settled mismatch errors are always routed
 // through dirtyIDs so the write path preserves exact quarantine/error
 // semantics and TOCTOU safety.
+//
+// The per-row reads (provider identity, config snapshot, settlement route
+// snapshot, existing credit and its evidence) are loaded for the whole batch
+// up front (loadRecoveryPrefilterLookups) in the same read-only transaction,
+// so a batch costs a fixed number of indexed queries instead of several per
+// row. Anything the batch load cannot answer exactly routes the row to
+// dirtyIDs.
 func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput, ids []int64) (recoveryStats, []int64, error) {
 	if len(ids) == 0 {
 		return recoveryStats{}, nil, nil
@@ -970,7 +1150,17 @@ func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput
 		return recoveryStats{}, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	rows, err := queryRecoveryRequestRows(ctx, tx, ids)
+	return s.prefilterLedgerRequestRows(ctx, tx, in, ids)
+}
+
+// prefilterLedgerRequestRows is prefilterLedgerRequestBatch inside the
+// caller's read-only transaction q.
+func (s *Store) prefilterLedgerRequestRows(ctx context.Context, q settlementReceiptCreditSyncDB, in RecoverInput, ids []int64) (recoveryStats, []int64, error) {
+	rows, err := queryRecoveryRequestRows(ctx, q, ids)
+	if err != nil {
+		return recoveryStats{}, nil, err
+	}
+	lookups, err := loadRecoveryPrefilterLookups(ctx, q, rows)
 	if err != nil {
 		return recoveryStats{}, nil, err
 	}
@@ -978,11 +1168,11 @@ func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput
 	var dirtyIDs []int64
 	for _, row := range rows {
 		quarantineNoop := func() (bool, error) {
-			mutable, err := hasMutableLedgerRowForRequestAttemptQueryer(ctx, tx, row.requestID, row.attemptN, row.assignedID)
+			mutable, err := hasMutableLedgerRowForRequestAttemptQueryer(ctx, q, row.requestID, row.attemptN, row.assignedID)
 			if err != nil || mutable {
 				return false, err
 			}
-			exists, err := ledgerRowExistsForRequestAttemptQueryer(ctx, tx, row.requestID, row.attemptN, row.assignedID)
+			exists, err := ledgerRowExistsForRequestAttemptQueryer(ctx, q, row.requestID, row.attemptN, row.assignedID)
 			if err != nil {
 				return false, err
 			}
@@ -1013,16 +1203,14 @@ func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput
 			stats.scanned++
 			continue
 		}
-		providerID, identityConfigSnapshotID, providerReportedPrompt, _, err := lookupRecoveryProviderIdentityQueryer(ctx, tx, row)
-		if err != nil {
-			if !errors.Is(err, sql.ErrNoRows) {
-				return recoveryStats{}, nil, err
-			}
+		identity, found := lookups.identity(row)
+		if !found {
 			// Preserve existing insertQuarantineTx + quarantined++ semantics on
 			// missing provider identity by deferring to the write path.
 			dirtyIDs = append(dirtyIDs, row.rlID)
 			continue
 		}
+		providerID, identityConfigSnapshotID, providerReportedPrompt := identity.providerID, identity.configSnapshotID, identity.reportedPrompt
 		if row.cacheQuarantineReason.Valid && row.cacheQuarantineReason.String != "" {
 			noop, qErr := quarantineNoop()
 			if qErr != nil {
@@ -1035,7 +1223,7 @@ func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput
 			stats.scanned++
 			continue
 		}
-		snapshotID, rewards, multiplier, share, _, err := resolveRecoverySnapshotQueryer(ctx, tx, row, ts, identityConfigSnapshotID)
+		snapshotID, rewards, multiplier, share, _, err := resolveRecoverySnapshotFrom(ctx, lookups.snapshots, row, ts, identityConfigSnapshotID)
 		if err != nil {
 			if !errors.Is(err, ErrNoSnapshot) {
 				return recoveryStats{}, nil, err
@@ -1051,19 +1239,20 @@ func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput
 			stats.scanned++
 			continue
 		}
-		settlementHash, settlementMode, settlementVersion, err := recoveredSettlementPolicyTx(ctx, tx, row.requestID, row.attemptN, providerID, row.accountID.String)
-		if err != nil {
-			return recoveryStats{}, nil, err
-		}
 		attemptID := SettlementReceiptIdentity{
 			AccountScope: AccountScopeForSettlement(row.accountID.String),
 			RequestID:    row.requestID,
 			AttemptN:     int64(row.attemptN),
 			ProviderID:   providerID,
 		}
+		settlementHash, settlementMode, settlementVersion, resolved := lookups.settlementPolicy(attemptID, row.accountID.String)
+		if !resolved {
+			dirtyIDs = append(dirtyIDs, row.rlID)
+			continue
+		}
 		rateEntry := RateFor(rewards.RateCard, row.model)
 		isPool := false
-		if poolRoute, _, isPoolRoute := recoveredPoolManifestRouteQueryer(ctx, tx, attemptID); isPoolRoute || poolmanifest.IsPoolModelID(row.model) {
+		if poolRoute, _, isPoolRoute := lookups.poolManifestRoute(ctx, q, attemptID); isPoolRoute || poolmanifest.IsPoolModelID(row.model) {
 			isPool = true
 			rateEntry = RateCardEntry{}
 			if isPoolRoute {
@@ -1074,7 +1263,11 @@ func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput
 		input, result := buildRecoveryHotPathInput(row, ts, providerID, providerReportedPrompt, snapshotID, rewards, rateEntry, multiplier, share, settlementHash, settlementMode, settlementVersion)
 		input.PoolManifestRoute = isPool
 		input.LongContextPrefillTiers = s.LongContextPrefillTiers()
-		_, actualGross, expectedGross, exists, mismatch, settledMismatchErr, err := inspectExistingCreditQueryer(ctx, tx, input, result)
+		_, actualGross, expectedGross, exists, mismatch, settledMismatchErr, err := lookups.inspectExistingCredit(ctx, input, result)
+		if errors.Is(err, errRecoveryPrefilterUnresolved) {
+			dirtyIDs = append(dirtyIDs, row.rlID)
+			continue
+		}
 		if err != nil {
 			return recoveryStats{}, nil, err
 		}
@@ -1765,13 +1958,21 @@ SELECT account_scope, route_snapshot_mode, route_snapshot_policy_version
    AND request_id = ? AND attempt_n = ? AND provider_id = ?
  ORDER BY id DESC
  LIMIT 1`, AccountScopeForSettlement(accountID), requestID, attemptN, providerID).Scan(&accountScope, &mode, &version)
-	if err == nil {
-		return SettlementAccountScopeHash(accountScope), settlementPolicyModeOrLegacy(mode), version, nil
-	}
-	if err != sql.ErrNoRows {
+	if err != nil && err != sql.ErrNoRows {
 		return "", "", "", err
 	}
-	return SettlementAccountScopeHashForAccountID(accountID), "legacy", "", nil
+	hash, policyMode, policyVersion := settlementPolicyFromRoute(err == nil, accountScope, mode, version, accountID)
+	return hash, policyMode, policyVersion, nil
+}
+
+// settlementPolicyFromRoute maps an attempt's settlement route snapshot
+// columns (found false: it has none) to its settlement policy, for
+// recoveredSettlementPolicyTx and the prefilter's batch.
+func settlementPolicyFromRoute(found bool, accountScope, mode, version, accountID string) (string, string, string) {
+	if found {
+		return SettlementAccountScopeHash(accountScope), settlementPolicyModeOrLegacy(mode), version
+	}
+	return SettlementAccountScopeHashForAccountID(accountID), "legacy", ""
 }
 
 func (s *Store) StartNightlyReconcile(ctx context.Context, cfg SettlementConfig) {
@@ -1855,14 +2056,57 @@ UPDATE ledger_request_credits
 	return gross, expectedGross, exists, mismatch, nil
 }
 
+// existingCreditRow is the ledger_request_credits row an existing-credit
+// inspection compares against; scanDest lists its columns in the order the
+// existing-credit SELECTs return them.
+type existingCreditRow struct {
+	id, gross, providerCredits int64
+	usageSource                string
+	cached, estimated          sql.NullInt64
+	promptRate, completionRate int64
+	multiplier, share          int64
+	faultFlag                  string
+	quarantined, settled       int
+	settlementID               sql.NullInt64
+	policyMode                 string
+	memberApplied              int
+	rowCacheRate               sql.NullInt64
+	prefillMultPPM             int64
+}
+
+func (r *existingCreditRow) scanDest() []any {
+	return []any{&r.id, &r.gross, &r.providerCredits, &r.usageSource, &r.cached, &r.estimated, &r.promptRate, &r.completionRate, &r.multiplier, &r.share, &r.faultFlag, &r.quarantined, &r.settled, &r.settlementID, &r.policyMode, &r.memberApplied, &r.rowCacheRate, &r.prefillMultPPM}
+}
+
+// existingCreditEvidence answers the further reads an existing-credit
+// inspection makes about one credit: directly per call
+// (queryerCreditEvidence, the write path) or from the prefilter's batch.
+type existingCreditEvidence interface {
+	operatorCredits(ctx context.Context, requestCreditID int64) (sql.NullInt64, int64, error)
+	receiptUsage(ctx context.Context, requestCreditID int64) (string, bool, error)
+	evidenceArchived(ctx context.Context, requestCreditID int64) (bool, error)
+}
+
+type queryerCreditEvidence struct{ q snapshotQueryer }
+
+func (e queryerCreditEvidence) operatorCredits(ctx context.Context, requestCreditID int64) (sql.NullInt64, int64, error) {
+	var operatorCredits sql.NullInt64
+	var operatorRows int64
+	err := e.q.QueryRowContext(ctx, `SELECT COALESCE(SUM(operator_credits), 0), COUNT(*) FROM ledger_operator_credits WHERE request_credit_id = ?`, requestCreditID).Scan(&operatorCredits, &operatorRows)
+	return operatorCredits, operatorRows, err
+}
+
+func (e queryerCreditEvidence) receiptUsage(ctx context.Context, requestCreditID int64) (string, bool, error) {
+	return queryVerifiedReceiptUsage(ctx, e.q, requestCreditID)
+}
+
+func (e queryerCreditEvidence) evidenceArchived(ctx context.Context, requestCreditID int64) (bool, error) {
+	return creditEvidenceArchivedTx(ctx, e.q, requestCreditID)
+}
+
 func inspectExistingCreditQueryer(ctx context.Context, q snapshotQueryer, input HotPathInput, expected BilledRow) (int64, int64, int64, bool, bool, error, error) {
 	defer observeRecoveryLookup("ledger_recovery_lookup_existing_credit", time.Now())
-	var id, gross, providerCredits, promptRate, completionRate, multiplier, share int64
-	var usageSource, faultFlag, policyMode string
-	var cached, estimated sql.NullInt64
-	var quarantined, settled, memberApplied int
-	var settlementID, rowCacheRate sql.NullInt64
-	var prefillMultPPM int64
+	var row existingCreditRow
 	err := q.QueryRowContext(ctx, `
 SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, estimated_completion_tokens,
        prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
@@ -1873,13 +2117,25 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
        COALESCE(prefill_multiplier_ppm, 1000000)
   FROM ledger_request_credits
  WHERE request_id = ? AND attempt_n = ? AND provider_id = ?
- LIMIT 1`, input.RequestID, input.AttemptN, input.ProviderID).Scan(&id, &gross, &providerCredits, &usageSource, &cached, &estimated, &promptRate, &completionRate, &multiplier, &share, &faultFlag, &quarantined, &settled, &settlementID, &policyMode, &memberApplied, &rowCacheRate, &prefillMultPPM)
+ LIMIT 1`, input.RequestID, input.AttemptN, input.ProviderID).Scan(row.scanDest()...)
 	if err == sql.ErrNoRows {
 		return 0, 0, 0, false, false, nil, nil
 	}
 	if err != nil {
 		return 0, 0, 0, false, false, nil, err
 	}
+	return inspectExistingCreditRow(ctx, queryerCreditEvidence{q: q}, row, input, expected)
+}
+
+// inspectExistingCreditRow is the one existing-credit comparison of the
+// prefilter and the write path, given the credit row and its evidence.
+func inspectExistingCreditRow(ctx context.Context, ev existingCreditEvidence, row existingCreditRow, input HotPathInput, expected BilledRow) (int64, int64, int64, bool, bool, error, error) {
+	id, gross, providerCredits, promptRate, completionRate, multiplier, share := row.id, row.gross, row.providerCredits, row.promptRate, row.completionRate, row.multiplier, row.share
+	usageSource, faultFlag, policyMode := row.usageSource, row.faultFlag, row.policyMode
+	cached, estimated := row.cached, row.estimated
+	quarantined, settled, memberApplied := row.quarantined, row.settled, row.memberApplied
+	settlementID, rowCacheRate := row.settlementID, row.rowCacheRate
+	prefillMultPPM := row.prefillMultPPM
 	if quarantined == 1 {
 		return id, 0, 0, true, false, nil, nil
 	}
@@ -1922,18 +2178,21 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 			expected = rowRecomputed
 		}
 	}
-	var operatorCredits sql.NullInt64
-	var operatorRows int64
-	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(operator_credits), 0), COUNT(*) FROM ledger_operator_credits WHERE request_credit_id = ?`, id).Scan(&operatorCredits, &operatorRows); err != nil {
+	operatorCredits, operatorRows, err := ev.operatorCredits(ctx, id)
+	if err != nil {
 		return id, 0, 0, true, false, nil, err
 	}
 	contractMismatch := memberContractMismatch(input, isMemberRow, usesCachedDiscount, promptRate, completionRate, multiplier, share, prefillMultPPM, rowCacheRate)
-	receiptExpected, hasVerifiedReceipt, err := verifiedReceiptExpectedCreditQueryer(ctx, q, id, input, cached, estimated, promptRate, completionRate, multiplier, share, faultFlag, receiptMemberRate)
+	usageJSON, hasUsage, err := ev.receiptUsage(ctx, id)
+	if err != nil {
+		return id, 0, 0, true, false, nil, err
+	}
+	receiptExpected, hasVerifiedReceipt, err := verifiedReceiptExpectedFromUsage(usageJSON, hasUsage, input, cached, estimated, promptRate, completionRate, multiplier, share, faultFlag, receiptMemberRate)
 	if err != nil {
 		return id, 0, 0, true, false, nil, err
 	}
 	if !hasVerifiedReceipt && (settled == 1 || settlementID.Valid || policyMode == RouteSnapshotModeEnforce) {
-		archived, err := creditEvidenceArchivedTx(ctx, q, id)
+		archived, err := ev.evidenceArchived(ctx, id)
 		if err != nil {
 			return id, 0, 0, true, false, nil, err
 		}
@@ -2052,6 +2311,16 @@ func verifiedReceiptExpectedCreditTx(ctx context.Context, tx *sql.Tx, requestCre
 // sync (and a SPEC-005 §7.5b ceiling restatement) keeps it only when it
 // clamped or the row is a zero-credit breaker fault, so re-pricing against it reproduces the stored credit.
 func verifiedReceiptExpectedCreditQueryer(ctx context.Context, q snapshotQueryer, requestCreditID int64, input HotPathInput, cached, ceiling sql.NullInt64, promptRate, completionRate, multiplier, share int64, faultFlag string, memberRate *RateCardEntry) (BilledRow, bool, error) {
+	usageJSON, ok, err := queryVerifiedReceiptUsage(ctx, q, requestCreditID)
+	if err != nil {
+		return BilledRow{}, false, err
+	}
+	return verifiedReceiptExpectedFromUsage(usageJSON, ok, input, cached, ceiling, promptRate, completionRate, multiplier, share, faultFlag, memberRate)
+}
+
+// queryVerifiedReceiptUsage reads the receipt-bound usage of one credit; ok
+// is false when the credit has none.
+func queryVerifiedReceiptUsage(ctx context.Context, q snapshotQueryer, requestCreditID int64) (string, bool, error) {
 	var usageJSON string
 	err := q.QueryRowContext(ctx, `
 SELECT sao.usage_canonical_json
@@ -2085,9 +2354,19 @@ SELECT sao.usage_canonical_json
  LIMIT 1`, requestCreditID).Scan(&usageJSON)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return BilledRow{}, false, nil
+			return "", false, nil
 		}
-		return BilledRow{}, false, err
+		return "", false, err
+	}
+	return usageJSON, true, nil
+}
+
+// verifiedReceiptExpectedFromUsage prices the receipt-bound usage usageJSON
+// (ok false: the credit has none) as verifiedReceiptExpectedCreditQueryer
+// documents.
+func verifiedReceiptExpectedFromUsage(usageJSON string, ok bool, input HotPathInput, cached, ceiling sql.NullInt64, promptRate, completionRate, multiplier, share int64, faultFlag string, memberRate *RateCardEntry) (BilledRow, bool, error) {
+	if !ok {
+		return BilledRow{}, false, nil
 	}
 	var usage settlementUsageV04
 	if err := json.Unmarshal([]byte(usageJSON), &usage); err != nil {

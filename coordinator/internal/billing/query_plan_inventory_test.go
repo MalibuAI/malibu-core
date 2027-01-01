@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -164,8 +165,8 @@ UPDATE ledger_request_credits
        updated_at_utc = ?` + orphanCandidatePredicateSQL(planPlaceholders(recoverLedgerBatchRows)),
 			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
 		// The recovery request phase (recovery_phase=request) runs these
-		// per request_log row of a batch, in the read-only prefilter and
-		// again in the write transaction for dirty rows.
+		// per request_log row in the write transaction for dirty rows; the
+		// read-only prefilter runs the batched forms below once per batch.
 		{name: "recovery request rows", class: "periodic", src: "recovery.go",
 			srcText:   "`\nSELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_assigned_id,\n       rl.prompt_tokens, rl.cached_prompt_tokens, rl.completion_tokens, rl.estimated_completion_tokens,\n       rl.status, rl.stream, rl.error_code, rl.cache_quarantine_reason,\n       rl.retried, rl.requested_privacy_mode, rl.effective_privacy_outcome,\n       rl.positive_verification_excluded, rl.rewards_excluded,\n       -- SPEC-002 v1.5.2 / SPEC-005 v0.3.3 (issue #168): prefer\n       -- persisted rl.attempt_n when non-NULL; fall back to the\n       -- v0.3.1 id-ASC derivation for legacy NULL rows during the\n       -- rollout window. Both paths compute identical ordinals.\n       `+requestLogAttemptOrdinalSQL(\"rl\")+` AS attempt_n\n  FROM request_log rl\n\t WHERE rl.id IN (`+clause+`)\n\t   AND rl.provider_assigned_id IS NOT NULL\n\t   AND rl.status != 503\n\t ORDER BY rl.ts_utc, rl.id`",
 			srcValues: map[string]string{"requestLogAttemptOrdinalSQL(\"rl\")": requestLogAttemptOrdinalSQL("rl"), "clause": planPlaceholders(recoverLedgerBatchRows)},
@@ -238,6 +239,31 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 		{name: "recovery existing credit evidence archived", class: "periodic", src: "recovery.go",
 			sql:  `SELECT (SELECT COUNT(*) FROM settlement_evidence_archived_credits WHERE request_credit_id = ?) + (SELECT COUNT(*) FROM settlement_evidence_archived_unpayable_credits WHERE request_credit_id = ?)`,
 			want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		// The read-only prefilter's batched forms of the reads above, one
+		// statement per batch (recovery_prefilter_batch.go). The VALUES-keyed
+		// reads may scan only their bound keys (the CTE k), never a table;
+		// TestRecoveryPrefilterBatchSQLMatchesSingleRowReads ties each to the
+		// single-row read it batches.
+		{name: "recovery prefilter identities", class: "periodic", src: "code", sql: recoveryPrefilterIdentitySQL(recoveryValuesRows(recoverLedgerBatchRows, 3)),
+			want: []string{"SEARCH lpis USING INDEX", "(request_id=? AND attempt_n=? AND provider_assigned_id=?)"}, allowScan: recoveryValuesScan},
+		{name: "recovery prefilter route snapshots", class: "periodic", src: "code", sql: recoveryPrefilterRouteSQL(recoveryValuesRows(recoverLedgerBatchRows, 4)),
+			want: []string{"SEARCH srs USING INDEX", "(account_scope=? AND request_id=? AND attempt_n=? AND provider_id=?)"}, allowScan: recoveryValuesScan},
+		{name: "recovery prefilter credits", class: "periodic", src: "code", sql: recoveryPrefilterCreditSQL(recoveryValuesRows(recoverLedgerBatchRows, 3)),
+			want: []string{"SEARCH lrc USING INDEX", "(request_id=? AND attempt_n=? AND provider_id=?)"}, allowScan: recoveryValuesScan},
+		{name: "recovery prefilter operator rows", class: "periodic", src: "code", sql: recoveryPrefilterOperatorSQL(planPlaceholders(recoverLedgerBatchRows)),
+			want: []string{"(request_credit_id=?)"}},
+		{name: "recovery prefilter receipt usage", class: "periodic", src: "code", sql: recoveryPrefilterReceiptSQL(planPlaceholders(recoverLedgerBatchRows)),
+			want: []string{"SEARCH lrc USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "recovery prefilter archive marks", class: "periodic", src: "code", sql: recoveryPrefilterArchivedSQL(planPlaceholders(recoverLedgerBatchRows)),
+			want: []string{"settlement_evidence_archived_credits USING INTEGER PRIMARY KEY (rowid=?)", "settlement_evidence_archived_unpayable_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "recovery prefilter snapshot at", class: "periodic", src: "code", sql: recoverySnapshotIDAtSQL,
+			want: []string{"idx_lcs_effective_at (effective_at_utc<?)"}},
+		// The orphan phase's floor: one min-seek per orphan batch, and a
+		// bounded step past malformed ts_utc values.
+		{name: "recovery orphan floor oldest request_log", class: "periodic", src: "code", sql: oldestRequestLogTSSQL,
+			want: []string{"SEARCH request_log USING COVERING INDEX"}},
+		{name: "recovery orphan floor next request_log", class: "periodic", src: "code", sql: oldestRequestLogTSAfterSQL,
+			want: []string{"SEARCH request_log USING COVERING INDEX", "(ts_utc>?)"}},
 		{name: "recovery ledger row exists", class: "periodic", src: "recovery.go",
 			srcText: "`\nSELECT EXISTS(\n    SELECT 1\n      FROM ledger_request_credits\n     WHERE `+requestAttemptMatchPredicateSQL+`\n)`",
 			want:    []string{"(request_id=? AND attempt_n=?)"}},
@@ -846,6 +872,11 @@ var planCoordinatorDynamicWriteAllow = map[string]string{
 	"unlimited_subscription.go: `UPDATE promo_redemptions SET status = ?, updated_at_utc = ? #ad41ff43":        "Stripe webhook; keyed by the invoice set of one payment intent",
 	"usage_source_migration.go: UPDATE sqlite_master SET sql = replace(sql, ?, ?) WHERE type #a129cd1f":        "one-time schema rewrite under writable_schema",
 }
+
+// recoveryValuesScan is what a VALUES-keyed recovery batch read may scan:
+// the batch's own bound keys (the CTE k and its constant rows), never a
+// table.
+var recoveryValuesScan = []string{"k", fmt.Sprint(recoverLedgerBatchRows)}
 
 // planCoordinatorWriteAllow lists UPDATE/DELETE statements that may scan,
 // keyed by planWriteKey (file, opening text and a hash of the statement).

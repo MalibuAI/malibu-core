@@ -810,6 +810,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/replication/fence", s.handleAdminReplicationFence)
 	mux.HandleFunc("/admin/replication/unfence", s.handleAdminReplicationUnfence)
 	mux.HandleFunc("/admin/replication/demote-reset", s.handleAdminReplicationDemoteReset)
+	mux.HandleFunc("/admin/replication/adopt-journal", s.handleAdminReplicationAdoptJournal)
 	mux.HandleFunc("/admin/capacity-signal", s.handleCapacitySignal)
 	mux.HandleFunc("/admin/signup-metrics", s.handleSignupMetrics)
 	mux.HandleFunc("/admin/signups/summary", s.handleSignupsSummary)
@@ -4013,6 +4014,19 @@ var gatewayPermanentCodes = map[string]bool{
 	"replication_journal_not_empty":    true,
 	"replication_generation_mismatch":  true,
 	"demote_reset_failed":              true,
+	// SPEC-006 v0.9.230 journal adoption.
+	"invalid_adopt_confirmation":     true,
+	"adopt_journal_failed":           true,
+	"journal_replication_off":        true,
+	"journal_adoption_running":       true,
+	"journal_adoption_done":          true,
+	"journal_mirror_absent":          true,
+	"journal_mirror_source_unknown":  true,
+	"journal_mirror_planned_promote": true,
+	"journal_mirror_source_mismatch": true,
+	"replication_peer_answers":       true,
+	"journal_mirror_not_adoptable":   true,
+	"journal_adoption_not_blocked":   true,
 }
 
 func gatewayRetryable(code string) bool {

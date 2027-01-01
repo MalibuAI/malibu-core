@@ -23,7 +23,8 @@ const (
 )
 
 // runJournalStatus is -journal-status <dir>. It never opens the journal for
-// writing and never takes the instance lock.
+// writing and never takes the instance lock. It also reports the journal
+// mirror beside dir: a mirror whose adoption has not finished fails too.
 func runJournalStatus(dir string, stdout, stderr io.Writer) int {
 	status, err := dbimport.ReadJournalStatus(dir)
 	if err != nil {
@@ -31,7 +32,19 @@ func runJournalStatus(dir string, stdout, stderr io.Writer) int {
 		return exitFailed
 	}
 	dbimport.PrintJournalStatus(stdout, status)
-	if !status.Clean() {
+	mirror, err := dbimport.ReadJournalMirrorStatus(dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "journal-status: mirror: %v\n", err)
+		return exitFailed
+	}
+	dbimport.PrintJournalMirrorStatus(stdout, mirror)
+	held, err := dbimport.ReadJournalHeldMirrorStatus(dir)
+	if err != nil {
+		fmt.Fprintf(stderr, "journal-status: held mirror: %v\n", err)
+		return exitFailed
+	}
+	dbimport.PrintJournalMirrorStatus(stdout, held)
+	if !status.Clean() || mirror.AdoptionPending() || held.AdoptionPending() {
 		return exitJournalPending
 	}
 	return exitOK

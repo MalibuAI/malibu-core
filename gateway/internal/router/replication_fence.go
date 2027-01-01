@@ -42,8 +42,12 @@ type ReplicationFenceHooks struct {
 	RetiredSellerFiles func() *[]string
 	// JournalAdoption reports the adoption of a replicated settlement
 	// journal after an unplanned promotion; a pending one counts in the
-	// journal counters (JournalStatus). It may be unset.
+	// journal counters (JournalStatus). AdoptJournal starts one on operator
+	// request; DiscardJournal archives a blocked mirror on operator request.
+	// Each may be unset.
 	JournalAdoption func() JournalAdoptionStatus
+	AdoptJournal    func(ctx context.Context, force bool) (JournalAdoptionStatus, error)
+	DiscardJournal  func(ctx context.Context) (JournalAdoptionStatus, error)
 
 	// The hooks below are set for an automatic role only.
 

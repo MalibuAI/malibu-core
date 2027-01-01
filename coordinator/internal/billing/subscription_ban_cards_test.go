@@ -92,6 +92,11 @@ func TestBannedCardListing(t *testing.T) {
 	must(err)
 	signals("released", 2)
 	check("released", "rsl_1", "rsl_1", 1, 1)
+	if active, err := store.ReleaseBannedCardClaim(ctx, "rsl_1", "fp_1"); err != nil || active {
+		t.Fatalf("release inactive claim: active=%v err=%v", active, err)
+	}
+	signals("released claim kept until removed", 2)
+	check("released claim still listed", "rsl_1", "rsl_1", 1, 1)
 	must(store.ForgetReleasedCard(ctx, "rsl_1", "fp_1"))
 	signals("off the list", 1)
 	check("off the list", "rsl_1", "rsl_1", 1, 0)

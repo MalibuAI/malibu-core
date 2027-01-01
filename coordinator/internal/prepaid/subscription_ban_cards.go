@@ -94,10 +94,14 @@ func (s *Service) syncBannedCards(ctx context.Context, ls renewalLockStore, list
 			}
 			stillActive, rErr := ls.ReleaseBannedCardClaim(ctx, listID, fp)
 			if rErr == nil && !stillActive {
-				// Best-effort cleanup in case the failed POST landed in Stripe.
+				// Best-effort cleanup in case the failed POST landed in Stripe;
+				// inactive rows keep listID until removal succeeds so later
+				// passes retry if this call fails.
 				rmCtx, rmCancel := context.WithTimeout(context.WithoutCancel(ctx), bannedCardCleanupTimeout)
 				if rmErr := s.stripeClient.RemoveRadarListItem(rmCtx, listID, fp); rmErr != nil {
 					s.cfg.Logger.Warn().Err(rmErr).Str("list_id", listID).Msg("banned card cleanup remove failed")
+				} else if fErr := ls.ForgetReleasedCard(ctx, listID, fp); fErr != nil && ctx.Err() == nil {
+					s.cfg.Logger.Warn().Err(fErr).Str("list_id", listID).Msg("banned card cleanup forget failed")
 				}
 				rmCancel()
 			}

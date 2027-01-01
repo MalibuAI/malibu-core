@@ -53,21 +53,19 @@ UPDATE subscription_ban_signals
 	return claimed, err
 }
 
-// ReleaseBannedCardClaim clears listID after a transient Stripe add failure so
-// the next pass retries it, dropping rows whose ban ended or while matching is
-// off. It reports whether any active ban row still tracks the card.
+// ReleaseBannedCardClaim clears listID after a transient Stripe add failure on
+// rows that are still active while matching is on, so the next pass retries
+// them. Rows whose ban ended (or while matching is off) keep listID so they
+// are not deleted before Stripe removal succeeds. It reports whether any active
+// ban row still tracks the card while matching is on.
 func (s *Store) ReleaseBannedCardClaim(ctx context.Context, listID, fingerprint string) (bool, error) {
 	var active bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if err := txExec(ctx, conn, "release banned card claim", `
+		if err := txExec(ctx, conn, "release active banned card claim", `
 UPDATE subscription_ban_signals SET radar_list_id = ''
- WHERE kind = 'card' AND value = ?1 AND radar_list_id = ?2`, fingerprint, listID); err != nil {
-			return err
-		}
-		if err := txExec(ctx, conn, "drop inactive released claim", `
-DELETE FROM subscription_ban_signals
- WHERE kind = 'card' AND value = ?1 AND radar_list_id = ''
-   AND (EXISTS (SELECT 1 FROM subscription_bans b WHERE b.id = subscription_ban_signals.ban_id AND b.released_at_utc <> '') OR NOT `+banMatchingOnSQL+`)`, fingerprint); err != nil {
+ WHERE kind = 'card' AND value = ?1 AND radar_list_id = ?2
+   AND EXISTS (SELECT 1 FROM subscription_bans b WHERE b.id = subscription_ban_signals.ban_id AND b.released_at_utc = '')
+   AND `+banMatchingOnSQL, fingerprint, listID); err != nil {
 			return err
 		}
 		var err error

@@ -1993,10 +1993,35 @@ func TestJournalMirrorPauseIdleWithExpiredContext(t *testing.T) {
 	h := newPromoteHarness(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := h.ctrl.pauseJournal(ctx); err != nil {
-		t.Fatalf("pause of an idle mirror: %v", err)
+	// Without the idle fast path a select picks at random: repeat.
+	for i := 0; i < 50; i++ {
+		if err := h.ctrl.pauseJournal(ctx); err != nil {
+			t.Fatalf("pause %d of an idle mirror: %v", i, err)
+		}
+		h.ctrl.resumeJournal()
 	}
-	h.ctrl.resumeJournal()
+}
+
+// A promote without a final sync right after a restart (no pass yet)
+// still drops an older planned-promote mark.
+func TestJournalMirrorClearMarkBeforeFirstPass(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	p.effect(journal.EffectSettle)
+	f := p.follower(mirror)
+	converge(t, f)
+	if err := f.MarkPlannedPromote(); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	f = p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	if err := f.ClearPlannedPromote(); err != nil {
+		t.Fatal(err)
+	}
+	if src, _, _ := replica.ReadJournalMirrorSource(mirror); src.Closed != "" || len(src.ClosedSegments) != 0 {
+		t.Fatalf("mark kept: %+v", src)
+	}
 }
 
 // A "closed" value other than the planned-promote one is no mark: the

@@ -422,7 +422,11 @@ func (f *JournalFollower) pass(ctx context.Context, full bool) (JournalPassResul
 		return res, err
 	}
 	if f.deleteBlocked {
-		// Nothing is written until the mirror is archived.
+		// Nothing is written until the mirror is archived. A promote's
+		// final pull keeps the frozen mirror whole.
+		if !full {
+			return res, errJournalRotateWait
+		}
 		if err := f.archiveAndRestartLocked("a pass-end deletion was blocked"); err != nil {
 			return res, err
 		}
@@ -1063,7 +1067,7 @@ func (f *JournalFollower) clearClosedLocked() error {
 func (f *JournalFollower) archiveAndRestartLocked(reason string) error {
 	id, gen := f.src.DatabaseID, f.src.LastGeneration
 	if err := f.rotateLocked(reason); err != nil {
-		if (errors.Is(err, errJournalRotateWait) || errors.Is(err, errJournalArchives)) && !f.deleteBlocked && f.opened && f.haveSrc {
+		if (errors.Is(err, errJournalRotateWait) || errors.Is(err, errJournalArchives)) && !f.src.DeleteBlocked && f.opened && f.haveSrc {
 			src := f.src
 			src.DeleteBlocked = true
 			if werr := writeFileAtomic(filepath.Join(f.Dir, JournalMirrorSourceFile), encodeJournalSource(src)); werr == nil {
@@ -1117,9 +1121,11 @@ func (f *JournalFollower) rotateLocked(reason string) error {
 	}
 	f.setStatus(func(st *JournalFollowerStatus) { st.Archives = n })
 	if n >= JournalMaxArchives {
+		if f.Status().LastError != "archive_limit" {
+			slog.Error("replication standby: journal mirror has too many archives; it writes nothing until an operator removes settled ones",
+				"archives", n, "reason", reason)
+		}
 		f.pullError("archive_limit")
-		slog.Error("replication standby: journal mirror has too many archives; it writes nothing until an operator removes settled ones",
-			"archives", n, "reason", reason)
 		return fmt.Errorf("%w (%d; %s)", errJournalArchives, n, reason)
 	}
 	base := f.Dir + "." + strconv.FormatInt(f.now().Unix(), 10)

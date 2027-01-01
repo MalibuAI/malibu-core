@@ -2268,6 +2268,7 @@ PROD_FORBIDDEN_ROUTE_STRINGS = (
     "/admin/replication/fence",
     "/admin/replication/unfence",
     "/admin/replication/demote-reset",
+    "/admin/replication/adopt-journal",
     "/admin/kill-switch",
 )
 

@@ -77,6 +77,9 @@ type SettlementJournalRecoverySummary struct {
 	// recovery loop runs the next pass early while a backlog drains.
 	OfflinePending int `json:"offline_pending"`
 	OfflineSettled int `json:"offline_settled"`
+	// Revalidate is how many sealed settle effects an adoption pass found to
+	// re-check (RecoverAdoptedSettlementJournal), before the pass ran.
+	Revalidate int `json:"revalidate,omitempty"`
 }
 
 // RecoverSettlementJournal re-drives unsealed settlement effects.
@@ -108,7 +111,7 @@ func (s *Server) RecoverPeerSettlementJournal(ctx context.Context, peer Settleme
 	if peer == nil {
 		return SettlementJournalRecoverySummary{}, fmt.Errorf("peer settlement journal must be set")
 	}
-	return s.recoverSettlementJournalIn(ctx, peer, limit, true, true, false)
+	return s.recoverSettlementJournalIn(ctx, peer, limit, true, true, false, nil)
 }
 
 // RecoverSettlementJournalFenced runs a settlement journal recovery pass while
@@ -120,14 +123,17 @@ func (s *Server) RecoverSettlementJournalFenced(ctx context.Context, limit int) 
 	if s.journal == nil {
 		return SettlementJournalRecoverySummary{}, nil
 	}
-	return s.recoverSettlementJournalIn(ctx, s.journal, limit, false, false, true)
+	return s.recoverSettlementJournalIn(ctx, s.journal, limit, false, false, true, nil)
 }
 
 func (s *Server) recoverSettlementJournal(ctx context.Context, limit int, startup bool) (SettlementJournalRecoverySummary, error) {
-	return s.recoverSettlementJournalIn(ctx, s.journal, limit, startup, false, false)
+	return s.recoverSettlementJournalIn(ctx, s.journal, limit, startup, false, false, nil)
 }
 
-func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJournal, limit int, startup, peer, fenced bool) (SettlementJournalRecoverySummary, error) {
+// recoverSettlementJournalIn runs one pass over j. adopt is set only for an
+// adoption pass (settlement_journal_adopt.go): peer semantics, with the grace
+// windows kept and sealed settle effects re-checked.
+func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJournal, limit int, startup, peer, fenced bool, adopt *journal.ScanOptions) (SettlementJournalRecoverySummary, error) {
 	if !peer {
 		s.journalRecoveryMu.Lock()
 		defer s.journalRecoveryMu.Unlock()
@@ -153,14 +159,19 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		}
 	}
 	start := time.Now()
-	scan, err := j.Scan()
+	if adopt != nil {
+		// A pass re-drives at most limit of them: decode no more.
+		adopt.RevalidateLimit = limit
+	}
+	scan, err := scanForRecovery(j, adopt)
 	timed(stepJournalScan, start)
 	if err != nil {
 		return SettlementJournalRecoverySummary{}, err
 	}
 	summary := SettlementJournalRecoverySummary{
-		Malformed: scan.Malformed,
-		Unsealed:  len(scan.Unsealed),
+		Malformed:  scan.Malformed,
+		Unsealed:   len(scan.Unsealed),
+		Revalidate: scan.RevalidateTotal,
 	}
 	j.SetPending(int64(len(scan.Unsealed)), int64(scan.Quarantined))
 
@@ -216,7 +227,11 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 				continue
 			}
 			if !startup {
-				if s.isRoutedHoldInFlight(rec.RoutedHoldID) || (!fenced && routedGrace > 0 && now.Sub(rec.WrittenAt()) < routedGrace) {
+				dispatchGrace := routedGrace
+				if adopt != nil {
+					dispatchGrace = adoptedDispatchGrace(rec, routedGrace)
+				}
+				if s.isRoutedHoldInFlight(rec.RoutedHoldID) || (!fenced && dispatchGrace > 0 && now.Sub(rec.WrittenAt()) < dispatchGrace) {
 					summary.Skipped++
 					continue
 				}
@@ -246,6 +261,11 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 				summary.Skipped++
 				continue
 			}
+			if adopt != nil && rec.Effect == journal.EffectMediaAdmit && now.Sub(rec.WrittenAt()) < adoptedMediaAdmitGrace {
+				// The job may still run on the gateway that wrote it.
+				summary.Skipped++
+				continue
+			}
 		} else if !peer && !fenced && grace > 0 && now.Sub(rec.WrittenAt()) < grace {
 			// A dead peer's journal has no live request goroutine to race
 			// (its owner's lock is held by the caller), so peer passes
@@ -257,6 +277,17 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		result, err := s.redriveSettlementEffect(ctx, j, rec)
 		s.tallyRecovery(j, &summary, rec, result, err)
 	}
+	for _, rec := range scan.Revalidate {
+		if summary.Scanned >= limit || ctx.Err() != nil {
+			break
+		}
+		// Sealed on the gateway that wrote it, maybe after this database
+		// copy was taken: the same idempotent ladder, whose seal lands in
+		// an adopter segment.
+		summary.Scanned++
+		result, err := s.redriveSettlementEffect(ctx, j, rec)
+		s.tallyRecovery(j, &summary, rec, result, err)
+	}
 	offlineGrace := routedGrace
 	if fenced {
 		offlineGrace = 0
@@ -264,8 +295,10 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	s.redriveRoutedOfflineAdmits(ctx, j, scan.Unsealed, offlinePaired, inFlight, startup, peer, now, offlineGrace, &summary)
 	if peer {
 		// Wallet-session recovery is process-wide (database rows, not journal
-		// records) and already runs on this process's own pass.
-		if retention := time.Duration(s.cfg.Settlement.JournalRetentionHours) * time.Hour; retention > 0 {
+		// records) and already runs on this process's own pass. An adopted
+		// journal is not pruned: it is renamed whole once it is settled, and
+		// a prune would carry seals into an adopter segment.
+		if retention := time.Duration(s.cfg.Settlement.JournalRetentionHours) * time.Hour; retention > 0 && adopt == nil {
 			pruned, err := j.Prune(now.Add(-retention - settlementJournalPruneMargin))
 			if err != nil {
 				slog.Warn("gateway peer settlement journal prune failed", "error", err)

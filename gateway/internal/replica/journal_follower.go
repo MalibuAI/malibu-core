@@ -164,6 +164,19 @@ type JournalMirrorSource struct {
 // with a final sync.
 const JournalClosedPlannedPromote = "planned_promote"
 
+// Adoption markers a promoted gateway writes in its mirror (cmd/gateway
+// journal_adopt.go): pending means the new primary adopts the mirror,
+// blocked that it does not until an operator says so. The follower counts
+// them as foreign files.
+const (
+	JournalAdoptPendingFile = "adopt.pending"
+	JournalAdoptBlockedFile = "adopt.blocked"
+)
+
+// CountJournalArchives counts the archives (<dir>.<unix-ts>[-N]) beside the
+// mirror directory dir.
+func CountJournalArchives(dir string) (int, error) { return countJournalArchives(dir) }
+
 // ReadJournalMirrorSource reads dir's source.json; ok is false when it is
 // missing.
 func ReadJournalMirrorSource(dir string) (JournalMirrorSource, bool, error) {

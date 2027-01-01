@@ -40,6 +40,12 @@ type ReplicationFenceHooks struct {
 	// RetiredSellerFiles names what is left on disk of a retired seller
 	// database; nil when there is none to look for. It may be unset.
 	RetiredSellerFiles func() *[]string
+	// JournalAdoption reports the adoption of a replicated settlement
+	// journal after an unplanned promotion; a pending one counts in the
+	// journal counters (JournalStatus). AdoptJournal starts one on operator
+	// request. Both may be unset.
+	JournalAdoption func() JournalAdoptionStatus
+	AdoptJournal    func(ctx context.Context, force bool) (JournalAdoptionStatus, error)
 
 	// The hooks below are set for an automatic role only.
 
@@ -253,7 +259,8 @@ func (s *Server) HandoffInFlight() int {
 func (s *Server) HandoffJournalPending() (int64, error) {
 	unsealed, quarantined, malformed, tornTails, err := s.JournalStatus()
 	if s.replicationFence.carry.Load() {
-		unsealed = 0
+		// A pending adoption still counts: no answer goes on in it.
+		unsealed = s.journalAdoption().Pending()
 	}
 	return unsealed + quarantined + malformed + tornTails, err
 }
@@ -296,9 +303,27 @@ func (s *Server) JournalPendingCount() (int64, error) {
 }
 
 // JournalStatus scans the local settlement journal (when enabled) and returns
-// counts for unsealed, quarantined, malformed, and torn-tail entries.
+// counts for unsealed, quarantined, malformed, and torn-tail entries. A
+// pending journal adoption adds its unsealed effects and re-checks (at least
+// 1) and its quarantined effects.
 func (s *Server) JournalStatus() (unsealed, quarantined, malformed, tornTails int64, err error) {
-	if s == nil || s.journal == nil {
+	if s == nil {
+		return 0, 0, 0, 0, nil
+	}
+	adoption := s.journalAdoption()
+	unsealed, quarantined, malformed, tornTails, err = s.localJournalStatus()
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	if adoption.State == JournalAdoptionPending {
+		unsealed += adoption.Pending()
+		quarantined += adoption.Quarantined
+	}
+	return unsealed, quarantined, malformed, tornTails, nil
+}
+
+func (s *Server) localJournalStatus() (unsealed, quarantined, malformed, tornTails int64, err error) {
+	if s.journal == nil {
 		return 0, 0, 0, 0, nil
 	}
 	res, err := s.journal.Scan()
@@ -458,6 +483,9 @@ func (s *Server) handleAdminReplicationStatus(w http.ResponseWriter, r *http.Req
 		"journal_torn_tails":           tornTails,
 		"sources":                      s.replicationGenerations(),
 	}
+	if s.replicationFence.hooks.JournalAdoption != nil {
+		resp["journal_adoption"] = s.journalAdoption()
+	}
 	if s.replicationFence.hooks.ManagedFrontDoor {
 		resp["automatic_role"] = true
 		resp["hold"] = s.switchHoldStatus()
@@ -527,6 +555,13 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 	// timeout) passed this when it was fenced.
 	startEpoch := s.fenceEpoch()
 	var warnings []string
+	if s.journalAdoption().Pending() > 0 {
+		// Until the replicated journal of the former primary is adopted,
+		// this gateway's databases may lack its bills: no handoff.
+		pending, q, m, tt, _ := s.JournalStatus()
+		s.writeFenceConflict(w, "journal_adoption_pending", nil, pending, q, m, tt)
+		return
+	}
 	// Requests are held only for a standby that takes forwarded ones.
 	hold, carry := s.replicationFence.hooks.Peer != nil, false
 	if s.ReplicationFenced() {
@@ -698,6 +733,10 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 		if err != nil {
 			slog.Warn("replication fence journal scan failed", "error", err)
 			s.writeFenceConflict(w, "journal_scan_failed", warnings, -1, 0, 0, 0)
+			return
+		}
+		if s.journalAdoption().Pending() > 0 {
+			s.writeFenceConflict(w, "journal_adoption_pending", warnings, unsealed, quarantined, malformed, tornTails)
 			return
 		}
 		if malformed > 0 || tornTails > 0 {
@@ -1054,7 +1093,8 @@ func (s *Server) handleAdminReplicationDemoteReset(w http.ResponseWriter, r *htt
 		}
 		unsealed, quarantined, malformed, tornTails, err := s.JournalStatus()
 		if s.replicationFence.carry.Load() {
-			unsealed = 0 // settled below, before the databases go
+			// Settled below, before the databases go; a pending adoption is not.
+			unsealed = s.journalAdoption().Pending()
 		}
 		if err != nil || unsealed != 0 || quarantined != 0 || malformed != 0 || tornTails != 0 {
 			s.replicationFence.mu.Unlock()

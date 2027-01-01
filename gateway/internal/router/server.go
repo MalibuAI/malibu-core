@@ -808,6 +808,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/replication/fence", s.handleAdminReplicationFence)
 	mux.HandleFunc("/admin/replication/unfence", s.handleAdminReplicationUnfence)
 	mux.HandleFunc("/admin/replication/demote-reset", s.handleAdminReplicationDemoteReset)
+	mux.HandleFunc("/admin/replication/adopt-journal", s.handleAdminReplicationAdoptJournal)
 	mux.HandleFunc("/admin/capacity-signal", s.handleCapacitySignal)
 	mux.HandleFunc("/admin/signup-metrics", s.handleSignupMetrics)
 	mux.HandleFunc("/admin/signups/summary", s.handleSignupsSummary)

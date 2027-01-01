@@ -907,6 +907,11 @@ type ScanResult struct {
 	// offline twice, and the base request id of every ambiguous-admit
 	// cancel (see RoutedSettleReasonAdmitRetryAmbiguous).
 	RoutedOfflineAdmitKeys []Key
+	// Revalidate holds the sealed settle effects ScanOptions.Revalidate
+	// selects, in append order, at most ScanOptions.RevalidateLimit of
+	// them; RevalidateTotal counts them all. Scan leaves both empty.
+	Revalidate      []Record
+	RevalidateTotal int
 }
 
 // The zero-credit cancel of an ambiguous routed admit: request id
@@ -939,6 +944,29 @@ func readJournalLine(br *bufio.Reader, scratch []byte) ([]byte, []byte, bool, er
 // from its in-memory index after checking it against a directory listing
 // (index.go); a journal ScanDir built reads every segment.
 func (j *Journal) Scan() (ScanResult, error) {
+	return j.ScanWith(ScanOptions{})
+}
+
+// ScanOptions adds read-side output to ScanWith. The zero value is Scan.
+type ScanOptions struct {
+	// Revalidate also lists, in ScanResult.Revalidate, every EffectSettle
+	// effect that has no quarantine and whose seals were all written by the
+	// journal's own instance, the newest at or after SealedSince (zero: any
+	// time). A seal written in an adopter segment (IsAdopterSegment) takes
+	// the effect out of the list. A seal only proves that the effect reached
+	// the database of the gateway that wrote it; an adopting gateway whose
+	// database copy may lag re-drives these once, idempotently, and its own
+	// seal then lands in an adopter segment. A seal is written after its
+	// effect, so the list also holds every sealed settle effect written at
+	// or after SealedSince. No record format changes.
+	Revalidate  bool
+	SealedSince time.Time
+	// RevalidateLimit caps how many of them are decoded (0: all).
+	RevalidateLimit int
+}
+
+// ScanWith is Scan with options.
+func (j *Journal) ScanWith(opts ScanOptions) (ScanResult, error) {
 	var (
 		result ScanResult
 		err    error
@@ -951,7 +979,7 @@ func (j *Journal) Scan() (ScanResult, error) {
 			return ScanResult{}, err
 		}
 		var refs []payloadRef
-		result, refs = ix.render(files)
+		result, refs = ix.render(files, opts)
 		if err = decodeUnsealed(j.dir, &result, refs); err != nil {
 			return ScanResult{}, err
 		}
@@ -960,7 +988,7 @@ func (j *Journal) Scan() (ScanResult, error) {
 		// changed under the index: mark it, and the retry rebuilds.
 		for attempt := 0; attempt < 2; attempt++ {
 			var refs []payloadRef
-			result, refs, err = j.scanIndex()
+			result, refs, err = j.scanIndex(opts)
 			if err == nil {
 				err = decodeUnsealed(j.dir, &result, refs)
 			}
@@ -988,7 +1016,7 @@ const indexRebuildAttempts = 3
 // the request path never wait for a full read) and swaps the new index in
 // only if the directory still matches it exactly; a journal written
 // throughout falls back to one read under the lock.
-func (j *Journal) scanIndex() (ScanResult, []payloadRef, error) {
+func (j *Journal) scanIndex(opts ScanOptions) (ScanResult, []payloadRef, error) {
 	for attempt := 0; ; attempt++ {
 		j.mu.Lock()
 		files, err := listSegments(j.dir)
@@ -997,7 +1025,7 @@ func (j *Journal) scanIndex() (ScanResult, []payloadRef, error) {
 			return ScanResult{}, nil, err
 		}
 		if !j.ix.dirty && j.ix.matches(files) {
-			result, refs := j.renderLocked(files)
+			result, refs := j.renderLocked(files, opts)
 			j.mu.Unlock()
 			return result, refs, nil
 		}
@@ -1015,7 +1043,7 @@ func (j *Journal) scanIndex() (ScanResult, []payloadRef, error) {
 				j.mu.Unlock()
 				return ScanResult{}, nil, err
 			}
-			result, refs := j.renderLocked(files)
+			result, refs := j.renderLocked(files, opts)
 			j.mu.Unlock()
 			return result, refs, nil
 		}
@@ -1037,7 +1065,7 @@ func (j *Journal) scanIndex() (ScanResult, []payloadRef, error) {
 			// Every byte on disk is what ix read, so no append happened
 			// during the read that ix lacks.
 			j.swapIndexLocked(ix, reason, start)
-			result, refs := j.renderLocked(files)
+			result, refs := j.renderLocked(files, opts)
 			j.mu.Unlock()
 			return result, refs, nil
 		}
@@ -1045,9 +1073,9 @@ func (j *Journal) scanIndex() (ScanResult, []payloadRef, error) {
 	}
 }
 
-func (j *Journal) renderLocked(files []segmentFile) (ScanResult, []payloadRef) {
+func (j *Journal) renderLocked(files []segmentFile, opts ScanOptions) (ScanResult, []payloadRef) {
 	j.metrics.setIndexKeys(int64(len(j.ix.keys)))
-	return j.ix.render(files)
+	return j.ix.render(files, opts)
 }
 
 // excludeUnlinkingLocked removes from ix the segments Prune already took

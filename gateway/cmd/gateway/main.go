@@ -487,7 +487,12 @@ func main() {
 			}
 		})
 	}
+	var adopter *journalAdopter
 	if repl.Role == rolePrimary {
+		// The standby's mirror of a former primary's settlement journal,
+		// adopted after an unplanned promotion (journal_adopt.go).
+		adopter = newJournalAdopter(cfg, repl, replDBs[mainDatabase])
+		adopter.load()
 		fenceHooks := router.ReplicationFenceHooks{
 			Role:        rolePrimary,
 			BeforeFence: func(ctx context.Context, skip bool) ([]string, error) { return prepareFence(ctx, replSources, skip) },
@@ -555,6 +560,8 @@ func main() {
 			},
 			TriggerShutdown:    stop,
 			RetiredSellerFiles: func() *[]string { return retiredSellerFiles(repl.RetiredSellerPath) },
+			JournalAdoption:    adopter.status,
+			AdoptJournal:       adopter.trigger,
 		}
 		if repl.Auto {
 			peer, err := newPeerChecker(repl)
@@ -656,6 +663,13 @@ func main() {
 			settlementJournalRecoveryTimeout,
 			bgGuard,
 		)
+	}
+	if adopter != nil {
+		// After this gateway's own journal, before it listens: one bounded
+		// pass over an adopted mirror, then the background loop.
+		adopter.rec = gatewayRouter
+		adopter.startup(bgCtx)
+		go adopter.run(bgCtx, recoveryInterval, bgGuard)
 	}
 	if cfg.Settlement.ReconcileEnabled {
 		go runSettlementReconciler(bgCtx, gatewayRouter,

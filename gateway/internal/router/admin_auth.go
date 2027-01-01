@@ -72,9 +72,10 @@ var adminReadPaths = map[string]struct{}{
 
 // adminReplicationPaths are the replication control routes.
 var adminReplicationPaths = map[string]struct{}{
-	"/admin/replication/fence":        {},
-	"/admin/replication/unfence":      {},
-	"/admin/replication/demote-reset": {},
+	"/admin/replication/fence":         {},
+	"/admin/replication/unfence":       {},
+	"/admin/replication/demote-reset":  {},
+	"/admin/replication/adopt-journal": {},
 }
 
 // adminScopeForRequest returns the scope a request under /admin/ needs. It is

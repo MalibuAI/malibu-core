@@ -325,8 +325,8 @@ func TestPromotionWithoutTheFormerPrimary(t *testing.T) {
 		finalPass bool
 		want      bool
 	}{{gone, false, true}, {gone, true, false}, {alive, false, false}} {
-		if err := recordPromotion(ctx, tc.p.repl, tc.p.mainPath(), tc.finalPass); err != nil {
-			t.Fatal(err)
+		if peerGone, err := recordPromotion(ctx, tc.p.repl, tc.p.mainPath(), tc.finalPass); err != nil || peerGone != tc.want {
+			t.Fatalf("final pass %t: peerGone=%v err=%v", tc.finalPass, peerGone, err)
 		}
 		if rec, err := replica.ReadPairOwner(tc.p.mainPath()); err != nil || rec.PeerGone != tc.want {
 			t.Fatalf("final pass %t: %+v %v", tc.finalPass, rec, err)
@@ -334,8 +334,8 @@ func TestPromotionWithoutTheFormerPrimary(t *testing.T) {
 	}
 
 	db := gone.mainPath()
-	if err := recordPromotion(ctx, gone.repl, db, false); err != nil {
-		t.Fatal(err)
+	if peerGone, err := recordPromotion(ctx, gone.repl, db, false); err != nil || !peerGone {
+		t.Fatalf("peerGone=%v err=%v", peerGone, err)
 	}
 	name, err := ensurePairOwner(db)
 	if err != nil {

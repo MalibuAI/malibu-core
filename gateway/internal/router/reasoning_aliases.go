@@ -465,7 +465,7 @@ func rewriteBodyForCandidateModelWithReasoning(body []byte, candidateModel, alia
 		if err != nil {
 			return nil, err
 		}
-		if ctrl.present && ctrl.effort != normAlias && !allowAliasEffortOverride {
+		if ctrl.present && ctrl.effort != normAlias && !allowAliasEffortOverride && !(ctrl.defaulted && normAlias != "none") {
 			if ctrl.source == "reasoning_effort" {
 				return nil, &routedClientRequestError{
 					code:    "invalid_request",

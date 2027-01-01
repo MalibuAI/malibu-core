@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -950,4 +953,195 @@ func TestSupportUnpaidClaimReopenAtomicBatchAndTTL(t *testing.T) {
 	if lim.peekWithRefillPeriod("day:acct", 1, t0.Add(10*time.Minute), 24*time.Hour) {
 		t.Fatal("24h bucket was prematurely evicted after 10 minutes")
 	}
+}
+
+type fakeSupportDiagReadStore struct {
+	ReadStore
+	fn func(ctx context.Context, accountID string, now time.Time, recentLimit int) (storage.SupportAccountDiagnosticsData, error)
+}
+
+func (f fakeSupportDiagReadStore) SupportAccountDiagnostics(ctx context.Context, accountID string, now time.Time, recentLimit int) (storage.SupportAccountDiagnosticsData, error) {
+	return f.fn(ctx, accountID, now, recentLimit)
+}
+
+func TestSupportDiagnosticsOperatorPrefixRedactionAndErrors(t *testing.T) {
+	const agentTok = "agent-token-diag-err-0123456789abcdef"
+	now := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	today := now.Format("2006-01-02")
+	yesterday := now.Add(-24 * time.Hour).Format("2006-01-02")
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Support.AgentToken = agentTok
+	}, WithNow(func() time.Time { return now }), WithHTTPClient(modelsOKClient()))
+
+	keyA := seedSupportAccountAndKey(t, store, cfg, "acct_diag_busy")
+	keyB := seedSupportAccountAndKey(t, store, cfg, "acct_diag_other")
+
+	// Seed 15 requests spanning yesterday-within-24h and today UTC, plus 12 active reservations.
+	var wantToday, want24h, wantReserved int64
+	for i := 0; i < 6; i++ {
+		toks := int64(100 + i)
+		if err := store.EnsureUsageEvent(context.Background(), storage.UsageEvent{
+			RequestID: fmt.Sprintf("diag_y_%02d", i), AccountID: "acct_diag_busy", WindowDate: yesterday,
+			PromptTokens: toks, CompletionTokens: 0, TotalTokens: toks,
+			TokenSource: "provider_reported", Outcome: "ok", CreatedAt: now.Add(-time.Duration(18-i) * time.Hour),
+		}); err != nil {
+			t.Fatalf("seed yday %d: %v", i, err)
+		}
+		want24h += toks
+	}
+	for i := 0; i < 9; i++ {
+		toks := int64(200 + i)
+		if err := store.EnsureUsageEvent(context.Background(), storage.UsageEvent{
+			RequestID: fmt.Sprintf("diag_t_%02d", i), AccountID: "acct_diag_busy", WindowDate: today,
+			PromptTokens: toks, CompletionTokens: 0, TotalTokens: toks,
+			TokenSource: "provider_reported", Outcome: "ok", CreatedAt: now.Add(-time.Duration(9-i) * 10 * time.Minute),
+		}); err != nil {
+			t.Fatalf("seed today %d: %v", i, err)
+		}
+		wantToday += toks
+		want24h += toks
+	}
+	for i := 0; i < 12; i++ {
+		toks := int64(30 + i)
+		if _, err := store.ReserveQuota(context.Background(), storage.ReservationRequest{
+			AccountID: "acct_diag_busy", RequestID: fmt.Sprintf("diag_res_%02d", i), WindowDate: today,
+			RequestedTokens: toks, DailyQuota: 100000, CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(10 * time.Minute),
+		}); err != nil {
+			t.Fatalf("ReserveQuota %d: %v", i, err)
+		}
+		wantReserved += toks
+	}
+	// Cross-account event/key must stay isolated.
+	if err := store.EnsureUsageEvent(context.Background(), storage.UsageEvent{
+		RequestID: "diag_other_ev", AccountID: "acct_diag_other", WindowDate: today,
+		PromptTokens: 99999, CompletionTokens: 0, TotalTokens: 99999,
+		TokenSource: "provider_reported", Outcome: "ok", CreatedAt: now.Add(-5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("seed other: %v", err)
+	}
+	_ = keyB
+
+	// Anonymous visitor ticket returns nil diagnostics (omitted from JSON).
+	anonCreate := doSupportJSON(t, h, http.MethodPost, "/v1/support/chat", "", "", map[string]any{"message": "anonymous question"})
+	if anonCreate.Code != http.StatusCreated {
+		t.Fatalf("anon create status=%d body=%s", anonCreate.Code, anonCreate.Body.String())
+	}
+	var anonCreated supportThreadResponse
+	if err := json.Unmarshal(anonCreate.Body.Bytes(), &anonCreated); err != nil {
+		t.Fatal(err)
+	}
+	anonAdm := doSupportJSON(t, h, http.MethodGet, "/admin/tickets/"+anonCreated.Ticket.TicketID, cfg.Coordinator.OperatorKey, "", nil)
+	if anonAdm.Code != http.StatusOK {
+		t.Fatalf("anon admin get status=%d body=%s", anonAdm.Code, anonAdm.Body.String())
+	}
+	var anonThread supportAdminThread
+	if err := json.Unmarshal(anonAdm.Body.Bytes(), &anonThread); err != nil {
+		t.Fatal(err)
+	}
+	if anonThread.Diagnostics != nil || strings.Contains(anonAdm.Body.String(), `"diagnostics"`) {
+		t.Fatalf("expected nil/omitted diagnostics for anonymous ticket, got %s", anonAdm.Body.String())
+	}
+
+	// Create ticket for busy account.
+	create := doSupportJSON(t, h, http.MethodPost, "/v1/tickets", keyA, "", map[string]any{
+		"category": "general", "subject": "Usage check", "message": "Checking full sums.",
+	})
+	if create.Code != http.StatusCreated {
+		t.Fatalf("create ticket status=%d body=%s", create.Code, create.Body.String())
+	}
+	var created supportThreadResponse
+	if err := json.Unmarshal(create.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	// Operator gets key_hash_prefix + exact sums across all rows.
+	opResp := doSupportJSON(t, h, http.MethodGet, "/admin/tickets/"+created.Ticket.TicketID, cfg.Coordinator.OperatorKey, "", nil)
+	if opResp.Code != http.StatusOK {
+		t.Fatalf("operator get status=%d body=%s", opResp.Code, opResp.Body.String())
+	}
+	var opThread supportAdminThread
+	if err := json.Unmarshal(opResp.Body.Bytes(), &opThread); err != nil {
+		t.Fatal(err)
+	}
+	if opThread.Diagnostics == nil || !opThread.Diagnostics.Available {
+		t.Fatalf("expected operator diagnostics available, got %+v", opThread.Diagnostics)
+	}
+	if opThread.Diagnostics.TokensToday != wantToday || opThread.Diagnostics.Tokens24h != want24h || opThread.Diagnostics.TokensToday == opThread.Diagnostics.Tokens24h {
+		t.Fatalf("unexpected token sums: today=%d (want %d) 24h=%d (want %d)", opThread.Diagnostics.TokensToday, wantToday, opThread.Diagnostics.Tokens24h, want24h)
+	}
+	if opThread.Diagnostics.ActiveReserved != wantReserved {
+		t.Fatalf("active_reserved_tokens=%d, want %d", opThread.Diagnostics.ActiveReserved, wantReserved)
+	}
+	if len(opThread.Diagnostics.RecentRequests) != 10 {
+		t.Fatalf("len(recent_requests)=%d, want 10", len(opThread.Diagnostics.RecentRequests))
+	}
+	if len(opThread.Diagnostics.APIKeys) != 1 || opThread.Diagnostics.APIKeys[0].Prefix == "" {
+		t.Fatalf("expected operator diagnostics to include key_hash_prefix, got %+v", opThread.Diagnostics.APIKeys)
+	}
+
+	// Agent gets empty key prefix.
+	agResp := doSupportJSON(t, h, http.MethodGet, "/admin/tickets/"+created.Ticket.TicketID, agentTok, "", nil)
+	if agResp.Code != http.StatusOK {
+		t.Fatalf("agent get status=%d body=%s", agResp.Code, agResp.Body.String())
+	}
+	var agThread supportAdminThread
+	if err := json.Unmarshal(agResp.Body.Bytes(), &agThread); err != nil {
+		t.Fatal(err)
+	}
+	if agThread.Diagnostics == nil || len(agThread.Diagnostics.APIKeys) != 1 || agThread.Diagnostics.APIKeys[0].Prefix != "" {
+		t.Fatalf("expected agent diagnostics prefix redacted, got %+v", agThread.Diagnostics)
+	}
+
+	// Distinct error reasons + no account_id in slog warnings.
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "deadline_exceeded", err: context.DeadlineExceeded, want: "account_snapshot_timeout"},
+		{name: "canceled", err: context.Canceled, want: "account_snapshot_timeout"},
+		{name: "not_found", err: storage.ErrNotFound, want: "account_not_found"},
+		{name: "query_error", err: errors.New("sqlite busy"), want: "account_snapshot_query_error"},
+	}
+	origLogger := slog.Default()
+	defer slog.SetDefault(origLogger)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+			srv := &Server{
+				readOnlyStore: fakeSupportDiagReadStore{
+					fn: func(_ context.Context, _ string, _ time.Time, _ int) (storage.SupportAccountDiagnosticsData, error) {
+						return storage.SupportAccountDiagnosticsData{}, tc.err
+					},
+				},
+				now: func() time.Time { return now },
+			}
+			diag := srv.buildSupportDiagnostics(context.Background(), storage.SupportTicket{AccountID: "acct_secret_id_123"}, true)
+			if diag == nil || diag.Available || diag.Error != tc.want {
+				t.Fatalf("got diag=%+v, want error=%q", diag, tc.want)
+			}
+			if strings.Contains(logBuf.String(), "acct_secret_id_123") {
+				t.Fatalf("diagnostics warning log leaked account_id: %s", logBuf.String())
+			}
+		})
+	}
+
+	// Store not implementing supportDiagnosticsReader returns account_snapshot_query_error.
+	t.Run("unsupported_store", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+		srv := &Server{
+			readOnlyStore: struct{ ReadStore }{},
+			now:           func() time.Time { return now },
+		}
+		diag := srv.buildSupportDiagnostics(context.Background(), storage.SupportTicket{AccountID: "acct_secret_id_456"}, true)
+		if diag == nil || diag.Available || diag.Error != "account_snapshot_query_error" {
+			t.Fatalf("got diag=%+v, want error=account_snapshot_query_error", diag)
+		}
+		if strings.Contains(logBuf.String(), "acct_secret_id_456") {
+			t.Fatalf("unsupported store warning log leaked account_id: %s", logBuf.String())
+		}
+	})
 }

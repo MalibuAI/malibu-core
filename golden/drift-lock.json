@@ -131,7 +131,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "9c044131f8952e8b917b0d133d6b4794d43d4fa8c9eea38b7170cb9980a08f1b",
+      "spec_sha256": "eae0bad0cf6bd191e51a789c7efbf501afaec2d356f5c1e5bbaf2a3d463880bb",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -338,7 +338,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "7e6030f50cfc863ab593ea431eb84293fb2e730c3ff9466afc9f19731c4f04ca",
+      "spec_sha256": "aa80f71b75d2170e6e2a22af8ae72f3827357da787ebe65fd13d3d4b3ba3d73d",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "606a45a1ce9b527d6de189da85df4bddfe7bf6641f10821750a65af3dba8643e",
       "modeled_files": [

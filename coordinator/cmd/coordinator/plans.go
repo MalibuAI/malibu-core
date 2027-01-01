@@ -114,7 +114,7 @@ func mountPromosAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *bill
 }
 
 // mountPlansAdmin mounts the operator-only Unlimited Plan and Pass revoke and grant routes and the
-// account credit grant, freeze, card review, card block, non-renewal and subscription ban routes on the provider surface next to /admin/ledger/*.
+// account credit grant, freeze, card review, card block and subscription refusal routes on the provider surface next to /admin/ledger/*.
 func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billing.Store, card *prepaid.Service, logger zerolog.Logger) {
 	if mux == nil || billingStore == nil || cfg == nil {
 		return
@@ -155,12 +155,10 @@ func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billi
 	resellerAdmin := plansapi.NewResellerAdminHandler(deps)
 	mux.Handle(plansapi.AdminResellerAccountsPath, resellerAdmin)
 	mux.Handle(plansapi.AdminResellerAccountsPath+"/", resellerAdmin)
-	nonRenewal := plansapi.NewPlanNonRenewalHandler(deps)
-	mux.Handle(plansapi.AdminPlanNonRenewalPath, nonRenewal)
-	mux.Handle(plansapi.AdminPlanNonRenewalClearPath, nonRenewal)
-	mux.Handle(plansapi.AdminAccountSubscriptionBanPath, nonRenewal)
-	mux.Handle(plansapi.AdminAccountSubscriptionUnbanPath, nonRenewal)
-	mux.Handle(plansapi.AdminAccountSubscriptionMatchPath, nonRenewal)
+	refusal := plansapi.NewPlanNonRenewalHandler(deps)
+	mux.Handle(plansapi.AdminSubscriptionRefusalPath, refusal)
+	mux.Handle(plansapi.AdminSubscriptionRefusalClearPath, refusal)
+	mux.Handle(plansapi.AdminSubscriptionRefusalMatchPath, refusal)
 }
 
 // mountPartnersAdmin mounts the operator-only resale partner routes and starts

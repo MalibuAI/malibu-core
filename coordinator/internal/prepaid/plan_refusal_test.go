@@ -284,7 +284,7 @@ func TestPlanStopRetryAfterFailedLookup(t *testing.T) {
 func TestStopEndsUnpaidPassAfterItsPeriod(t *testing.T) {
 	stops := map[string]func(svc *Service, acct string) (bool, error){
 		"lock": func(svc *Service, acct string) (bool, error) {
-			return svc.LockPlanRenewal(context.Background(), acct, "pass", "terms", false)
+			return svc.LockPlanRenewal(context.Background(), acct, "pass", "terms")
 		},
 		"ban at period end": func(svc *Service, acct string) (bool, error) {
 			return svc.BanSubscriptions(context.Background(), acct, billing.RenewalLockModePeriodEnd, "terms")

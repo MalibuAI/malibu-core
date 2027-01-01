@@ -247,6 +247,19 @@ func planInventoryGateway() []planCase {
 			sql: `DELETE FROM allowance_active_days WHERE account_id = ? AND day = ?`},
 		{name: "allowance active days prune", class: "hot", src: "allowance_funding.go",
 			sql: `DELETE FROM allowance_active_days WHERE day < ?`, want: []string{"idx_allowance_active_days_day"}},
+		// --- support diagnostics: strictly single-account indexed snapshot ---
+		{name: "support diag account", class: "hot", sql: supportDiagAccountSQL,
+			want: []string{"(account_id=?)"}},
+		{name: "support diag tokens", class: "hot", src: "code", sql: supportDiagTokensSQL,
+			want: []string{"idx_usage_account_date"}},
+		{name: "support diag active reserved", class: "hot", src: "code", sql: supportDiagActiveReservedSQL,
+			want: []string{"idx_quota_active_account_expires"}},
+		{name: "support diag active key count", class: "hot", sql: supportDiagActiveKeyCountSQL,
+			want: []string{"idx_api_keys_account"}},
+		{name: "support diag api keys", class: "hot", src: "code", sql: supportDiagAPIKeysSQL,
+			want: []string{"idx_api_keys_account"}},
+		{name: "support diag recent requests", class: "hot", src: "code", sql: supportDiagRecentRequestsSQL,
+			want: []string{"idx_usage_account_date"}},
 	}
 }
 

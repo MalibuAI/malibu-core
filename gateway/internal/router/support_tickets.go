@@ -1562,6 +1562,21 @@ func (s *Server) checkAccountHasPaidHistory(ctx context.Context, accountID strin
 	return &balPaid
 }
 
+type supportDiagnosticsReader interface {
+	SupportAccountDiagnostics(ctx context.Context, accountID string, now time.Time, recentLimit int) (storage.SupportAccountDiagnosticsData, error)
+}
+
+func classifySupportDiagnosticsError(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "account_snapshot_timeout"
+	case errors.Is(err, storage.ErrNotFound):
+		return "account_not_found"
+	default:
+		return "account_snapshot_query_error"
+	}
+}
+
 func (s *Server) buildSupportDiagnostics(ctx context.Context, t storage.SupportTicket, isOperator bool) *supportDiagnostics {
 	if t.AccountID == "" {
 		return nil
@@ -1570,32 +1585,39 @@ func (s *Server) buildSupportDiagnostics(ctx context.Context, t storage.SupportT
 	defer cancel()
 	now := s.now()
 	d := &supportDiagnostics{APIKeys: []supportDiagKey{}, RecentRequests: []supportDiagRequest{}}
-	detail, err := s.readStore().ExplorerBuyerDetail(ctx, t.AccountID, storage.ExplorerDetailQuery{From: now.Add(-24 * time.Hour), To: now, Limit: 10})
+	diagStore, ok := s.readStore().(supportDiagnosticsReader)
+	if !ok {
+		reason := "account_snapshot_query_error"
+		slog.Warn("support diagnostics failed", "reason", reason, "error", "store does not support diagnostics snapshot")
+		d.Error = reason
+		return d
+	}
+	snap, err := diagStore.SupportAccountDiagnostics(ctx, t.AccountID, now, 10)
 	if err != nil {
-		d.Error = "account_snapshot_unavailable"
+		reason := classifySupportDiagnosticsError(err)
+		slog.Warn("support diagnostics failed", "reason", reason, "error", err)
+		d.Error = reason
 		return d
 	}
 	d.Available = true
-	d.AccountStatus = detail.Account.Status
-	d.QuotaClass = detail.Account.QuotaClass
-	if !detail.Account.CreatedAt.IsZero() {
-		c := detail.Account.CreatedAt
+	d.AccountStatus = snap.Account.Status
+	d.QuotaClass = snap.Account.QuotaClass
+	if !snap.Account.CreatedAt.IsZero() {
+		c := snap.Account.CreatedAt
 		d.AccountCreated = &c
 	}
-	d.TokensToday = detail.Usage.TokensToday
-	d.Tokens24h = detail.Usage.TokensWindow
-	d.ActiveReserved = detail.Quota.ActiveReservedTokens
-	for _, k := range detail.APIKeys {
-		if k.Status == "active" {
-			d.ActiveKeyCount++
-		}
+	d.TokensToday = snap.TokensToday
+	d.Tokens24h = snap.Tokens24h
+	d.ActiveReserved = snap.ActiveReservedTokens
+	d.ActiveKeyCount = snap.ActiveKeyCount
+	for _, k := range snap.APIKeys {
 		prefix := ""
 		if isOperator {
 			prefix = k.KeyHashPrefix
 		}
 		d.APIKeys = append(d.APIKeys, supportDiagKey{Prefix: prefix, Status: k.Status, Created: k.CreatedAt.UTC().Format(time.RFC3339)})
 	}
-	for i, ev := range detail.Usage.Events {
+	for i, ev := range snap.RecentRequests {
 		if i >= 10 {
 			break
 		}

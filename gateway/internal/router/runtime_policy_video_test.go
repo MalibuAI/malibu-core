@@ -533,6 +533,18 @@ func TestResolveMeasuredRelayBindingVideoOnlyLeg(t *testing.T) {
 	if err != nil || vOrigin != "https://video-relay.example.invalid" || vKey != "video-key" {
 		t.Fatalf("video binding = (%q, %q, %v)", vOrigin, vKey, err)
 	}
+	hydratedText, err := hydrateDynamicRelayRouteModels(mixedCfg, nil, []GatewayPolicyRelayRoute{{
+		ID: "dyn-text", UpstreamID: "dyn-text", RelayPath: "/_relay/or", MaxOutputTokens: 1024, ContextWindow: 4096,
+	}})
+	if err != nil || len(hydratedText) != 1 || hydratedText[0].BaseURL != "https://text-relay.example.invalid/_relay/or" || hydratedText[0].APIKey != "text-key" {
+		t.Fatalf("hydrateDynamicRelayRouteModels(mixedCfg) = (%+v, %v)", hydratedText, err)
+	}
+	hydratedVid, err := hydrateDynamicVideoRelayRouteModels(mixedCfg, nil, []GatewayPolicyVideoRelayRoute{{
+		ID: "dyn-vid", UpstreamID: "dyn-vid", RelayPath: "/_relay/video", Sizes: []string{"720x1280"}, Seconds: []int{5},
+	}})
+	if err != nil || len(hydratedVid) != 1 || hydratedVid[0].BaseURL != "https://video-relay.example.invalid/_relay/video" || hydratedVid[0].APIKey != "video-key" {
+		t.Fatalf("hydrateDynamicVideoRelayRouteModels(mixedCfg) = (%+v, %v)", hydratedVid, err)
+	}
 
 	// Empty vm.BaseURL expands to cfg.BaseURL and triggers ambiguity with a second video origin.
 	if _, _, err := resolveMeasuredVideoRelayBinding(config.RouterBackendConfig{

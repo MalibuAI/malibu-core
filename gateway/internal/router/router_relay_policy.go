@@ -362,7 +362,7 @@ func hydrateDynamicRelayRouteModels(
 	if len(nonShadowed) == 0 {
 		return nil, nil
 	}
-	origin, apiKey, err := resolveMeasuredVideoRelayBinding(cfg, baseModels)
+	origin, apiKey, err := resolveMeasuredRelayBinding(cfg, baseModels)
 	if err != nil {
 		return nil, err
 	}

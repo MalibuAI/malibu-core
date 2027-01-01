@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS account_payer_wallets (
     PRIMARY KEY(account_id, wallet_key)
 );
 CREATE INDEX IF NOT EXISTS idx_account_payer_wallets_key ON account_payer_wallets(wallet_key);
+-- When the GitHub user of an account signed up at GitHub.
+CREATE TABLE IF NOT EXISTS account_github_ages (
+    account_id TEXT PRIMARY KEY,
+    github_user_id INTEGER NOT NULL,
+    github_created_at_utc TEXT NOT NULL
+);
 `
 
 // BuyerGift is the gift an account received. UsedCredits is the part already
@@ -61,6 +67,66 @@ type BuyerGiftOffer struct {
 	MaxCredits int64 `json:"max_credits"`
 	CryptoBps  int64 `json:"crypto_bps,omitempty"`
 	CardBps    int64 `json:"card_bps,omitempty"`
+	// CryptoLocked says why a crypto top-up brings nothing yet, and
+	// CryptoLockedBps what it would bring.
+	CryptoLocked    string `json:"crypto_locked,omitempty"`
+	CryptoLockedBps int64  `json:"crypto_locked_bps,omitempty"`
+}
+
+// A crypto payer can use a new wallet every time, so the crypto gift needs a GitHub
+// sign-in that is at least this old.
+const buyerGiftGitHubMinAge = 90 * 24 * time.Hour
+
+const (
+	buyerGiftGitHubMissing = "github_missing"
+	buyerGiftGitHubUnknown = "github_age_unknown" // the next GitHub sign-in tells
+	buyerGiftGitHubTooNew  = "github_too_new"
+)
+
+// SyncAccountGitHubAge records the verified GitHub user of an account and when that
+// user signed up at GitHub.
+func (s *Store) SyncAccountGitHubAge(ctx context.Context, accountID string, githubUserID int64, createdAt, now time.Time) error {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" || githubUserID <= 0 || createdAt.IsZero() {
+		return nil
+	}
+	created := createdAt.UTC().Format(time.RFC3339)
+	if known, err := hasRow(ctx, s.db, "github age", `
+SELECT EXISTS(SELECT 1 FROM account_github_ages a JOIN account_github_links l ON l.account_id = a.account_id AND l.github_user_id = a.github_user_id
+               WHERE a.account_id = ? AND a.github_user_id = ? AND a.github_created_at_utc = ?)`, accountID, githubUserID, created); err == nil && known {
+		return nil // no write lock
+	}
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO account_github_ages (account_id, github_user_id, github_created_at_utc) VALUES (?, ?, ?)
+ON CONFLICT(account_id) DO UPDATE SET github_user_id = excluded.github_user_id, github_created_at_utc = excluded.github_created_at_utc`, accountID, githubUserID, created); err != nil {
+			return fmt.Errorf("buyer gift: record github age: %w", err)
+		}
+		return syncAccountGitHubTx(ctx, conn, accountID, githubUserID, now)
+	})
+}
+
+// cryptoGiftLockQ returns why the account gets no crypto gift yet, or "".
+func cryptoGiftLockQ(ctx context.Context, q allowanceDB, accountID string, now time.Time) (string, error) {
+	var raw string
+	err := q.QueryRowContext(ctx, `
+SELECT COALESCE(a.github_created_at_utc, '') FROM account_github_links l
+  LEFT JOIN account_github_ages a ON a.account_id = l.account_id AND a.github_user_id = l.github_user_id
+ WHERE l.account_id = ? AND l.github_user_id > 0`, accountID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return buyerGiftGitHubMissing, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("buyer gift: github age: %w", err)
+	}
+	created, err := time.Parse(time.RFC3339, raw)
+	switch {
+	case err != nil:
+		return buyerGiftGitHubUnknown, nil
+	case now.Sub(created) < buyerGiftGitHubMinAge:
+		return buyerGiftGitHubTooNew, nil
+	}
+	return "", nil
 }
 
 // BuyerGiftSummary is what a referred buyer sees. Each part is null when there is
@@ -179,9 +245,12 @@ const buyerGiftPayerOthersCTE = `
     others(account_id) AS (
         SELECT f.account_id FROM mine CROSS JOIN account_card_fingerprints f ON f.card_fingerprint = mine.k
         UNION SELECT f.account_id FROM mine CROSS JOIN unlimited_trial_fingerprints f ON f.card_fingerprint = mine.k AND f.card_fingerprint <> ''
+        UNION SELECT f.account_id FROM mine CROSS JOIN pass_subscription_invoices f ON f.card_fingerprint = mine.k AND f.card_fingerprint <> ''
         UNION SELECT w.account_id FROM mine CROSS JOIN account_payer_wallets w ON w.wallet_key = mine.k
         UNION SELECT w.account_id FROM mine CROSS JOIN account_payout_wallets w ON lower(w.wallet_address) = mine.k
         UNION SELECT w.account_id FROM mine CROSS JOIN account_wallet_links w ON lower(w.wallet_key) = mine.k
+        UNION SELECT b.account_id FROM account_github_links a CROSS JOIN account_github_links b ON b.github_user_id = a.github_user_id WHERE a.account_id = ?1 AND a.github_user_id > 0
+        UNION SELECT b.account_id FROM account_google_links a CROSS JOIN account_google_links b ON b.google_user_id = a.google_user_id WHERE a.account_id = ?1 AND a.google_user_id <> ''
         UNION SELECT pp.account_id FROM mine CROSS JOIN prepaid_payments pp ON lower(pp.payer) = mine.k
                WHERE pp.nonce NOT LIKE 'tx:base_hd:%' AND pp.nonce NOT LIKE 'tx:tron_trc20:%')`
 
@@ -221,6 +290,23 @@ SELECT lower(payer) FROM prepaid_payments
  GROUP BY lower(payer)
  ORDER BY SUM(amount_credits) DESC, lower(payer)`
 
+func passCardFingerprintsQ(ctx context.Context, q allowanceDB, accountID string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT DISTINCT card_fingerprint FROM pass_subscription_invoices WHERE account_id = ? AND card_fingerprint <> ''`, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("buyer gift: pass cards: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var fp string
+		if err := rows.Scan(&fp); err != nil {
+			return nil, fmt.Errorf("buyer gift: scan pass card: %w", err)
+		}
+		out = append(out, fp)
+	}
+	return out, rows.Err()
+}
+
 func buyerGiftPayerKeysQ(ctx context.Context, q allowanceDB, accountID string) (string, bool, error) {
 	known, err := accountCardFingerprintsTx(ctx, q, accountID)
 	if err != nil {
@@ -230,7 +316,13 @@ func buyerGiftPayerKeysQ(ctx context.Context, q allowanceDB, accountID string) (
 	if err != nil {
 		return "", false, err
 	}
-	keys := make([]string, 0, len(known)+len(wallets))
+	// The card of a Malibu Pass is kept apart and pays for no top-up. The invoices
+	// keep every account a card paid for.
+	passCards, err := passCardFingerprintsQ(ctx, q, accountID)
+	if err != nil {
+		return "", false, err
+	}
+	keys := append(make([]string, 0, len(known)+len(wallets)+len(passCards)), passCards...)
 	for k := range known {
 		keys = append(keys, k)
 	}
@@ -244,9 +336,10 @@ func buyerGiftPayerKeysQ(ctx context.Context, q allowanceDB, accountID string) (
 	return string(list), len(known) > 0, nil
 }
 
-// buyerGiftPayerQ checks who paid. A card, Alipay or WeChat Pay account or wallet
-// brings the gift to one account only. The sender of a deposit to a personal
-// address can be an exchange that many buyers use, so those are only limited.
+// buyerGiftPayerQ checks who paid. A card, Alipay or WeChat Pay account, wallet, or
+// GitHub or Google sign-in brings the gift to one account only. The sender of a
+// deposit to a personal address can be an exchange that many buyers use, so those
+// are only limited.
 func buyerGiftPayerQ(ctx context.Context, q allowanceDB, accountID, referrerID string, now time.Time) (buyerGiftPayer, error) {
 	var out buyerGiftPayer
 	list, hasCard, err := buyerGiftPayerKeysQ(ctx, q, accountID)
@@ -315,40 +408,55 @@ SELECT COUNT(*) FROM affiliate_buyer_gifts g JOIN affiliate_attributions aa ON a
 	return out, nil
 }
 
-func reclaimOneBuyerGiftTx(ctx context.Context, conn *sql.Conn, accountID string, kept int64, stamp string) error {
-	take := int64(0)
-	if kept > 0 {
-		bal, err := promoBalance(ctx, conn, accountID)
-		if err != nil {
-			return err
-		}
-		want := min(kept, bal.Available())
-		if want > 0 {
-			res, err := conn.ExecContext(ctx, `UPDATE promo_credit_balances SET granted_credits = granted_credits - ? WHERE account_id = ? AND granted_credits >= spent_credits + ?`, want, accountID, want)
-			if err != nil {
-				return fmt.Errorf("buyer gift: reclaim duplicate promo: %w", err)
-			}
-			if n, err := res.RowsAffected(); err != nil {
-				return err
-			} else if n > 0 {
-				take = want
-			}
-		}
+// laterPromoCreditSQL is the promo credit given after the gift of account ?1, less
+// what refunds and disputes took back of it.
+const laterPromoCreditSQL = `
+WITH gift(id) AS (SELECT id FROM promo_credit_events WHERE idempotency_key = 'ref_first_deposit:' || ?1)
+SELECT COALESCE((SELECT SUM(e.amount_credits) FROM promo_credit_events e WHERE e.account_id = ?1 AND e.id > (SELECT id FROM gift)), 0)
+     - COALESCE((SELECT SUM(c.clawed_back_promo_credits) FROM promo_credit_clawbacks c
+                   JOIN promo_credit_events e ON e.idempotency_key = 'promo_stripe_payg:' || c.payment_intent_id
+                  WHERE c.account_id = ?1 AND e.id > (SELECT id FROM gift)), 0)`
+
+// unspentBuyerGiftQ gives the part of a gift that is not spent yet. Credit is
+// spent in the order it was given, so what came after the gift is not part of it.
+func unspentBuyerGiftQ(ctx context.Context, q allowanceDB, accountID string, kept int64) (int64, error) {
+	bal, err := promoBalance(ctx, q, accountID)
+	if err != nil {
+		return 0, err
 	}
-	if _, err := conn.ExecContext(ctx, `
-UPDATE affiliate_buyer_gifts SET status = 'blocked', taken_credits = taken_credits + ?, updated_at_utc = ? WHERE account_id = ?`, take, stamp, accountID); err != nil {
-		return fmt.Errorf("buyer gift: block duplicate: %w", err)
+	var later int64
+	if err := q.QueryRowContext(ctx, laterPromoCreditSQL, accountID).Scan(&later); err != nil {
+		return 0, fmt.Errorf("buyer gift: later promo credit: %w", err)
 	}
-	return nil
+	return max(min(kept, bal.Available()-max(later, 0)), 0), nil
 }
 
-// reclaimDuplicateBuyerGiftsTx removes unused credit from duplicate gifts when
-// a late card or payer-wallet lookup links accounts that share a payer.
-func reclaimDuplicateBuyerGiftsTx(ctx context.Context, conn *sql.Conn, accountID string, now time.Time) error {
-	var kept int64
+func reclaimOneBuyerGiftTx(ctx context.Context, conn *sql.Conn, accountID string, kept int64) error {
+	take, err := unspentBuyerGiftQ(ctx, conn, accountID, kept)
+	if err != nil {
+		return err
+	}
+	if take > 0 {
+		res, err := conn.ExecContext(ctx, `UPDATE promo_credit_balances SET granted_credits = granted_credits - ? WHERE account_id = ? AND granted_credits - spent_credits >= ?`, take, accountID, take)
+		if err != nil {
+			return fmt.Errorf("buyer gift: reclaim duplicate promo: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n != 1 {
+			return fmt.Errorf("buyer gift: reclaim duplicate promo rows=%d: %w", n, errors.Join(err, ErrPrepaidInvalid))
+		}
+	}
+	return blockBuyerGiftTx(ctx, conn, accountID, take)
+}
+
+// reclaimDuplicateBuyerGiftsTx runs whenever a card, wallet or sign-in of an account
+// becomes known. Accounts that share one are one person, who keeps the earliest gift
+// only. The unspent credit of the others is taken back.
+func reclaimDuplicateBuyerGiftsTx(ctx context.Context, conn *sql.Conn, accountID string) error {
 	var granted string
+	var kept int64
+	var active bool
 	err := conn.QueryRowContext(ctx, `
-SELECT credits - taken_credits - collected_credits, granted_at_utc FROM affiliate_buyer_gifts WHERE account_id = ? AND status = 'granted'`, accountID).Scan(&kept, &granted)
+SELECT credits - taken_credits - collected_credits, granted_at_utc, status = 'granted' FROM affiliate_buyer_gifts WHERE account_id = ?`, accountID).Scan(&kept, &granted, &active)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -359,11 +467,12 @@ SELECT credits - taken_credits - collected_credits, granted_at_utc FROM affiliat
 	if err != nil {
 		return err
 	}
-	stamp := now.UTC().Format(unlimTSFmt)
-	if reused, err := hasRow(ctx, conn, "buyer gift payer reused earlier", buyerGiftPayerReusedEarlierSQL, accountID, list, granted); err != nil {
-		return err
-	} else if reused {
-		return reclaimOneBuyerGiftTx(ctx, conn, accountID, kept, stamp)
+	if active {
+		if reused, err := hasRow(ctx, conn, "buyer gift payer reused earlier", buyerGiftPayerReusedEarlierSQL, accountID, list, granted); err != nil {
+			return err
+		} else if reused {
+			return reclaimOneBuyerGiftTx(ctx, conn, accountID, kept)
+		}
 	}
 	rows, err := conn.QueryContext(ctx, buyerGiftPayerReusedLaterSQL, accountID, list, granted)
 	if err != nil {
@@ -386,7 +495,7 @@ SELECT credits - taken_credits - collected_credits, granted_at_utc FROM affiliat
 		return fmt.Errorf("buyer gift: iterate later duplicates: %w", err)
 	}
 	for _, d := range dupes {
-		if err := reclaimOneBuyerGiftTx(ctx, conn, d.account, d.kept, stamp); err != nil {
+		if err := reclaimOneBuyerGiftTx(ctx, conn, d.account, d.kept); err != nil {
 			return err
 		}
 	}
@@ -412,10 +521,7 @@ INSERT OR IGNORE INTO account_payer_wallets (account_id, wallet_key, updated_at_
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
 		}
-		if err := reconcileAccountSelfReferralsTx(ctx, conn, accountID); err != nil {
-			return err
-		}
-		return reclaimDuplicateBuyerGiftsTx(ctx, conn, accountID, now)
+		return reconcileAccountSelfReferralsTx(ctx, conn, accountID)
 	})
 }
 
@@ -593,11 +699,11 @@ SELECT credits, taken_credits, collected_credits, status = 'granted' AND returne
 		// What was not taken back from a returned or blocked gift was used.
 		g.UsedCredits = g.Credits - g.TakenCredits - collected
 		if active {
-			bal, err := promoBalance(ctx, q, accountID)
+			unspent, err := unspentBuyerGiftQ(ctx, q, accountID, g.UsedCredits)
 			if err != nil {
 				return out, err
 			}
-			g.UsedCredits = max(g.UsedCredits-bal.Available(), 0)
+			g.UsedCredits -= unspent
 		}
 		out.Gift = &g
 		return out, nil // given once
@@ -629,12 +735,23 @@ SELECT referrer_account_id, blocked_reason, attributed_at_utc, first_deposit_bon
 	if reseller, err := isResellerAccountTx(ctx, q, accountID); err != nil || reseller {
 		return out, err
 	}
+	if reason, err := checkSelfReferralTx(ctx, q, referrer, accountID); err != nil || reason != "" {
+		return out, err
+	}
 	offer := BuyerGiftOffer{MaxCredits: cfg.BuyerTopupBonusCap}
 	if offer.CryptoBps, offer.CardBps, err = topupGiftRatesQ(ctx, q, cfg, accountID); err != nil {
 		return out, err
 	}
 	if offer.MaxCredits <= 0 || offer.CryptoBps+offer.CardBps <= 0 {
 		return out, nil
+	}
+	if offer.CryptoBps > 0 {
+		if offer.CryptoLocked, err = cryptoGiftLockQ(ctx, q, accountID, now); err != nil {
+			return out, err
+		}
+		if offer.CryptoLocked != "" {
+			offer.CryptoLockedBps, offer.CryptoBps = offer.CryptoBps, 0
+		}
 	}
 	if payer, err := buyerGiftPayerQ(ctx, q, accountID, referrer, now.UTC()); err != nil || payer.refused {
 		return out, err

@@ -380,6 +380,182 @@ func TestBuyerGiftLateCardOrWalletReclaimsDuplicate(t *testing.T) {
 	bgPromo(t, s, "u4", 0, uMn(now, 13))
 }
 
+// Accounts that share a card, wallet or sign-in are one person with one gift, no
+// matter when it shows.
+func TestBuyerGiftOnePersonOneGift(t *testing.T) {
+	for name, link := range map[string]func(s *Store, ctx context.Context, a string, at time.Time) error{
+		"card of a later payment": func(s *Store, ctx context.Context, a string, at time.Time) error {
+			return e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: "pi_" + a,
+				AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 9_000_000, PaymentMethodID: "pm_" + a, CardFingerprint: "fp_both"}, at))
+		},
+		"alipay of a later payment": func(s *Store, ctx context.Context, a string, at time.Time) error {
+			if err := e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: "pi_" + a,
+				AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 9_000_000}, at)); err != nil {
+				return err
+			}
+			return s.RecordStripePayerWallet(ctx, "pi_"+a, "alipay:both", at)
+		},
+		"card of a Malibu Pass": func(s *Store, ctx context.Context, a string, at time.Time) error {
+			if a == "u2" {
+				return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+					if _, err := conn.ExecContext(ctx, `INSERT INTO pass_subscription_invoices (stripe_invoice_id, stripe_subscription_id, account_id, tier, payment_intent_id, card_fingerprint, amount_cents, granted, created_at_utc) VALUES ('in', 'sub', ?, 'pass', 'pi_pass', 'fp_both', 499, 1, 'x')`, a); err != nil {
+						return err
+					}
+					return reclaimDuplicateBuyerGiftsTx(ctx, conn, a)
+				})
+			}
+			return e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: "pi_" + a,
+				AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 9_000_000, PaymentMethodID: "pm_" + a, CardFingerprint: "fp_both"}, at))
+		},
+		"github": func(s *Store, ctx context.Context, a string, at time.Time) error {
+			return s.SyncAccountGitHub(ctx, a, 77, at)
+		},
+		"google": func(s *Store, ctx context.Context, a string, at time.Time) error {
+			return s.SyncAccountGoogle(ctx, a, "g77", at)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, ctx, now := bgSetup(t)
+			auAttr(t, s, "ref", "u2", now)
+			auAttr(t, s, "ref", "u3", now)
+			for i, a := range []string{"u1", "u2"} {
+				ok(t, e2(s.BindStripeCustomer(ctx, a, "cus_"+a, now)))
+				seedAdditionalPrepaidDeposit(t, s, a, "n_"+a, 100_000_000, uMn(now, i))
+				bgPromo(t, s, a, 10_000_000, uMn(now, i+1))
+			}
+			ok(t, link(s, ctx, "u2", uMn(now, 100)))
+			ok(t, link(s, ctx, "u1", uMn(now, 200)))
+			bgPromo(t, s, "u1", 10_000_000, uMn(now, 201))
+			bgPromo(t, s, "u2", 0, uMn(now, 201))
+			// A third account of the same person gets nothing.
+			ok(t, e2(s.BindStripeCustomer(ctx, "u3", "cus_u3", now)))
+			ok(t, link(s, ctx, "u3", uMn(now, 300)))
+			seedAdditionalPrepaidDeposit(t, s, "u3", "n_u3", 100_000_000, uMn(now, 301))
+			bgPromo(t, s, "u3", 0, uMn(now, 302))
+		})
+	}
+}
+
+// A crypto top-up brings the gift only with a GitHub sign-in of 90 days or more.
+func TestBuyerGiftCryptoNeedsOldGitHub(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	mx(t, s, `DELETE FROM account_github_ages`)
+	mx(t, s, `DELETE FROM account_github_links`)
+	lock := func(want string) {
+		t.Helper()
+		o := bgSummary(t, s, "u1", now).Offer
+		if o == nil || o.CryptoLocked != want || (o.CryptoBps > 0) != (want == "") || (o.CryptoLockedBps > 0) != (want != "") || o.CardBps <= 0 {
+			t.Fatalf("want %q, offer %+v", want, o)
+		}
+	}
+	pay := func(nonce string, want int64) {
+		t.Helper()
+		seedAdditionalPrepaidDeposit(t, s, "u1", nonce, 20_000_000, now)
+		bgPromo(t, s, "u1", want, now)
+	}
+	lock("github_missing")
+	pay("n1", 0)
+	ok(t, s.SyncAccountGitHub(ctx, "u1", 5, now))
+	lock("github_age_unknown")
+	pay("n2", 0)
+	ok(t, s.SyncAccountGitHubAge(ctx, "u1", 5, now.Add(-90*24*time.Hour+time.Minute), now))
+	lock("github_too_new")
+	pay("n3", 0)
+	// The age of another GitHub user does not count.
+	ok(t, s.SyncAccountGitHubAge(ctx, "u1", 5, now.Add(-90*24*time.Hour), now))
+	ok(t, s.SyncAccountGitHub(ctx, "u1", 6, now))
+	lock("github_age_unknown")
+	ok(t, s.SyncAccountGitHubAge(ctx, "u1", 6, now.Add(-90*24*time.Hour), now))
+	lock("")
+	pay("n4", 2_000_000)
+}
+
+// Only what is left of the gift itself is taken back. The card comes with the
+// second webhook of a payment made before the gift, and the earlier gift is blocked.
+func TestBuyerGiftReclaimKeepsOtherPromoCredit(t *testing.T) {
+	for _, tc := range []struct{ spent, want, taken int64 }{{10_000_000, 15_000_000, 0}, {4_000_000, 9_000_000, 6_000_000}} {
+		s, ctx, now := bgSetup(t)
+		auAttr(t, s, "ref", "u2", now)
+		mx(t, s, `INSERT INTO account_card_fingerprints (account_id, card_fingerprint, source, updated_at_utc) VALUES ('u1', 'fp_dup', 'test', ?)`, now.Format(unlimTSFmt))
+		seedAdditionalPrepaidDeposit(t, s, "u1", "n1", 100_000_000, now)
+		bgPromo(t, s, "u1", 10_000_000, uMn(now, 1))
+		mx(t, s, `UPDATE affiliate_buyer_gifts SET status = 'blocked' WHERE account_id = 'u1'`)
+		ok(t, e2(s.BindStripeCustomer(ctx, "u2", "cus_u2", now)))
+		in := StripeDepositInput{EventID: "evt_a", EventType: "checkout.session.completed", PaymentIntentID: "pi_u2",
+			AccountID: "u2", StripeCustomerID: "cus_u2", AmountCredits: 9_000_000, PaymentMethodID: "pm_u2"}
+		ok(t, e2(s.CreditStripeDeposit(ctx, in, uMn(now, 2))))
+		seedAdditionalPrepaidDeposit(t, s, "u2", "n2", 100_000_000, uMn(now, 3))
+		bgPromo(t, s, "u2", 10_000_000, uMn(now, 3))
+		mx(t, s, `UPDATE promo_credit_balances SET spent_credits = ? WHERE account_id = 'u2'`, tc.spent)
+		ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			return e2(grantPromoCreditsTx(ctx, conn, "u2", "admin_grant", 5_000_000, "later", "{}", uMn(now, 4)))
+		}))
+		in.EventID, in.EventType, in.CardFingerprint = "evt_b", "payment_intent.succeeded", "fp_dup"
+		ok(t, e2(s.CreditStripeDeposit(ctx, in, uMn(now, 5))))
+		bgPromo(t, s, "u2", tc.want, uMn(now, 6))
+		if g := bgSummary(t, s, "u2", uMn(now, 6)).Gift; g == nil || g.TakenCredits != tc.taken || g.UsedCredits != tc.spent {
+			t.Fatalf("spent %d: gift %+v", tc.spent, g)
+		}
+	}
+}
+
+// A sync that changes nothing does not check all referrals again.
+func TestSyncUnchangedGitHubLinkSkipsReconcile(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	blocked := func() (r string) {
+		ok(t, s.db.QueryRowContext(ctx, `SELECT blocked_reason FROM affiliate_attributions WHERE referred_account_id = 'u1'`).Scan(&r))
+		return r
+	}
+	sync := func(a string, id int64) {
+		ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error { return syncAccountGitHubTx(ctx, conn, a, id, now) }))
+	}
+	sync("ref", 5)
+	mx(t, s, `UPDATE account_github_links SET github_user_id = 5 WHERE account_id = 'u1'`)
+	sync("ref", 5)
+	if r := blocked(); r != "" {
+		t.Fatalf("unchanged link was checked: %q", r)
+	}
+	sync("u1", 6)
+	sync("u1", 5)
+	if r := blocked(); r != "shared_github_identity" {
+		t.Fatalf("changed link not checked: %q", r)
+	}
+}
+
+// A later promo grant that was refunded does not protect the gift.
+func TestBuyerGiftReclaimAfterRefundedPromo(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	auAttr(t, s, "ref", "u2", now)
+	for i, a := range []string{"u1", "u2"} {
+		seedAdditionalPrepaidDeposit(t, s, a, "n_"+a, 100_000_000, uMn(now, i))
+		bgPromo(t, s, a, 10_000_000, uMn(now, i+1))
+	}
+	ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := e2(grantPromoCreditsTx(ctx, conn, "u2", "promo_code", 10_000_000, "promo_stripe_payg:pi_x", "{}", uMn(now, 4))); err != nil {
+			return err
+		}
+		_, _, err := clawbackGrantedPromoTx(ctx, conn, "u2", "pi_x", "code", "refund:x", 10_000_000, "stripe_refund", uMn(now, 5))
+		return err
+	}))
+	ok(t, s.SyncAccountGitHub(ctx, "u1", 77, uMn(now, 6)))
+	ok(t, s.SyncAccountGitHub(ctx, "u2", 77, uMn(now, 7)))
+	bgPromo(t, s, "u2", 0, uMn(now, 8))
+}
+
+// No offer is shown that the self-referral check would refuse.
+func TestBuyerGiftNoOfferForSelfReferral(t *testing.T) {
+	s, _, now := bgSetup(t)
+	if bgSummary(t, s, "u1", now).Offer == nil {
+		t.Fatal("no offer before")
+	}
+	for _, a := range []string{"ref", "u1"} {
+		mx(t, s, `INSERT INTO account_card_fingerprints (account_id, card_fingerprint, source, updated_at_utc) VALUES (?, 'fp_self', 'test', ?)`, a, now.Format(unlimTSFmt))
+	}
+	if o := bgSummary(t, s, "u1", now).Offer; o != nil {
+		t.Fatalf("offer %+v", o)
+	}
+}
+
 func TestBuyerGiftUnnamedPayerDustCannotBypassCap(t *testing.T) {
 	s, ctx, now := bgSetup(t)
 	for i := range buyerGiftSharedPayerLimit + 1 {

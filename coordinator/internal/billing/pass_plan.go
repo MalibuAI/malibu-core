@@ -118,6 +118,8 @@ CREATE TABLE IF NOT EXISTS pass_subscription_invoices (
     created_at_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pass_sub_invoices_sub ON pass_subscription_invoices(stripe_subscription_id);
+CREATE INDEX IF NOT EXISTS idx_pass_sub_invoices_account ON pass_subscription_invoices(account_id);
+CREATE INDEX IF NOT EXISTS idx_pass_sub_invoices_card ON pass_subscription_invoices(card_fingerprint) WHERE card_fingerprint <> '';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pass_sub_invoices_pi ON pass_subscription_invoices(payment_intent_id) WHERE payment_intent_id <> '';
 
 CREATE TABLE IF NOT EXISTS pass_revocations (
@@ -1469,6 +1471,9 @@ INSERT INTO pass_subscription_invoices (
 			in.InvoiceID, in.SubscriptionID, in.AccountID, normTier,
 			in.PaymentIntentID, in.Card.Fingerprint, in.AmountCents, stamp); err != nil {
 			return fmt.Errorf("pass: insert invoice: %w", err)
+		}
+		if err := reclaimDuplicateBuyerGiftsTx(ctx, conn, in.AccountID); err != nil {
+			return err
 		}
 		granted = true
 		return nil

@@ -177,3 +177,24 @@ func TestAffiliateGoogleIdentityHeaderSyncAndValidation(t *testing.T) {
 		t.Fatalf("expected duplicate invalid_google_user_id 400, got %d %s", dupRec.Code, dupRec.Body.String())
 	}
 }
+
+func TestBuyerGiftsRoute(t *testing.T) {
+	h, _, _ := newProgramTestHandler(t, false)
+	rec := doProgramReq(h, "/internal/affiliate/gifts", "acct_buyer")
+	if got := strings.TrimSpace(rec.Body.String()); rec.Code != http.StatusOK || got != `{"gift":null,"offer":null}` {
+		t.Fatalf("gifts = %d %s", rec.Code, got)
+	}
+	// The GitHub creation time the gateway sends must be a time.
+	for raw, want := range map[string]int{"2020-01-02T03:04:05Z": http.StatusOK, "soon": http.StatusBadRequest} {
+		req := httptest.NewRequest(http.MethodGet, "/internal/affiliate/gifts", nil)
+		req.Header.Set("Authorization", "Bearer gw-secret")
+		req.Header.Set(AccountIDHeader, "acct_buyer")
+		req.Header.Set(GitHubUserIDHeader, "77")
+		req.Header.Set(GitHubCreatedHeader, raw)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("created %q = %d %s", raw, rec.Code, rec.Body.String())
+		}
+	}
+}

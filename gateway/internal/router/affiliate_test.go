@@ -26,6 +26,7 @@ func TestGatewayAffiliateAndPayoutProxy(t *testing.T) {
 		path   string
 		acct   string
 		gh     string
+		ghAge  string
 		body   string
 	}
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -39,12 +40,14 @@ func TestGatewayAffiliateAndPayoutProxy(t *testing.T) {
 			path   string
 			acct   string
 			gh     string
+			ghAge  string
 			body   string
 		}{
 			method: r.Method,
 			path:   r.URL.Path,
 			acct:   r.Header.Get(affiliateAccountHeader),
 			gh:     r.Header.Get(affiliateGitHubHeader),
+			ghAge:  r.Header.Get(affiliateGitHubAgeHeader),
 			body:   string(raw),
 		})
 		mu.Unlock()
@@ -66,11 +69,14 @@ func TestGatewayAffiliateAndPayoutProxy(t *testing.T) {
 
 	h, store, _, cfg := newRetryHarness(t, client, nil)
 	key := createAccountAndKey(t, store, cfg, "acct_gw_aff")
+	ghCreated := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
 	if err := store.AddAccountIdentity(context.Background(), storage.AccountIdentity{
 		AccountID:      "acct_gw_aff",
 		Provider:       "github",
 		ProviderUserID: "424242",
 		CreatedAt:      fixedNow(),
+
+		ProviderCreatedAt: &ghCreated,
 	}); err != nil {
 		t.Fatalf("AddAccountIdentity: %v", err)
 	}
@@ -109,6 +115,7 @@ func TestGatewayAffiliateAndPayoutProxy(t *testing.T) {
 		body   string
 	}{
 		{http.MethodGet, "/v1/affiliate/me", ""},
+		{http.MethodGet, "/v1/affiliate/gifts", ""},
 		{http.MethodPost, "/v1/affiliate/convert-to-credit", `{}`},
 		{http.MethodGet, "/v1/payout/summary", ""},
 		{http.MethodPost, "/v1/balance/deposit-tx", `{"tx_hash":"0x` + strings.Repeat("aa", 32) + `"}`},
@@ -152,6 +159,9 @@ func TestGatewayAffiliateAndPayoutProxy(t *testing.T) {
 	mu.Lock()
 	sawHandoffAttr := false
 	for _, r := range recorded {
+		if r.path == "/internal/affiliate/gifts" && (r.gh != "424242" || r.ghAge != "2020-01-02T03:04:05Z") {
+			t.Fatalf("gifts forwarded github %q created %q", r.gh, r.ghAge)
+		}
 		if r.path == "/internal/affiliate/attribute" && r.acct == "acct_gw_aff" && strings.Contains(r.body, `"code":"drj"`) {
 			sawHandoffAttr = true
 		}

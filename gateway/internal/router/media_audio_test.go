@@ -1264,7 +1264,7 @@ func TestRecoveryLeavesAJobThatEndsDuringTheScan(t *testing.T) {
 	if berr != nil {
 		t.Fatalf("%+v", berr)
 	}
-	if _, err := rig.s.recoverSettlementJournalIn(context.Background(), endsDuringScan{rig.jnl, untrack}, 0, false, false, false); err != nil {
+	if _, err := rig.s.recoverSettlementJournalIn(context.Background(), endsDuringScan{rig.jnl, untrack}, 0, false, false, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(rig.closes) != 0 {

@@ -439,7 +439,7 @@ func (s *Store) EraseClosedAccount(ctx context.Context, accountID string, now ti
 			if err := markClosedProviderOwnerTx(ctx, conn, accountID); err != nil {
 				return err
 			}
-			// A subscription ban outlives the account.
+			// A subscription ban outlives the account, and so does a non-renewal.
 			if err := refreshBanCardsTx(ctx, conn, accountID, now.UTC().Format(time.RFC3339Nano)); err != nil {
 				return err
 			}

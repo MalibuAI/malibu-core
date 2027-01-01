@@ -8,23 +8,41 @@ import (
 )
 
 // Plan locks on matched accounts (SPEC-005 §2.1k item 14). While subscription
-// ban matching is on, a plan that a ban stopped also stops, always at the end of
-// the paid period, on every account matched with the ban
-// (subscription_ban_matches). The other plan of such an account runs on, and an
-// operator decides about it.
+// ban matching is on, a plan that Malibu stops on one account also stops on the
+// customer's other accounts, always at the end of the paid period:
 //
-// The lock is an operator lock with matched_ban_id set, so everything that
-// stops, refuses or emails about a locked plan covers it. It is written before
-// Stripe is called, and the next pass of unfinished stops turns the renewal off.
-// A cause never locks the same plan of an account twice, also not after an
-// operator released it.
+//   - A ban stopped the plan: every account matched with the ban
+//     (subscription_ban_matches) on which that plan runs gets a lock of it.
+//     Its other plan runs on, and an operator decides about it.
+//   - An operator only chose not to renew the plan, without a ban: every other
+//     account with the same card or sign-in gets a lock of that plan, whether
+//     or not it runs. It can still have the other plan.
+//
+// The lock is an operator lock with matched_ban_id or matched_lock_id set, so
+// everything that stops, refuses or emails about a locked plan covers it. It is
+// written before Stripe is called, and the next pass of unfinished stops turns
+// the renewal off. A cause never locks the same plan of an account twice, also
+// not after an operator released it.
 
 // lockCountsSQL leaves out the locks of matched accounts while matching is off.
 // Its columns are those of the innermost plan_renewal_locks in the query.
 const lockCountsSQL = `(matched_ban_id + matched_lock_id = 0 OR ` + banMatchingOnSQL + `)`
 
-// planLockCauseSchema adds the cause to plan_renewal_locks (matched_lock_id is for
-// a lock without a ban, which matches no other account yet). One account can then
+// matchingLockSQL is an active non-renewal without a ban, decided by an operator
+// for this account: the only kind of lock that matches other accounts.
+const matchingLockSQL = `l.released_at_utc = '' AND l.source = 'operator' AND l.ban_id = 0 AND l.matched_ban_id = 0 AND l.matched_lock_id = 0`
+
+const planLockMatchSchema = `
+CREATE TABLE IF NOT EXISTS plan_lock_signals (
+    lock_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('card','sign_in')),
+    value TEXT NOT NULL CHECK(value <> ''),
+    created_at_utc TEXT NOT NULL,
+    PRIMARY KEY (lock_id, kind, value)
+);
+CREATE INDEX IF NOT EXISTS idx_plan_lock_signals_value ON plan_lock_signals(kind, value);`
+
+// planLockCauseSchema adds the cause to plan_renewal_locks. One account can then
 // have a lock of its own and one of each cause on the same plan, and releasing
 // one leaves the others. The names stay, so an older coordinator that starts on
 // this database does not put its own index and triggers back.
@@ -49,8 +67,11 @@ CREATE TRIGGER plan_renewal_locks_cause
 BEFORE UPDATE ON plan_renewal_locks WHEN NEW.matched_ban_id <> OLD.matched_ban_id OR NEW.matched_lock_id <> OLD.matched_lock_id
 BEGIN SELECT RAISE(ABORT, 'plan_renewal_locks rows only change by one release'); END;`
 
-func (s *Store) ensurePlanLockCause(ctx context.Context) error {
+func (s *Store) ensurePlanLockMatchTables(ctx context.Context) error {
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := txExec(ctx, conn, "plan lock match schema", planLockMatchSchema); err != nil {
+			return err
+		}
 		has, err := hasRow(ctx, conn, "plan lock cause", `SELECT EXISTS(SELECT 1 FROM pragma_table_info('plan_renewal_locks') WHERE name = 'matched_lock_id')`)
 		if err != nil || has {
 			return err
@@ -60,9 +81,10 @@ func (s *Store) ensurePlanLockCause(ctx context.Context) error {
 }
 
 // Candidates for a lock: account_id, plan, ban_id, lock_id.
-// subscription_bans comes first via idx_subscription_bans_active so the
-// append-only subscription_ban_matches table is never scanned without stats.
-const banLockCandidatesSQL = `
+const (
+	// subscription_bans comes first via idx_subscription_bans_active so the
+	// append-only subscription_ban_matches table is never scanned without stats.
+	banLockCandidatesSQL = `
 SELECT m.account_id, k.plan, m.ban_id, 0 AS lock_id
   FROM subscription_bans b INDEXED BY idx_subscription_bans_active
   CROSS JOIN plan_renewal_locks k INDEXED BY idx_plan_renewal_locks_operator
@@ -71,47 +93,117 @@ SELECT m.account_id, k.plan, m.ban_id, 0 AS lock_id
     ON m.ban_id = b.id AND m.released_at_utc = ''
  WHERE b.released_at_utc = ''
    AND NOT EXISTS (SELECT 1 FROM subscription_bans ob WHERE ob.account_id = m.account_id AND ob.released_at_utc = '')`
+	// ?3 is the account, ?4 the kind and ?5 the value of what it just used.
+	signalLockCandidatesSQL = `
+SELECT ?3 AS account_id, l.plan, 0 AS ban_id, l.id AS lock_id
+  FROM plan_lock_signals g JOIN plan_renewal_locks l ON l.id = g.lock_id
+ WHERE g.kind = ?4 AND g.value = ?5 AND l.account_id <> ?3 AND ` + matchingLockSQL
+)
+
+// cardLockCandidatesSQL are the accounts that used a card of a lock (table t).
+func cardLockCandidatesSQL(t string) string {
+	return `
+SELECT u.account_id, l.plan, 0 AS ban_id, l.id AS lock_id
+  FROM plan_lock_signals g JOIN plan_renewal_locks l ON l.id = g.lock_id
+  JOIN ` + t + ` u ON u.card_fingerprint = g.value AND u.card_fingerprint <> ''
+ WHERE g.kind = 'card' AND u.account_id NOT IN ('', l.account_id) AND ` + matchingLockSQL
+}
 
 // newMatchLocksSQL are the candidates that their cause has not locked before. A
 // ban locks only a plan that runs, since the match already refuses a new one.
 // ?1 is the time of the lock and ?2 the same in ms.
-const newMatchLocksSQL = `
+func newMatchLocksSQL(candidates string) string {
+	return `
 SELECT account_id, plan, 'operator', 'period_end', COALESCE(sub, ''),
-       'matched with subscription ban ' || ban_id, ?1, ban_id, lock_id
+       CASE WHEN ban_id > 0 THEN 'matched with subscription ban ' || ban_id ELSE 'matched with plan non-renewal ' || lock_id END, ?1, ban_id, lock_id
   FROM (SELECT DISTINCT c.*, CASE c.plan
           WHEN 'pass' THEN (SELECT stripe_subscription_id FROM pass_subscriptions x WHERE x.account_id = c.account_id AND x.status IN (` + passLiveStatusSQL + `) ORDER BY x.id DESC LIMIT 1)
           ELSE (SELECT stripe_subscription_id FROM unlimited_subscriptions x WHERE x.account_id = c.account_id AND x.status IN (` + unlimitedLiveStatusSQL + `) AND x.status <> 'incomplete' ORDER BY x.id DESC LIMIT 1)
-        END AS sub FROM (` + banLockCandidatesSQL + `) c) n
+        END AS sub FROM (` + candidates + `) c) n
  WHERE NOT EXISTS (SELECT 1 FROM plan_renewal_locks o
         WHERE o.account_id = n.account_id AND o.plan = n.plan AND o.matched_ban_id = n.ban_id AND o.matched_lock_id = n.lock_id)
-   AND (sub IS NOT NULL OR (plan = 'unlimited' AND EXISTS (SELECT 1 FROM plan_fee_charges
+   AND (lock_id > 0 OR sub IS NOT NULL OR (plan = 'unlimited' AND EXISTS (SELECT 1 FROM plan_fee_charges
         WHERE plan_fee_charges.account_id = n.account_id AND tier = 'unlimited' AND period_end_ms > ?2 AND ` + unrevokedFeeSQL + `)))`
+}
 
-const insertMatchLocksSQL = `
-INSERT INTO plan_renewal_locks (account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, matched_ban_id, matched_lock_id)` + newMatchLocksSQL
+func insertMatchLocksSQL(candidates string) string {
+	return `
+INSERT INTO plan_renewal_locks (account_id, plan, source, mode, stripe_subscription_id, note, locked_at_utc, matched_ban_id, matched_lock_id)` + newMatchLocksSQL(candidates)
+}
 
-func insertMatchLocksTx(ctx context.Context, conn *sql.Conn, now time.Time) error {
-	return txExec(ctx, conn, "lock matched plans", insertMatchLocksSQL,
-		now.UTC().Format(time.RFC3339Nano), now.UTC().UnixMilli())
+func insertMatchLocksTx(ctx context.Context, conn *sql.Conn, now time.Time, candidates string, args ...any) error {
+	return txExec(ctx, conn, "lock matched plans", insertMatchLocksSQL(candidates),
+		append([]any{now.UTC().Format(time.RFC3339Nano), now.UTC().UnixMilli()}, args...)...)
 }
 
 // refreshPlanLockMatchesTx locks the plans of every account that is matched by
-// now.
+// now. First it remembers the cards that the accounts of the locks used. A
+// sign-in is only known when its account asks for a plan, see
+// notePlanLockSignalTx.
 func refreshPlanLockMatchesTx(ctx context.Context, conn *sql.Conn, now time.Time) error {
 	if on, err := banMatchingOnQ(ctx, conn); err != nil || !on {
 		return err
 	}
-	return insertMatchLocksTx(ctx, conn, now)
+	for _, t := range cardUseTables {
+		if err := txExec(ctx, conn, "remember card of a plan lock", `
+INSERT OR IGNORE INTO plan_lock_signals (lock_id, kind, value, created_at_utc)
+SELECT l.id, 'card', u.card_fingerprint, ? FROM plan_renewal_locks l INDEXED BY idx_plan_renewal_locks_active JOIN `+t+` u ON u.account_id = l.account_id
+ WHERE u.card_fingerprint <> '' AND `+matchingLockSQL, now.UTC().Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+	}
+	for _, t := range cardUseTables {
+		if err := insertMatchLocksTx(ctx, conn, now, cardLockCandidatesSQL(t)); err != nil {
+			return err
+		}
+	}
+	return insertMatchLocksTx(ctx, conn, now, banLockCandidatesSQL)
 }
 
-// releaseMatchLocksTx releases the locks whose match or ban is released.
+const ownLockSignalSQL = `
+SELECT l.id, ?2, ?3 FROM plan_renewal_locks l
+ WHERE l.account_id = ?1 AND ` + matchingLockSQL + ` AND NOT EXISTS (SELECT 1 FROM plan_lock_signals g WHERE g.lock_id = l.id AND g.kind = ?2 AND g.value = ?3)`
+
+// planLockSignalNewQ reports whether notePlanLockSignalTx has something to write.
+func planLockSignalNewQ(ctx context.Context, q allowanceDB, accountID, kind, value string, now time.Time) (bool, error) {
+	own, err := hasRow(ctx, q, "plan lock signal", `SELECT EXISTS(`+ownLockSignalSQL+`)`, accountID, kind, value)
+	if err != nil || own {
+		return own, err
+	}
+	return hasRow(ctx, q, "plan lock match", `SELECT EXISTS(`+newMatchLocksSQL(signalLockCandidatesSQL)+`)`, now.UTC().Format(time.RFC3339Nano), now.UTC().UnixMilli(), accountID, kind, value)
+}
+
+// notePlanLockSignalTx takes a card or sign-in that the account just used: the
+// account's own non-renewals remember it, and those of other accounts that have
+// it lock their plan here.
+func notePlanLockSignalTx(ctx context.Context, conn *sql.Conn, accountID, kind, value string, now time.Time) error {
+	if err := txExec(ctx, conn, "remember signal of a plan lock", `
+INSERT OR IGNORE INTO plan_lock_signals (lock_id, kind, value, created_at_utc) SELECT s.*, ?4 FROM (`+ownLockSignalSQL+`) s`,
+		accountID, kind, value, now.UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	return insertMatchLocksTx(ctx, conn, now, signalLockCandidatesSQL, accountID, kind, value)
+}
+
 const releaseMatchLocksSQL = `
 UPDATE plan_renewal_locks INDEXED BY idx_plan_renewal_locks_active SET released_at_utc = ?, release_note = ?
- WHERE released_at_utc = '' AND matched_ban_id > 0 AND NOT EXISTS (SELECT 1 FROM subscription_ban_matches m JOIN subscription_bans b ON b.id = m.ban_id
-     WHERE m.ban_id = plan_renewal_locks.matched_ban_id AND m.account_id = plan_renewal_locks.account_id AND m.released_at_utc = '' AND b.released_at_utc = '')`
+ WHERE released_at_utc = '' AND (
+   (matched_ban_id > 0 AND NOT EXISTS (SELECT 1 FROM subscription_ban_matches m JOIN subscription_bans b ON b.id = m.ban_id
+     WHERE m.ban_id = plan_renewal_locks.matched_ban_id AND m.account_id = plan_renewal_locks.account_id AND m.released_at_utc = '' AND b.released_at_utc = ''))
+   OR (matched_lock_id > 0 AND EXISTS (SELECT 1 FROM plan_renewal_locks o WHERE o.id = plan_renewal_locks.matched_lock_id AND o.released_at_utc <> '')))`
 
+// releaseMatchLocksTx releases the locks whose match, ban or original lock is
+// released, and forgets the cards and sign-ins that no lock needs.
 func releaseMatchLocksTx(ctx context.Context, conn *sql.Conn, at, note string) error {
-	return txExec(ctx, conn, "release matched plan locks", releaseMatchLocksSQL, at, note)
+	if err := txExec(ctx, conn, "release matched plan locks", releaseMatchLocksSQL, at, note); err != nil {
+		return err
+	}
+	return dropPlanLockSignalsTx(ctx, conn)
+}
+
+func dropPlanLockSignalsTx(ctx context.Context, conn *sql.Conn) error {
+	return txExec(ctx, conn, "drop unused plan lock signals", `
+DELETE FROM plan_lock_signals WHERE NOT `+banMatchingOnSQL+` OR EXISTS (SELECT 1 FROM plan_renewal_locks l WHERE l.id = plan_lock_signals.lock_id AND l.released_at_utc <> '')`)
 }
 
 // matchedRunningPlansQ returns the plans that run on a matched account, for the

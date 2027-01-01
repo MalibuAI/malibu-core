@@ -50,8 +50,8 @@ func TestMatchedPlanStopsAtPeriodEnd(t *testing.T) {
 			_, err := svc.BanSubscriptions(ctx, "acct_x", billing.RenewalLockModeNow, "terms")
 			return err
 		},
-		"ban at period end": func(svc *Service) error {
-			_, err := svc.BanSubscriptions(ctx, "acct_x", billing.RenewalLockModePeriodEnd, "terms")
+		"no ban": func(svc *Service) error {
+			_, err := svc.LockPlanRenewal(ctx, "acct_x", "unlimited", "terms", false)
 			return err
 		},
 	} {
@@ -93,11 +93,11 @@ func TestMatchedPlanStopsAtPeriodEnd(t *testing.T) {
 			if left, err := store.UnfinishedPlanStops(ctx, 10, *now); err != nil || len(left) != 0 {
 				t.Fatalf("unfinished %+v %v", left, err)
 			}
-			if got := notices(); len(got) != 1 || got[0].PeriodEndUTC == "" || !got[0].Banned || got[0].Source != "operator" {
+			if got := notices(); len(got) != 1 || got[0].PeriodEndUTC == "" || got[0].Banned != (name == "ban now") || got[0].Source != "operator" {
 				t.Fatalf("notices %+v", got)
 			}
 			err := restarted.ResumeUnlimited(ctx, "acct_m")
-			if code, _, refused := billing.PlanRefusal(err); !refused || code != billing.SubscriptionsUnavailableCode {
+			if code, _, refused := billing.PlanRefusal(err); !refused || (code == billing.PlanNotRenewedCode) != (name == "no ban") {
 				t.Fatalf("resume: %v", err)
 			}
 
@@ -132,7 +132,7 @@ func (s *releaseAfterList) UnfinishedPlanStopsAfter(ctx context.Context, after b
 func TestMatchReleasedBeforeTheStop(t *testing.T) {
 	svc, store, fake, now, match := matchedPlans(t)
 	ctx := context.Background()
-	if _, err := svc.BanSubscriptions(ctx, "acct_x", billing.RenewalLockModePeriodEnd, "terms"); err != nil {
+	if _, err := svc.LockPlanRenewal(ctx, "acct_x", "unlimited", "terms", false); err != nil {
 		t.Fatal(err)
 	}
 	match()
@@ -151,7 +151,7 @@ func TestMatchReleasedBeforeTheStop(t *testing.T) {
 func TestMatchedUnpaidPlanEnds(t *testing.T) {
 	svc, store, fake, now, match := matchedPlans(t)
 	ctx := context.Background()
-	if _, err := svc.BanSubscriptions(ctx, "acct_x", billing.RenewalLockModePeriodEnd, "terms"); err != nil {
+	if _, err := svc.LockPlanRenewal(ctx, "acct_x", "unlimited", "terms", false); err != nil {
 		t.Fatal(err)
 	}
 	end := now.Add(30 * 24 * time.Hour)
@@ -170,7 +170,7 @@ func TestMatchedUnpaidPlanEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, n := range all {
-		if n.AccountID == "acct_m" && n.EndedAtUTC != "" && n.Banned {
+		if n.AccountID == "acct_m" && n.EndedAtUTC != "" && !n.Banned {
 			return
 		}
 	}

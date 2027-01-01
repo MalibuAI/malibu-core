@@ -96,7 +96,7 @@ func (s *Store) ensureSubscriptionBanMatchTables(ctx context.Context) error {
 			return err
 		}
 	}
-	return s.ensurePlanLockCause(ctx)
+	return s.ensurePlanLockMatchTables(ctx)
 }
 
 const banMatchingOnSQL = `EXISTS (SELECT 1 FROM subscription_ban_matching WHERE id = 1 AND enabled = 1)`
@@ -155,6 +155,9 @@ func bannedAccountsQ(ctx context.Context, q allowanceDB) ([]string, error) {
 // dropUnusedBanSignalsTx drops every signal while matching is off, except a card
 // that is on a Radar list: it goes once it is off that list (ForgetReleasedCard).
 func dropUnusedBanSignalsTx(ctx context.Context, conn *sql.Conn) error {
+	if err := dropPlanLockSignalsTx(ctx, conn); err != nil {
+		return err
+	}
 	return txExec(ctx, conn, "drop unused ban signals", `DELETE FROM subscription_ban_signals WHERE radar_list_id = '' AND NOT `+banMatchingOnSQL)
 }
 
@@ -319,6 +322,11 @@ func (s *Store) noteBanSignals(ctx context.Context, accountID, kind string, valu
 		if err != nil {
 			return err
 		}
+		if !need {
+			if need, err = planLockSignalNewQ(ctx, s.db, accountID, kind, v, now); err != nil {
+				return err
+			}
+		}
 		if need {
 			fresh = append(fresh, v)
 		}
@@ -336,6 +344,9 @@ func (s *Store) noteBanSignals(ctx context.Context, accountID, kind string, valu
 			return err
 		}
 		for _, v := range fresh {
+			if err := notePlanLockSignalTx(ctx, conn, accountID, kind, v, now); err != nil {
+				return err
+			}
 			if ownBan != 0 {
 				if err := txExec(ctx, conn, "remember banned signal", `
 INSERT OR IGNORE INTO subscription_ban_signals (ban_id, kind, value, created_at_utc) VALUES (?, ?, ?, ?)`, ownBan, kind, v, at); err != nil {
@@ -350,29 +361,36 @@ INSERT OR IGNORE INTO subscription_ban_signals (ban_id, kind, value, created_at_
 		if ownBan != 0 {
 			return nil
 		}
-		return insertMatchLocksTx(ctx, conn, now)
+		return insertMatchLocksTx(ctx, conn, now, banLockCandidatesSQL)
 	})
 }
 
-// BansWithoutSignIns lists active bans missing sign-in signals (empty if off).
+// BansWithoutSignIns lists the accounts of active bans, and of non-renewals that
+// match other accounts, that have no sign-in yet, for the gateway to send them;
+// none while matching is off.
 func (s *Store) BansWithoutSignIns(ctx context.Context, limit int) ([]string, error) {
 	accounts, _, err := s.BansWithoutSignInsBefore(ctx, 0, limit)
 	return accounts, err
 }
 
-// BansWithoutSignInsBefore lists up to limit active bans missing sign-in
-// signals strictly older than beforeID (or newest first when beforeID == 0).
-// nextBeforeID is non-zero when more older bans may remain.
+// BansWithoutSignInsBefore lists up to limit accounts of BansWithoutSignIns, those
+// below the cursor beforeID (all when it is 0). nextBeforeID is the cursor of the
+// next page, non-zero when more may remain. Cursors number bans (odd) and
+// non-renewals (even) in one order.
 func (s *Store) BansWithoutSignInsBefore(ctx context.Context, beforeID int64, limit int) ([]string, int64, error) {
 	if limit <= 0 {
 		return nil, 0, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-SELECT b.id, b.account_id FROM subscription_bans b
- WHERE b.released_at_utc = '' AND (?1 = 0 OR b.id < ?1)
-   AND NOT EXISTS (SELECT 1 FROM subscription_ban_signals s WHERE s.ban_id = b.id AND s.kind = 'sign_in')
-   AND `+banMatchingOnSQL+`
- ORDER BY b.id DESC LIMIT ?2`, beforeID, limit)
+SELECT MAX(pos) AS last, account_id FROM (
+  SELECT 2 * b.id + 1 AS pos, b.account_id FROM subscription_bans b
+   WHERE b.released_at_utc = '' AND NOT EXISTS (SELECT 1 FROM subscription_ban_signals s WHERE s.ban_id = b.id AND s.kind = 'sign_in')
+  UNION ALL
+  SELECT 2 * l.id, l.account_id FROM plan_renewal_locks l INDEXED BY idx_plan_renewal_locks_active
+   WHERE `+matchingLockSQL+` AND NOT EXISTS (SELECT 1 FROM plan_lock_signals g WHERE g.lock_id = l.id AND g.kind = 'sign_in'))
+ WHERE `+banMatchingOnSQL+`
+ GROUP BY account_id HAVING ?1 = 0 OR last < ?1
+ ORDER BY last DESC LIMIT ?2`, beforeID, limit)
 	if err != nil {
 		return nil, 0, fmt.Errorf("subscription ban: without sign-ins: %w", err)
 	}
@@ -399,9 +417,9 @@ SELECT b.id, b.account_id FROM subscription_bans b
 }
 
 // ReleaseSubscriptionMatches lifts the account's matches with other accounts'
-// bans, and the plan locks that came with them: an operator found that it
-// belongs to someone else. The same bans never match it again. A ban or lock of
-// the account itself stays.
+// bans and non-renewals, and the plan locks that came with them: an operator
+// found that it belongs to someone else. The same bans and non-renewals never
+// match it again. A ban or lock of the account itself stays.
 func (s *Store) ReleaseSubscriptionMatches(ctx context.Context, accountID, note string, now time.Time) (changed bool, err error) {
 	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
 	if accountID == "" || !validAccountFreezeNote(note) {

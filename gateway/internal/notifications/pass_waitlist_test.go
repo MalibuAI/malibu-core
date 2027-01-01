@@ -36,11 +36,11 @@ func TestRenderPassWaitlist(t *testing.T) {
 		}, []string{"now for $4.99 a month", "until January 5, 10:00 UTC only people in line", "you keep your place"}, []string{"?ref="}},
 		{"open", storage.EmailTemplatePassWaitlistSale, "Malibu Pass is on open sale now", func(n *PassWaitlistNotice) { n.Kind = "open" },
 			[]string{"now for $4.99 a month", "first come, first served", "https://malibu.tech/console/balance/?plan=pass&seat=1"}, []string{"?ref="}},
-		{"connect", storage.EmailTemplatePassWaitlistConnect, "The Malibu Pass waitlist now has numbers. Get yours", func(n *PassWaitlistNotice) { n.Kind, n.Position = "connect", 0 },
-			[]string{"180 days", "$5 of past pay-as-you-go use", "14 days ago", "same address as this one", "&waitlist=1", "you are still on it", "counts from the day you joined", "the front of the line gets seats first", "moves you up 10 places, up to 5 friends"}, []string{"?ref=", "last reminder"}},
-		{"connect without invites", storage.EmailTemplatePassWaitlistConnect, "The Malibu Pass Plus waitlist now has numbers. Get yours", func(n *PassWaitlistNotice) { n.Kind, n.Tier, n.MaxFriends = "connect", "pass_plus", 0 },
+		{"connect", storage.EmailTemplatePassWaitlistConnect, "Get your number for Malibu Pass", func(n *PassWaitlistNotice) { n.Kind, n.Position = "connect", 0 },
+			[]string{"180 days", "$5 of past pay-as-you-go use", "14 days ago", "same address as this one", "&waitlist=1", "counts from the day you joined", "You need one to buy early", "the front of the line gets seats first", "once it is old enough", "passes the same check moves you up 10 places, up to 5 friends"}, []string{"?ref=", "last reminder"}},
+		{"connect without invites", storage.EmailTemplatePassWaitlistConnect, "Get your number for Malibu Pass Plus", func(n *PassWaitlistNotice) { n.Kind, n.Tier, n.MaxFriends = "connect", "pass_plus", 0 },
 			[]string{"Get your number"}, []string{"invite link"}},
-		{"reminder", storage.EmailTemplatePassWaitlistConnectReminder, "Reminder: you have no number for Malibu Pass yet", func(n *PassWaitlistNotice) { n.Kind, n.Position, n.Reminder = "connect", 0, true },
+		{"reminder", storage.EmailTemplatePassWaitlistConnectReminder, "Reminder: your Malibu Pass number is waiting", func(n *PassWaitlistNotice) { n.Kind, n.Position, n.Reminder = "connect", 0, true },
 			[]string{"last reminder"}, nil},
 	} {
 		n := base

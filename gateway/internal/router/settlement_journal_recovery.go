@@ -320,11 +320,17 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		// former primary: it waits like a dispatch-only hold.
 		offline = make([]journal.Record, 0, len(scan.Unsealed))
 		for _, rec := range scan.Unsealed {
-			if p := offlinePaired[rec.RoutedHoldID]; rec.Effect == journal.EffectRoutedOfflineAdmit &&
-				((len(p) == 0 || p[0].Effect != journal.EffectRoutedClose) && now.Sub(rec.WrittenAt()) < s.adoptedDispatchGrace(routedGrace) ||
-					!s.adoptPace.due(rec.Key(), now, adoptPaceInterval)) {
-				summary.Skipped++
-				continue
+			if rec.Effect == journal.EffectRoutedOfflineAdmit {
+				// Grace first: pacing is recorded only for an admit about
+				// to be replayed.
+				if p := offlinePaired[rec.RoutedHoldID]; (len(p) == 0 || p[0].Effect != journal.EffectRoutedClose) && now.Sub(rec.WrittenAt()) < s.adoptedDispatchGrace(routedGrace) {
+					summary.Skipped++
+					continue
+				}
+				if !s.adoptPace.due(rec.Key(), now, adoptPaceInterval) {
+					summary.Skipped++
+					continue
+				}
 			}
 			offline = append(offline, rec)
 		}

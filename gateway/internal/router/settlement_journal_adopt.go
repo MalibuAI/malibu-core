@@ -196,8 +196,12 @@ func (s *Server) revalidateAdopted(ctx context.Context, j SettlementJournal, rec
 			// answered their close (or refused the admit finally): the hold
 			// is decided there, not in a database that may lag. Only video
 			// seals its admit at the job row insert.
-			n++ // local and cheap, but within the same budget
+			// One local seal, once: the adopter-segment seal takes the
+			// effect out of the re-check list.
+			n++
+			summary.Scanned++
 			s.sealSettlementEffectIn(j, rec.Key(), journal.SealSettled)
+			s.tallyRecovery(j, summary, rec, journal.RecoveredSettled, nil)
 			continue
 		}
 		if rec.Effect == journal.EffectMediaAdmit {

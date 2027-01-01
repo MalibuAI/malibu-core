@@ -1316,11 +1316,12 @@ const (
 	// lateAdmitOpenHold seals the offline record without any close: the
 	// request already has another open hold, which its owner closes (or the
 	// coordinator reaper closes at its bound).
-	lateAdmitOpenHold    = "open_hold"
-	lateAdmitSeal        = "seal"
-	lateAdmitRetry       = "retry"         // not counted toward the retry limit
-	lateAdmitRetryLimit  = "retry_limited" // counted; quarantined at the limit
-	lateAdmitUnavailable = "unavailable"   // transport / 5xx
+	lateAdmitOpenHold       = "open_hold"
+	lateAdmitAlreadySettled = "already_settled"
+	lateAdmitSeal           = "seal"
+	lateAdmitRetry          = "retry"         // not counted toward the retry limit
+	lateAdmitRetryLimit     = "retry_limited" // counted; quarantined at the limit
+	lateAdmitUnavailable    = "unavailable"   // transport / 5xx
 )
 
 type lateAdmitResult struct {
@@ -1399,7 +1400,7 @@ func classifyLateAdmit(status int, body []byte, ownHoldID string, zeroBoundClass
 				res.action, res.label = lateAdmitRetryLimit, "open_hold_without_id"
 			}
 		case "routed_request_already_settled":
-			res.action, res.label = lateAdmitSeal, "already_settled"
+			res.action, res.label = lateAdmitAlreadySettled, "already_settled"
 		case "late_admit_not_eligible":
 			res.action, res.label = lateAdmitSeal, "not_eligible"
 		default:
@@ -1744,6 +1745,12 @@ func (s *Server) redriveRoutedOfflineAdmitEffect(ctx context.Context, j Settleme
 	case lateAdmitOpenHold:
 		slog.Warn("routed late admit found another open hold for the request; sealing the offline record without a close (the hold's owner or the coordinator reaper closes it)",
 			"account_id", rec.AccountID, "request_id", rec.RequestID, "hold_id", rec.RoutedHoldID, "open_hold_id", res.openHoldID)
+		s.sealOfflineAdmit(j, rec, paired)
+		s.journalAttempts.clear(key)
+		return journal.RecoveredSettled, nil, routedOfflineSignalOK
+	case lateAdmitAlreadySettled:
+		slog.Warn("routed late admit already settled; sealing the offline record without a duplicate charge",
+			"account_id", rec.AccountID, "request_id", rec.RequestID, "hold_id", rec.RoutedHoldID, "status", status, "code", res.code)
 		s.sealOfflineAdmit(j, rec, paired)
 		s.journalAttempts.clear(key)
 		return journal.RecoveredSettled, nil, routedOfflineSignalOK

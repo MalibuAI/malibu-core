@@ -152,15 +152,20 @@ func RenderPassWaitlist(n PassWaitlistNotice) (template, subject, htmlBody, text
 		body = fmt.Sprintf("**Your friend joined, and you moved up.** You are now number %d in line for %s.\n\n", n.Position, name) + invite + unlimited
 	case "connect":
 		template = storage.EmailTemplatePassWaitlistConnect
-		subject = "Connect GitHub to get your number for " + name
+		subject = "The " + name + " waitlist now has numbers. Get yours"
 		if n.Reminder {
 			template = storage.EmailTemplatePassWaitlistConnectReminder
 			subject = "Reminder: you have no number for " + name + " yet"
 		}
-		body = fmt.Sprintf("**You are on the %s waitlist, but you do not have a number yet.** You need a number to buy a Pass.\n\n", name) +
-			"**Connect GitHub to get it:** " + passWaitlistBillingURL + n.Tier + "&waitlist=1\n\n" +
+		moveUp := ""
+		if n.PlacesPerFriend > 0 && n.MaxFriends > 1 {
+			moveUp = fmt.Sprintf("**Move closer to the front:** you get an invite link, and each friend who joins with it moves you up %d places, up to %d friends.\n\n", n.PlacesPerFriend, n.MaxFriends)
+		}
+		body = fmt.Sprintf("You joined the %s waitlist, and you are still on it. Your place counts from the day you joined.\n\n", name) +
+			"**What is new:** everyone in line now gets a number. When a sale opens, the front of the line gets seats first.\n\n" +
+			"**Get your number: connect GitHub.** It takes a minute and keeps bots out of the line: " + passWaitlistBillingURL + n.Tier + "&waitlist=1\n\n" +
+			moveUp +
 			"Your GitHub account must be at least 180 days old, and its primary email must be verified and the same address as this one. Otherwise it opens a separate Malibu account.\n\n" +
-			"Your place counts from the day you joined the waitlist.\n\n" +
 			"No GitHub account? $5 of past pay-as-you-go use also counts, if your first payment was at least 14 days ago.\n\n"
 		if n.Reminder {
 			body += "This is the last reminder we send about this.\n\n"

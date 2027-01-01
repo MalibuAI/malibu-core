@@ -118,6 +118,11 @@ type routerBackendManager struct {
 	baseModels             []config.RouterBackendModelConfig
 	dynamicRelayRoutes     []GatewayPolicyRelayRoute
 	dynamicRelayModels     []config.RouterBackendModelConfig
+	dynamicVideoRoutes     []GatewayPolicyVideoRelayRoute
+	dynamicVideoModels     []config.RouterBackendVideoModelConfig
+	mergedVideoModels      atomic.Pointer[[]config.RouterBackendVideoModelConfig]
+	retainedVideoKeys      atomic.Pointer[map[string]retainedVideoKeyEntry]
+	retainedVideoTTL       atomic.Pointer[map[string]retainedVideoTTLEntry]
 	discoveredModels       []config.RouterBackendModelConfig
 	discoveredBySource     map[string][]config.RouterBackendModelConfig
 	discoveredPresence     map[string]discoveredFieldPresence
@@ -404,6 +409,8 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 		time.Time{},
 	)
 	mgr.state.Store(initial)
+	staticVideos := append([]config.RouterBackendVideoModelConfig(nil), cfg.VideoModels...)
+	mgr.mergedVideoModels.Store(&staticVideos)
 	return mgr
 }
 

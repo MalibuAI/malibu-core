@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS account_payer_wallets (
     PRIMARY KEY(account_id, wallet_key)
 );
 CREATE INDEX IF NOT EXISTS idx_account_payer_wallets_key ON account_payer_wallets(wallet_key);
+-- When the GitHub user of an account signed up at GitHub.
+CREATE TABLE IF NOT EXISTS account_github_ages (
+    account_id TEXT PRIMARY KEY,
+    github_user_id INTEGER NOT NULL,
+    github_created_at_utc TEXT NOT NULL
+);
 `
 
 // BuyerGift is the gift an account received. UsedCredits is the part already
@@ -61,6 +67,66 @@ type BuyerGiftOffer struct {
 	MaxCredits int64 `json:"max_credits"`
 	CryptoBps  int64 `json:"crypto_bps,omitempty"`
 	CardBps    int64 `json:"card_bps,omitempty"`
+	// CryptoLocked says why a crypto top-up brings nothing yet, and
+	// CryptoLockedBps what it would bring.
+	CryptoLocked    string `json:"crypto_locked,omitempty"`
+	CryptoLockedBps int64  `json:"crypto_locked_bps,omitempty"`
+}
+
+// A crypto payer can use a new wallet every time, so the crypto gift needs a GitHub
+// sign-in that is at least this old.
+const buyerGiftGitHubMinAge = 90 * 24 * time.Hour
+
+const (
+	buyerGiftGitHubMissing = "github_missing"
+	buyerGiftGitHubUnknown = "github_age_unknown" // the next GitHub sign-in tells
+	buyerGiftGitHubTooNew  = "github_too_new"
+)
+
+// SyncAccountGitHubAge records the verified GitHub user of an account and when that
+// user signed up at GitHub.
+func (s *Store) SyncAccountGitHubAge(ctx context.Context, accountID string, githubUserID int64, createdAt, now time.Time) error {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" || githubUserID <= 0 || createdAt.IsZero() {
+		return nil
+	}
+	created := createdAt.UTC().Format(time.RFC3339)
+	if known, err := hasRow(ctx, s.db, "github age", `
+SELECT EXISTS(SELECT 1 FROM account_github_ages a JOIN account_github_links l ON l.account_id = a.account_id AND l.github_user_id = a.github_user_id
+               WHERE a.account_id = ? AND a.github_user_id = ? AND a.github_created_at_utc = ?)`, accountID, githubUserID, created); err == nil && known {
+		return nil // no write lock
+	}
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO account_github_ages (account_id, github_user_id, github_created_at_utc) VALUES (?, ?, ?)
+ON CONFLICT(account_id) DO UPDATE SET github_user_id = excluded.github_user_id, github_created_at_utc = excluded.github_created_at_utc`, accountID, githubUserID, created); err != nil {
+			return fmt.Errorf("buyer gift: record github age: %w", err)
+		}
+		return syncAccountGitHubTx(ctx, conn, accountID, githubUserID, now)
+	})
+}
+
+// cryptoGiftLockQ returns why the account gets no crypto gift yet, or "".
+func cryptoGiftLockQ(ctx context.Context, q allowanceDB, accountID string, now time.Time) (string, error) {
+	var raw string
+	err := q.QueryRowContext(ctx, `
+SELECT COALESCE(a.github_created_at_utc, '') FROM account_github_links l
+  LEFT JOIN account_github_ages a ON a.account_id = l.account_id AND a.github_user_id = l.github_user_id
+ WHERE l.account_id = ? AND l.github_user_id > 0`, accountID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return buyerGiftGitHubMissing, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("buyer gift: github age: %w", err)
+	}
+	created, err := time.Parse(time.RFC3339, raw)
+	switch {
+	case err != nil:
+		return buyerGiftGitHubUnknown, nil
+	case now.Sub(created) < buyerGiftGitHubMinAge:
+		return buyerGiftGitHubTooNew, nil
+	}
+	return "", nil
 }
 
 // BuyerGiftSummary is what a referred buyer sees. Each part is null when there is
@@ -643,6 +709,14 @@ SELECT referrer_account_id, blocked_reason, attributed_at_utc, first_deposit_bon
 	}
 	if offer.MaxCredits <= 0 || offer.CryptoBps+offer.CardBps <= 0 {
 		return out, nil
+	}
+	if offer.CryptoBps > 0 {
+		if offer.CryptoLocked, err = cryptoGiftLockQ(ctx, q, accountID, now); err != nil {
+			return out, err
+		}
+		if offer.CryptoLocked != "" {
+			offer.CryptoLockedBps, offer.CryptoBps = offer.CryptoBps, 0
+		}
 	}
 	if payer, err := buyerGiftPayerQ(ctx, q, accountID, referrer, now.UTC()); err != nil || payer.refused {
 		return out, err

@@ -424,6 +424,40 @@ func TestBuyerGiftOnePersonOneGift(t *testing.T) {
 	}
 }
 
+// A crypto top-up brings the gift only with a GitHub sign-in of 90 days or more.
+func TestBuyerGiftCryptoNeedsOldGitHub(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	mx(t, s, `DELETE FROM account_github_ages`)
+	mx(t, s, `DELETE FROM account_github_links`)
+	lock := func(want string) {
+		t.Helper()
+		o := bgSummary(t, s, "u1", now).Offer
+		if o == nil || o.CryptoLocked != want || (o.CryptoBps > 0) != (want == "") || (o.CryptoLockedBps > 0) != (want != "") || o.CardBps <= 0 {
+			t.Fatalf("want %q, offer %+v", want, o)
+		}
+	}
+	pay := func(nonce string, want int64) {
+		t.Helper()
+		seedAdditionalPrepaidDeposit(t, s, "u1", nonce, 20_000_000, now)
+		bgPromo(t, s, "u1", want, now)
+	}
+	lock("github_missing")
+	pay("n1", 0)
+	ok(t, s.SyncAccountGitHub(ctx, "u1", 5, now))
+	lock("github_age_unknown")
+	pay("n2", 0)
+	ok(t, s.SyncAccountGitHubAge(ctx, "u1", 5, now.Add(-90*24*time.Hour+time.Minute), now))
+	lock("github_too_new")
+	pay("n3", 0)
+	// The age of another GitHub user does not count.
+	ok(t, s.SyncAccountGitHubAge(ctx, "u1", 5, now.Add(-90*24*time.Hour), now))
+	ok(t, s.SyncAccountGitHub(ctx, "u1", 6, now))
+	lock("github_age_unknown")
+	ok(t, s.SyncAccountGitHubAge(ctx, "u1", 6, now.Add(-90*24*time.Hour), now))
+	lock("")
+	pay("n4", 2_000_000)
+}
+
 // Only what is left of the gift itself is taken back. The card comes with the
 // second webhook of a payment made before the gift, and the earlier gift is blocked.
 func TestBuyerGiftReclaimKeepsOtherPromoCredit(t *testing.T) {

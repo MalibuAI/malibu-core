@@ -216,6 +216,10 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   returned.
 - A top-up whose card or wallet is not known yet is tried again for 7 days and
   then brings no gift.
+- A crypto top-up brings the gift only to an account with a GitHub sign-in whose
+  GitHub user is at least 90 days old. The gateway sends the verified creation time
+  as `X-MacProvider-GitHub-Created-At`. Card top-ups and older referrals do not need
+  it. Without it the top-up is credited in full and the gift stays open.
 - Accounts that share a card, Alipay or WeChat Pay account, verified wallet, or
   GitHub or Google sign-in count as one person, who gets one gift. When this shows
   only after a gift was given, at any time, the earliest gift stays and the later
@@ -224,7 +228,9 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
 - `GET /v1/affiliate/gifts` tells a buyer what it got and can still get: `gift`
   (`credits`, `taken_credits`, `used_credits`, `granted_at_utc`) and `offer`
   (`max_credits`, optional `crypto_bps` and `card_bps`), each null when there is
-  none. When the program is off, the endpoint still returns `200` with an existing
+  none. While the GitHub rule stops the crypto gift, `crypto_locked`
+  (`github_missing`, `github_age_unknown` or `github_too_new`) and
+  `crypto_locked_bps` replace `crypto_bps`. When the program is off, the endpoint still returns `200` with an existing
   `gift` and no `offer`. It MUST NOT offer a gift or rate the next top-up would not
   bring.
 

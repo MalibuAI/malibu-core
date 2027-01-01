@@ -1184,6 +1184,9 @@ SELECT EXISTS(
 		return 0, false, err
 	}
 	if newTerms {
+		if lock, err := cryptoGiftLockQ(ctx, conn, accountID, now); err != nil || lock != "" {
+			return 0, false, err
+		}
 		if payer, err := buyerGiftPayerQ(ctx, conn, accountID, referrerID, now); err != nil || payer.refused {
 			return 0, false, err
 		}

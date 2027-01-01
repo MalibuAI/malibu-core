@@ -661,6 +661,11 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ? AND car
 		{name: "buyer gift for dedupe", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
 SELECT credits - taken_credits - collected_credits, granted_at_utc, status = 'granted' FROM affiliate_buyer_gifts WHERE account_id = ?`, want: []string{"(account_id=?)"}},
+		{name: "buyer gift github age", class: "hot", src: "affiliate_buyer_gifts.go",
+			sql: `
+SELECT COALESCE(a.github_created_at_utc, '') FROM account_github_links l
+  LEFT JOIN account_github_ages a ON a.account_id = l.account_id AND a.github_user_id = l.github_user_id
+ WHERE l.account_id = ? AND l.github_user_id > 0`, want: []string{"(account_id=?)"}},
 		{name: "promo credit after the buyer gift", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
 SELECT COALESCE(SUM(amount_credits), 0) FROM promo_credit_events

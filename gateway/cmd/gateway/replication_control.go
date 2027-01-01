@@ -657,6 +657,9 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		Databases: promSummary.Databases,
 	}
 	if !req.DryRun {
+		if syncFinal {
+			c.markJournalPlannedPromote()
+		}
 		c.promoted.Store(true)
 		c.halt()
 		keepHalted = true

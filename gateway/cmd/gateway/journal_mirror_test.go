@@ -788,6 +788,22 @@ func TestJournalMirrorRejectsBadChunks(t *testing.T) {
 			h.Set(replica.JournalSHA256Header, hex.EncodeToString(sum[:]))
 			return body
 		}},
+		{"another record version", "bad_record", func(h http.Header, b []byte) []byte {
+			body := append([]byte(`{"v":2,"kind":"effect"}`+"\n"), b...)
+			sum := sha256.Sum256(body)
+			h.Set(replica.JournalEndHeader, fmt.Sprint(len(body)))
+			h.Set(replica.JournalDurableHeader, fmt.Sprint(len(body)))
+			h.Set(replica.JournalSHA256Header, hex.EncodeToString(sum[:]))
+			return body
+		}},
+		{"an unknown kind", "bad_record", func(h http.Header, b []byte) []byte {
+			body := append([]byte(`{"v":1,"kind":"other"}`+"\n"), b...)
+			sum := sha256.Sum256(body)
+			h.Set(replica.JournalEndHeader, fmt.Sprint(len(body)))
+			h.Set(replica.JournalDurableHeader, fmt.Sprint(len(body)))
+			h.Set(replica.JournalSHA256Header, hex.EncodeToString(sum[:]))
+			return body
+		}},
 		{"no whole record", "bad_record", func(h http.Header, b []byte) []byte {
 			body := b[:len(b)-1]
 			sum := sha256.Sum256(body)
@@ -1349,6 +1365,16 @@ func TestJournalMirrorForeignFilesAreArchived(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(mirror, "adopt.pending"), []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A torn tail in it is left as is (archived, never cut), and a hidden
+	// file is neither a segment nor foreign.
+	for name, b := range mirrorSegments(t, mirror) {
+		if err := os.WriteFile(filepath.Join(mirror, name), append(b, `{"v":1,"ki`...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(mirror, ".DS_Store"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	held := mirrorSegments(t, mirror)
 	f = p.follower(mirror)
 	defer func() { _ = f.Close() }()
@@ -1444,14 +1470,14 @@ func TestJournalMirrorSettledMirrorIsNotArchivedOnRoleFlip(t *testing.T) {
 	other.seal(other.keys[1])
 	other.effect(journal.EffectSettle)
 	other.seal(other.keys[2])
+	other.restart() // Close fsyncs the last seal
 	converge(t, f)
-	// Seal the last one with a durable barrier that is itself sealed.
 	third := newMirrorPrimary(t, 4096)
 	third.gen.Store("aaaaaaaaaaaa/9")
 	third.effect(journal.EffectMediaAdmit)
 	_ = f.Close()
 	if n := len(unsealedKeys(t, mirror)); n != 0 {
-		t.Skipf("setup: mirror still shows %d unsealed", n)
+		t.Fatalf("setup: mirror still shows %d unsealed", n)
 	}
 	f = third.follower(mirror)
 	converge(t, f)
@@ -1547,5 +1573,252 @@ func TestJournalMirrorPrimaryLosingItsJournalArchives(t *testing.T) {
 				t.Fatalf("archive shows %d unsealed, want 5", n)
 			}
 		})
+	}
+}
+
+// After a promote with a final sync the mirror is marked: when the gateway
+// is a standby again, a newer generation that shares no segment with it
+// does not archive it although its last effects show unsealed (seals the
+// primary never fsynced). The old segments go and the mark is cleared.
+func TestJournalMirrorPlannedPromoteMarkAvoidsArchive(t *testing.T) {
+	h := newPromoteHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.ctrl.runJournalMirror(ctx)
+	h.waitMirror(t, h.p.effect(journal.EffectSettle)) // unsealed in the mirror
+	h.promote(t)
+	src, ok, err := replica.ReadJournalMirrorSource(h.mirror)
+	if err != nil || !ok || src.Closed != replica.JournalClosedPlannedPromote {
+		t.Fatalf("source after promote %+v ok=%v err=%v", src, ok, err)
+	}
+	if n := len(unsealedKeys(t, h.mirror)); n == 0 {
+		t.Fatal("setup: the mirror shows nothing unsealed")
+	}
+	// Days later the other gateway, restarted, is the primary again; the
+	// segments the mirror holds are long pruned.
+	next := newMirrorPrimary(t, 4096)
+	gen := strings.SplitN(h.p.gen.Load().(string), "/", 2)
+	next.gen.Store(gen[0] + "/99")
+	next.effect(journal.EffectRoutedDispatch)
+	f := next.follower(h.mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	if a, _ := filepath.Glob(h.mirror + ".*"); len(a) != 0 {
+		t.Fatalf("a planned-promote mirror was archived: %v", a)
+	}
+	assertMirrorEqual(t, next, h.mirror)
+	if src, _, _ := replica.ReadJournalMirrorSource(h.mirror); src.Closed != "" || src.LastGeneration != 99 {
+		t.Fatalf("source after the old segments went %+v", src)
+	}
+	// Without the mark the same flip archives (the control).
+	h2 := newPromoteHarness(t)
+	go h2.ctrl.runJournalMirror(ctx)
+	h2.waitMirror(t, h2.p.effect(journal.EffectSettle))
+	h2.promote(t)
+	src2, _, _ := replica.ReadJournalMirrorSource(h2.mirror)
+	src2.Closed = ""
+	b, _ := json.Marshal(src2)
+	if err := os.WriteFile(filepath.Join(h2.mirror, replica.JournalMirrorSourceFile), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	next2 := newMirrorPrimary(t, 4096)
+	gen2 := strings.SplitN(h2.p.gen.Load().(string), "/", 2)
+	next2.gen.Store(gen2[0] + "/99")
+	next2.effect(journal.EffectRoutedDispatch)
+	f2 := next2.follower(h2.mirror)
+	defer func() { _ = f2.Close() }()
+	converge(t, f2)
+	if a, _ := filepath.Glob(h2.mirror + ".*"); len(a) != 1 {
+		t.Fatalf("control: archives %v, want one", a)
+	}
+}
+
+// When a pass-end deletion must archive and archiving is refused, the
+// mirror stops growing at the cap: the segments waiting for deletion count.
+func TestJournalMirrorRefusedArchiveStaysUnderCap(t *testing.T) {
+	p := newMirrorPrimary(t, 1500)
+	parent := t.TempDir()
+	mirror := filepath.Join(parent, replica.JournalMirrorDirName)
+	for i := 0; i < 5; i++ {
+		p.effect(journal.EffectSettle)
+	}
+	f := p.follower(mirror)
+	f.Cap = 20000
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	for i := 0; i < replica.JournalMaxArchives; i++ {
+		if err := os.Mkdir(filepath.Join(parent, fmt.Sprintf("%s.%d", replica.JournalMirrorDirName, 100+i)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// An operator copy is not an archive.
+	if err := os.Mkdir(mirror+".bak", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The primary's journal is emptied (same identity), then churns.
+	if err := p.journal().Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(p.dir); err != nil {
+		t.Fatal(err)
+	}
+	p.open()
+	for round := 0; round < 40; round++ {
+		var ks []journal.Key
+		for i := 0; i < 4; i++ {
+			ks = append(ks, p.effect(journal.EffectSettle))
+		}
+		for _, k := range ks {
+			p.seal(k)
+		}
+		p.effect(journal.EffectSettle)
+		p.prune()
+		_, _ = f.Pass(context.Background())
+		var total int
+		for _, b := range mirrorSegmentsIfAny(t, mirror) {
+			total += len(b)
+		}
+		if int64(total) > f.Cap {
+			t.Fatalf("round %d: mirror %d bytes past the cap %d (%+v)", round, total, f.Cap, f.Status())
+		}
+	}
+	if st := f.Status(); st.PullErrors["archive_limit"] == 0 {
+		t.Fatalf("archiving was never refused: %+v", st)
+	}
+	if n := len(unsealedKeys(t, mirror)); n < 5 {
+		t.Fatalf("the unsealed effects were lost: %d", n)
+	}
+}
+
+// A prefix mismatch whose segment the primary then prunes does not leave
+// verify_mismatch behind.
+func TestJournalMirrorMismatchClearsWhenSegmentGoes(t *testing.T) {
+	p := newMirrorPrimary(t, 1500)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	var ks []journal.Key
+	for i := 0; i < 8; i++ {
+		ks = append(ks, p.effect(journal.EffectSettle))
+	}
+	f := p.follower(mirror)
+	converge(t, f)
+	_ = f.Close()
+	names := sortedKeys(mirrorSegments(t, mirror))
+	first := names[0]
+	b, _ := os.ReadFile(filepath.Join(mirror, first))
+	i := bytes.Index(b, []byte(`"window_date":"2027-01-01"`)) + len(`"window_date":"2027-0`)
+	b[i] = '9' // outside the record key
+	if err := os.WriteFile(filepath.Join(mirror, first), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Fetching it again fails.
+	p.setWrap(func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, first) && r.URL.Query().Get("from") == "0" && r.URL.Query().Get("verify_to") == "" {
+				http.Error(w, "busy", http.StatusServiceUnavailable)
+				return
+			}
+			h.ServeHTTP(w, r)
+		})
+	})
+	f = p.follower(mirror) // a fresh follower checks every prefix
+	defer func() { _ = f.Close() }()
+	_, _ = f.Pass(context.Background())
+	if st := f.Status(); st.LastError != "verify_mismatch" {
+		t.Fatalf("after the mismatch %+v", st)
+	}
+	p.setWrap(nil)
+	for _, k := range ks {
+		p.seal(k)
+	}
+	p.effect(journal.EffectSettle)
+	f.VerifyInterval = time.Hour // keep the mismatch until the prune
+	converge(t, f)
+	if st := f.Status(); st.LastError != "verify_mismatch" {
+		t.Fatalf("setup: mismatch repaired before the prune %+v", st)
+	}
+	p.prune()
+	if _, ok := p.served()[first]; ok {
+		t.Fatal("setup: segment not pruned")
+	}
+	converge(t, f)
+	f.VerifyInterval = time.Nanosecond
+	converge(t, f)
+	if st := f.Status(); st.LastError != "" || !st.Verified {
+		t.Fatalf("status after the segment went %+v", st)
+	}
+	if a, _ := filepath.Glob(mirror + ".*"); len(a) != 0 {
+		t.Fatalf("setup: archived %v", a)
+	}
+	assertMirrorEqual(t, p, mirror)
+}
+
+// A database id change on an empty mirror reuses it: no archive.
+func TestJournalMirrorEmptyMirrorIsReused(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	parent := t.TempDir()
+	mirror := filepath.Join(parent, replica.JournalMirrorDirName)
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	if len(mirrorSegmentsIfAny(t, mirror)) != 0 {
+		t.Fatal("setup: mirror not empty")
+	}
+	p.gen.Store("bbbbbbbbbbbb/1")
+	p.effect(journal.EffectSettle)
+	converge(t, f)
+	if a, _ := filepath.Glob(mirror + ".*"); len(a) != 0 {
+		t.Fatalf("an empty mirror was archived: %v", a)
+	}
+	if src, _, _ := replica.ReadJournalMirrorSource(mirror); src.DatabaseID != "bbbbbbbbbbbb" {
+		t.Fatalf("source %+v", src)
+	}
+	assertMirrorEqual(t, p, mirror)
+}
+
+// A hidden file alone does not make a mirror foreign.
+func TestJournalMirrorHiddenFileIsIgnored(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	mirror := filepath.Join(t.TempDir(), replica.JournalMirrorDirName)
+	p.effect(journal.EffectSettle)
+	f := p.follower(mirror)
+	converge(t, f)
+	_ = f.Close()
+	if err := os.WriteFile(filepath.Join(mirror, ".DS_Store"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.effect(journal.EffectSettle)
+	f = p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	if a, _ := filepath.Glob(mirror + ".*"); len(a) != 0 {
+		t.Fatalf("archived for a hidden file: %v", a)
+	}
+	assertMirrorEqual(t, p, mirror)
+}
+
+// Only the follower's own <dir>.<unix-ts>[-N] archives count toward the
+// limit; an operator's copy or a later binary's adopted directory do not.
+func TestJournalMirrorArchiveCountIgnoresOtherCopies(t *testing.T) {
+	p := newMirrorPrimary(t, 4096)
+	parent := t.TempDir()
+	mirror := filepath.Join(parent, replica.JournalMirrorDirName)
+	p.effect(journal.EffectSettle)
+	f := p.follower(mirror)
+	defer func() { _ = f.Close() }()
+	converge(t, f)
+	for i := 0; i < replica.JournalMaxArchives-1; i++ {
+		if err := os.Mkdir(fmt.Sprintf("%s.%d", mirror, 100+i), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, other := range []string{".bak", ".adopted.123"} {
+		if err := os.Mkdir(mirror+other, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.gen.Store("bbbbbbbbbbbb/1")
+	converge(t, f)
+	if src, _, _ := replica.ReadJournalMirrorSource(mirror); src.DatabaseID != "bbbbbbbbbbbb" {
+		t.Fatalf("the last archive slot was refused: %+v %+v", src, f.Status())
 	}
 }

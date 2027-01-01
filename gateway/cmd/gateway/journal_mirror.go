@@ -216,6 +216,12 @@ func (c *standbyController) pauseJournal(ctx context.Context) error {
 		return nil
 	}
 	c.journal.cancelActive()
+	// An idle loop answers at once, even with ctx already done.
+	select {
+	case <-c.journal.sem:
+		return nil
+	default:
+	}
 	select {
 	case <-c.journal.sem:
 		return nil
@@ -262,6 +268,18 @@ func (c *standbyController) finalJournalPull(parent context.Context) {
 
 // stopJournal closes the follower for good (the standby halted). The
 // caller holds the mirror, so no pass runs.
+// markJournalPlannedPromote records, before stopJournal, that this gateway
+// was promoted with a final sync: its mirror is then reused, not archived,
+// when it becomes a standby again (replica.JournalClosedPlannedPromote).
+func (c *standbyController) markJournalPlannedPromote() {
+	if c.journal == nil {
+		return
+	}
+	if err := c.journal.f.MarkPlannedPromote(); err != nil {
+		slog.Warn("replication standby: journal mirror planned-promote mark failed", "error", err)
+	}
+}
+
 func (c *standbyController) stopJournal() {
 	if c.journal == nil {
 		return

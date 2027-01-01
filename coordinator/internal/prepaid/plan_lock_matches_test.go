@@ -2,7 +2,6 @@ package prepaid
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"testing"
 	"time"
@@ -52,7 +51,7 @@ func TestMatchedPlanStopsAtPeriodEnd(t *testing.T) {
 			return err
 		},
 		"no ban": func(svc *Service) error {
-			_, err := svc.LockPlanRenewal(ctx, "acct_x", "unlimited", "terms", false)
+			_, err := svc.LockPlanRenewal(ctx, "acct_x", "unlimited", "terms")
 			return err
 		},
 	} {
@@ -133,7 +132,7 @@ func (s *releaseAfterList) UnfinishedPlanStopsAfter(ctx context.Context, after b
 func TestMatchReleasedBeforeTheStop(t *testing.T) {
 	svc, store, fake, now, match := matchedPlans(t)
 	ctx := context.Background()
-	if _, err := svc.LockPlanRenewal(ctx, "acct_x", "unlimited", "terms", false); err != nil {
+	if _, err := svc.LockPlanRenewal(ctx, "acct_x", "unlimited", "terms"); err != nil {
 		t.Fatal(err)
 	}
 	match()
@@ -152,7 +151,7 @@ func TestMatchReleasedBeforeTheStop(t *testing.T) {
 func TestMatchedUnpaidPlanEnds(t *testing.T) {
 	svc, store, fake, now, match := matchedPlans(t)
 	ctx := context.Background()
-	if _, err := svc.LockPlanRenewal(ctx, "acct_x", "unlimited", "terms", false); err != nil {
+	if _, err := svc.LockPlanRenewal(ctx, "acct_x", "unlimited", "terms"); err != nil {
 		t.Fatal(err)
 	}
 	end := now.Add(30 * 24 * time.Hour)
@@ -178,8 +177,8 @@ func TestMatchedUnpaidPlanEnds(t *testing.T) {
 	t.Fatalf("notices %+v", all)
 }
 
-// A matched non-renewal lock on an account with no running plan must not hide
-// ErrRenewalLockNoPlan when an operator locks that account directly.
+// A matched non-renewal lock on an account with no running plan must not swallow
+// an operator's own direct refusal of that account.
 func TestLockPlanRenewalDoesNotSwallowMatchedLock(t *testing.T) {
 	svc, store, fake, now := newUnlimitedTestService(t)
 	ctx := context.Background()
@@ -192,13 +191,31 @@ func TestLockPlanRenewalDoesNotSwallowMatchedLock(t *testing.T) {
 	if err := store.SetSubscriptionBanMatching(ctx, true, *now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.LockPlanRenewal(ctx, "acct_x", "unlimited", "terms", false); err != nil {
+	if _, err := svc.LockPlanRenewal(ctx, "acct_x", "unlimited", "terms"); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.NoteSubscriptionCard(ctx, "acct_m", "fp_x", *now); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.LockPlanRenewal(ctx, "acct_m", "unlimited", "own lock", false); !errors.Is(err, ErrRenewalLockNoPlan) {
-		t.Fatalf("got %v, want ErrRenewalLockNoPlan", err)
+	if changed, err := svc.LockPlanRenewal(ctx, "acct_m", "unlimited", "own lock"); err != nil || !changed {
+		t.Fatalf("got changed=%t err=%v, want changed=true nil", changed, err)
+	}
+	st, err := store.RenewalLockStatusFor(ctx, "acct_m", *now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var own, matched bool
+	for _, l := range st.Locks {
+		if l.ReleasedAtUTC != "" || l.Plan != "unlimited" {
+			continue
+		}
+		if l.MatchedLockID == 0 && l.MatchedBanID == 0 {
+			own = true
+		} else {
+			matched = true
+		}
+	}
+	if !own || !matched {
+		t.Fatalf("locks %+v: want both own and matched active locks", st.Locks)
 	}
 }

@@ -154,7 +154,7 @@ func TestUnbanKeepsOtherLocks(t *testing.T) {
 			t.Fatal("a lock was taken off its ban")
 		}
 		unban(true)
-		active, err := store.ActiveRenewalLocks(ctx)
+		active, err := store.listRenewalLocks(ctx, `WHERE released_at_utc = ''`)
 		if err != nil || len(active) != 2 || active[0].Source != RenewalLockSourceAutomatic || active[1].Plan != "unlimited" || active[1].Mode != "period_end" || active[0].BanID != 0 || active[1].BanID != 0 {
 			t.Fatalf("active after the ban %+v %v", active, err)
 		}

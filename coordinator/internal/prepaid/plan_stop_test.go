@@ -281,7 +281,13 @@ func TestStopClosesOnlyPlanPages(t *testing.T) {
 					t.Fatal(err)
 				}
 				p.fake.openPages = []any{page("cs_unlimited", "acct_x", "unlimited"), page("cs_pass", "acct_x", "pass"), page("cs_topup", "acct_x", ""), page("cs_other", "acct_y", plan)}
-				if _, err := p.LockPlanRenewal(ctx, "acct_x", plan, "terms", ban); err != nil {
+				var err error
+				if ban {
+					_, err = p.BanSubscriptions(ctx, "acct_x", billing.RenewalLockModePeriodEnd, "terms")
+				} else {
+					_, err = p.LockPlanRenewal(ctx, "acct_x", plan, "terms")
+				}
+				if err != nil {
 					t.Fatal(err)
 				}
 				for id, want := range map[string]bool{"cs_unlimited": ban || plan == "unlimited", "cs_pass": ban || plan == "pass", "cs_topup": false, "cs_other": false} {
@@ -421,7 +427,13 @@ func TestPlanStopHasTimeLimit(t *testing.T) {
 			p := startPlan(t, plan)
 			ds := &deadlineStore{Store: p.store}
 			p.Service.store = ds
-			if _, err := p.LockPlanRenewal(context.Background(), "acct_x", plan, "terms", ban); err != nil {
+			var err error
+			if ban {
+				_, err = p.BanSubscriptions(context.Background(), "acct_x", billing.RenewalLockModePeriodEnd, "terms")
+			} else {
+				_, err = p.LockPlanRenewal(context.Background(), "acct_x", plan, "terms")
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			if ds.left <= 0 || ds.left > 2*planStopCap {
@@ -484,7 +496,7 @@ func TestEventOfAnotherAccountIsRefused(t *testing.T) {
 func TestLockPlanRenewalChecksNoteFirst(t *testing.T) {
 	svc, _, _, _ := newUnlimitedTestService(t)
 	for _, note := range []string{"", " ", "a\x00b", strings.Repeat("n", 501)} {
-		if _, err := svc.LockPlanRenewal(context.Background(), "acct_none", billing.RenewalLockPlanPass, note, false); !errors.Is(err, billing.ErrPlanInvalidInput) {
+		if _, err := svc.LockPlanRenewal(context.Background(), "acct_none", billing.RenewalLockPlanPass, note); !errors.Is(err, billing.ErrPlanInvalidInput) {
 			t.Fatalf("note %q: %v", note, err)
 		}
 	}

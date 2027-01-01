@@ -155,12 +155,10 @@ func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billi
 	resellerAdmin := plansapi.NewResellerAdminHandler(deps)
 	mux.Handle(plansapi.AdminResellerAccountsPath, resellerAdmin)
 	mux.Handle(plansapi.AdminResellerAccountsPath+"/", resellerAdmin)
-	nonRenewal := plansapi.NewPlanNonRenewalHandler(deps)
-	mux.Handle(plansapi.AdminPlanNonRenewalPath, nonRenewal)
-	mux.Handle(plansapi.AdminPlanNonRenewalClearPath, nonRenewal)
-	mux.Handle(plansapi.AdminAccountSubscriptionBanPath, nonRenewal)
-	mux.Handle(plansapi.AdminAccountSubscriptionUnbanPath, nonRenewal)
-	mux.Handle(plansapi.AdminAccountSubscriptionMatchPath, nonRenewal)
+	refusal := plansapi.NewPlanNonRenewalHandler(deps)
+	mux.Handle(plansapi.AdminSubscriptionRefusalPath, refusal)
+	mux.Handle(plansapi.AdminSubscriptionRefusalClearPath, refusal)
+	mux.Handle(plansapi.AdminSubscriptionRefusalMatchPath, refusal)
 }
 
 // mountPartnersAdmin mounts the operator-only resale partner routes and starts

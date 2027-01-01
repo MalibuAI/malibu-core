@@ -23,14 +23,11 @@ type stubRenewalLocker struct {
 	err   error
 }
 
-func (s stubRenewalLocker) LockPlanRenewal(ctx context.Context, accountID, plan, note string, ban bool) (bool, error) {
+func (s stubRenewalLocker) LockPlanRenewal(ctx context.Context, accountID, plan, note string) (bool, error) {
 	if s.err != nil {
 		return false, s.err
 	}
-	if ban {
-		return s.store.BanSubscriptions(ctx, accountID, note, s.now)
-	}
-	return s.store.LockPlanRenewal(ctx, accountID, plan, billing.RenewalLockSourceOperator, billing.RenewalLockModePeriodEnd, "", note, s.now)
+	return s.store.RefusePlan(ctx, accountID, plan, note, s.now)
 }
 
 func (s stubRenewalLocker) BanSubscriptions(ctx context.Context, accountID, _, note string) (bool, error) {
@@ -40,94 +37,7 @@ func (s stubRenewalLocker) BanSubscriptions(ctx context.Context, accountID, _, n
 	return s.store.BanSubscriptions(ctx, accountID, note, s.now)
 }
 
-func TestPlanNonRenewalAdminRoutes(t *testing.T) {
-	store := openTestBillingStore(t)
-	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-	deps := AdminDeps{OperatorKey: "op-secret", Store: store, RenewalLocker: stubRenewalLocker{store: store, now: now}, Logger: zerolog.Nop(), Now: func() time.Time { return now }}
-	do := func(deps AdminDeps, method, target, key, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, target, strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+key)
-		rec := httptest.NewRecorder()
-		NewPlanNonRenewalHandler(deps).ServeHTTP(rec, req)
-		return rec
-	}
-	const set, clearPath, good = AdminPlanNonRenewalPath, AdminPlanNonRenewalClearPath, `{"account_id":"acct_x","plan":"unlimited","note":"terms","ban":false}`
-	failing := func(err error) AdminDeps {
-		d := deps
-		d.RenewalLocker = stubRenewalLocker{err: err}
-		return d
-	}
-	noLocker, noKey := deps, deps
-	noLocker.RenewalLocker, noKey.OperatorKey = nil, ""
-	for _, tc := range []struct {
-		name                      string
-		deps                      AdminDeps
-		method, target, key, body string
-		want                      int
-	}{
-		{"no key", deps, http.MethodPost, set, "", good, 401},
-		{"wrong key", deps, http.MethodPost, clearPath, "wrong", good, 401},
-		{"key not configured", noKey, http.MethodPost, set, "", good, 401},
-		{"method", deps, http.MethodDelete, set, "op-secret", "", 405},
-		{"get clear", deps, http.MethodGet, clearPath, "op-secret", "", 405},
-		{"path", deps, http.MethodPost, set + "/other", "op-secret", good, 404},
-		{"plan", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"pro","note":"x"}`, 400},
-		{"account", deps, http.MethodPost, set, "op-secret", `{"account_id":"bad id","plan":"pass","note":"x"}`, 400},
-		{"no note", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"pass"}`, 400},
-		{"clear without note", deps, http.MethodPost, clearPath, "op-secret", `{"account_id":"acct_x","plan":"pass"}`, 400},
-		{"unknown field", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"pass","note":"x","extra":1}`, 400},
-		{"ban null", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"pass","note":"x","ban":null}`, 400},
-		{"mode null on set", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"pass","note":"x","mode":null}`, 400},
-		{"plan null on set", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":null,"note":"x"}`, 400},
-		{"mode on set", deps, http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"pass","note":"x","mode":"now"}`, 400},
-		{"ban on clear", deps, http.MethodPost, clearPath, "op-secret", `{"account_id":"acct_x","plan":"pass","note":"x","ban":false}`, 400},
-		{"mode on clear", deps, http.MethodPost, clearPath, "op-secret", `{"account_id":"acct_x","plan":"pass","note":"x","mode":"period_end"}`, 400},
-		{"empty body", deps, http.MethodPost, set, "op-secret", ``, 400},
-		{"trailing json", deps, http.MethodPost, set, "op-secret", good + `{}`, 400},
-		{"bad note beats no plan", failing(prepaid.ErrRenewalLockNoPlan), http.MethodPost, set, "op-secret", `{"account_id":"acct_x","plan":"unlimited","note":"bad\nnote","ban":false}`, 400},
-		{"empty note beats revocation off", failing(billing.ErrUnlimitedRevocationDisabled), http.MethodPost, AdminAccountSubscriptionBanPath, "op-secret", `{"account_id":"acct_x","mode":"now","note":"   "}`, 400},
-		{"too large", deps, http.MethodPost, set, "op-secret", `{"note":"` + strings.Repeat("x", 20<<10) + `"}`, 413},
-		{"get bad account", deps, http.MethodGet, set + "?account_id=", "op-secret", "", 400},
-		{"no plan", failing(prepaid.ErrRenewalLockNoPlan), http.MethodPost, set, "op-secret", good, 404},
-		{"stripe", failing(prepaid.ErrStripeUpstream), http.MethodPost, set, "op-secret", good, 502},
-		{"store unavailable", failing(prepaid.ErrRenewalLockStoreUnavailable), http.MethodPost, set, "op-secret", good, 503},
-		{"no stripe service", noLocker, http.MethodPost, set, "op-secret", good, 503},
-	} {
-		if rec := do(tc.deps, tc.method, tc.target, tc.key, tc.body); rec.Code != tc.want {
-			t.Fatalf("%s: %d want %d: %s", tc.name, rec.Code, tc.want, rec.Body)
-		}
-	}
-	const goodClear = `{"account_id":"acct_x","plan":"unlimited","note":"terms"}`
-	post := func(path string, wantChanged, wantLocked bool) {
-		t.Helper()
-		body := good
-		if path == clearPath {
-			body = goodClear
-		}
-		rec := do(deps, http.MethodPost, path, "op-secret", body)
-		var out struct {
-			Changed bool `json:"changed"`
-			billing.RenewalLockStatus
-		}
-		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.Changed != wantChanged || out.Plans[0].Locked != wantLocked {
-			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
-		}
-	}
-	post(set, true, true)
-	post(set, false, true)
-	if rec := do(deps, http.MethodGet, set, "op-secret", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"account_id":"acct_x"`) {
-		t.Fatalf("list %d %s", rec.Code, rec.Body)
-	}
-	post(clearPath, true, false)
-	if rec := do(deps, http.MethodGet, set, "op-secret", ""); strings.TrimSpace(rec.Body.String()) != `{"locks":[]}` {
-		t.Fatalf("empty list %s", rec.Body)
-	}
-	if rec := do(deps, http.MethodGet, set+"?account_id=acct_x", "op-secret", ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"released_at_utc"`) {
-		t.Fatalf("history %d %s", rec.Code, rec.Body)
-	}
-}
-
-func TestSubscriptionBanAdminRoutes(t *testing.T) {
+func TestSubscriptionRefusalRoutes(t *testing.T) {
 	store := openTestBillingStore(t)
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	locker := stubRenewalLocker{store: store, now: now}
@@ -139,50 +49,97 @@ func TestSubscriptionBanAdminRoutes(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec
 	}
-	const ban, unban, k = AdminAccountSubscriptionBanPath, AdminAccountSubscriptionUnbanPath, "op-secret"
-	const goodBan, goodUnban = `{"account_id":"acct_x","mode":"now","note":"terms"}`, `{"account_id":"acct_x","note":"reviewed"}`
+	const refuse, allow, match, k = AdminSubscriptionRefusalPath, AdminSubscriptionRefusalClearPath, AdminSubscriptionRefusalMatchPath, "op-secret"
+	const pass, all = `{"account_id":"acct_x","plan":"pass","note":"terms"}`, `{"account_id":"acct_x","plan":"all","mode":"now","note":"terms"}`
+	failing := func(err error) PlanRenewalLocker { return stubRenewalLocker{err: err} }
 	for _, tc := range []struct {
 		name                      string
 		locker                    PlanRenewalLocker
 		method, target, key, body string
 		want                      int
+		code                      string
 	}{
-		{"wrong key", locker, http.MethodPost, ban, "wrong", goodBan, 401},
-		{"wrong key unban", locker, http.MethodPost, unban, "wrong", goodUnban, 401},
-		{"get unban", locker, http.MethodGet, unban, k, "", 405},
-		{"no mode", locker, http.MethodPost, ban, k, goodUnban, 400},
-		{"bad mode", locker, http.MethodPost, ban, k, `{"account_id":"acct_x","mode":"later","note":"x"}`, 400},
-		{"plan on a ban", locker, http.MethodPost, ban, k, `{"account_id":"acct_x","mode":"now","plan":"pass","note":"x"}`, 400},
-		{"plan null on a ban", locker, http.MethodPost, ban, k, `{"account_id":"acct_x","mode":"now","plan":null,"note":"x"}`, 400},
-		{"ban null on a ban", locker, http.MethodPost, ban, k, `{"account_id":"acct_x","mode":"now","ban":null,"note":"x"}`, 400},
-		{"mode null on a ban", locker, http.MethodPost, ban, k, `{"account_id":"acct_x","mode":null,"note":"x"}`, 400},
-		{"plan on unban", locker, http.MethodPost, unban, k, `{"account_id":"acct_x","plan":"pass","note":"x"}`, 400},
-		{"ban on unban", locker, http.MethodPost, unban, k, `{"account_id":"acct_x","ban":false,"note":"x"}`, 400},
-		{"no note", locker, http.MethodPost, ban, k, `{"account_id":"acct_x","mode":"now"}`, 400},
-		{"mode on an unban", locker, http.MethodPost, unban, k, goodBan, 400},
-		{"revocation off", stubRenewalLocker{err: billing.ErrUnlimitedRevocationDisabled}, http.MethodPost, ban, k, goodBan, 503},
-		{"stripe", stubRenewalLocker{err: prepaid.ErrStripeUpstream}, http.MethodPost, ban, k, goodBan, 502},
+		{"no key", locker, http.MethodPost, refuse, "", pass, 401, "unauthorized"},
+		{"wrong key", locker, http.MethodPost, allow, "wrong", pass, 401, "unauthorized"},
+		{"method", locker, http.MethodDelete, refuse, k, "", 405, "method_not_allowed"},
+		{"get clear", locker, http.MethodGet, allow, k, "", 405, "method_not_allowed"},
+		{"path", locker, http.MethodPost, refuse + "/other", k, pass, 404, "not_found"},
+		{"old path", locker, http.MethodPost, "/admin/plans/non-renewal", k, pass, 404, "not_found"},
+		{"no plan", locker, http.MethodPost, refuse, k, `{"account_id":"acct_x","note":"x"}`, 400, "invalid_plan"},
+		{"no plan with mode", locker, http.MethodPost, refuse, k, `{"account_id":"acct_x","mode":"now","note":"x"}`, 400, "invalid_plan"},
+		{"no plan on clear", locker, http.MethodPost, allow, k, `{"account_id":"acct_x","note":"x"}`, 400, "invalid_plan"},
+		{"plan null", locker, http.MethodPost, refuse, k, `{"account_id":"acct_x","plan":null,"note":"x"}`, 400, "invalid_plan"},
+		{"plan empty", locker, http.MethodPost, refuse, k, `{"account_id":"acct_x","plan":"","note":"x"}`, 400, "invalid_plan"},
+		{"plan list", locker, http.MethodPost, refuse, k, `{"account_id":"acct_x","plan":["pass"],"note":"x"}`, 400, "invalid_plan"},
+		{"unknown plan", locker, http.MethodPost, refuse, k, `{"account_id":"acct_x","plan":"pass_plus","note":"x"}`, 400, "invalid_plan"},
+		{"plan on match release", locker, http.MethodPost, match, k, pass, 400, "invalid_plan"},
+		{"all without mode", locker, http.MethodPost, refuse, k, `{"account_id":"acct_x","plan":"all","note":"x"}`, 400, "invalid_mode"},
+		{"all with bad mode", locker, http.MethodPost, refuse, k, `{"account_id":"acct_x","plan":"all","mode":"later","note":"x"}`, 400, "invalid_mode"},
+		{"all with null mode", locker, http.MethodPost, refuse, k, `{"account_id":"acct_x","plan":"all","mode":null,"note":"x"}`, 400, "invalid_mode"},
+		{"one plan with mode", locker, http.MethodPost, refuse, k, `{"account_id":"acct_x","plan":"pass","mode":"period_end","note":"x"}`, 400, "invalid_mode"},
+		{"mode on clear", locker, http.MethodPost, allow, k, all, 400, "invalid_mode"},
+		{"ban is no field", locker, http.MethodPost, refuse, k, `{"account_id":"acct_x","plan":"pass","note":"x","ban":false}`, 400, "invalid_json"},
+		{"empty body", locker, http.MethodPost, refuse, k, ``, 400, "invalid_json"},
+		{"trailing json", locker, http.MethodPost, refuse, k, pass + `{}`, 400, "invalid_json"},
+		{"account", locker, http.MethodPost, refuse, k, `{"account_id":"bad id","plan":"pass","note":"x"}`, 400, "invalid_account"},
+		{"get bad account", locker, http.MethodGet, refuse + "?account_id=", k, "", 400, "invalid_account"},
+		{"no note", locker, http.MethodPost, refuse, k, `{"account_id":"acct_x","plan":"pass"}`, 400, "invalid_note"},
+		{"no note on clear", locker, http.MethodPost, allow, k, `{"account_id":"acct_x","plan":"pass"}`, 400, "invalid_note"},
+		{"note is checked first", failing(billing.ErrUnlimitedRevocationDisabled), http.MethodPost, refuse, k, `{"account_id":"acct_x","plan":"all","mode":"now","note":"bad\nnote"}`, 400, "invalid_note"},
+		{"too large", locker, http.MethodPost, refuse, k, `{"note":"` + strings.Repeat("x", 20<<10) + `"}`, 413, "request_too_large"},
+		{"stripe", failing(prepaid.ErrStripeUpstream), http.MethodPost, refuse, k, pass, 502, "stripe_upstream_error"},
+		{"stripe, all", failing(prepaid.ErrStripeUpstream), http.MethodPost, refuse, k, all, 502, "stripe_upstream_error"},
+		{"revocation off", failing(billing.ErrUnlimitedRevocationDisabled), http.MethodPost, refuse, k, all, 503, "revocation_disabled"},
+		{"store unavailable", failing(prepaid.ErrRenewalLockStoreUnavailable), http.MethodPost, refuse, k, pass, 503, "subscription_refusal_failed"},
+		{"no service", nil, http.MethodPost, refuse, k, pass, 503, "subscription_refusal_unavailable"},
 	} {
-		if rec := do(tc.locker, tc.method, tc.target, tc.key, tc.body); rec.Code != tc.want {
-			t.Fatalf("%s: %d want %d: %s", tc.name, rec.Code, tc.want, rec.Body)
+		if rec := do(tc.locker, tc.method, tc.target, tc.key, tc.body); rec.Code != tc.want || !strings.Contains(rec.Body.String(), `"`+tc.code+`"`) {
+			t.Fatalf("%s: %d want %d %s: %s", tc.name, rec.Code, tc.want, tc.code, rec.Body)
 		}
 	}
-	for _, step := range []struct{ target, body, changed, banned string }{
-		{ban, goodBan, `"changed":true`, `"subscriptions_banned":true`},
-		{ban, goodBan, `"changed":false`, `"subscriptions_banned":true`},
-		{unban, goodUnban, `"changed":true`, `"subscriptions_banned":false`},
-		// A non-renewal bans unless the operator says otherwise.
-		{AdminPlanNonRenewalPath, `{"account_id":"acct_x","plan":"pass","note":"terms"}`, `"changed":true`, `"subscriptions_banned":true`},
+	unlimited := strings.Replace(pass, "pass", "unlimited", 1)
+	clearAll := strings.Replace(pass, "pass", "all", 1)
+	for i, step := range []struct {
+		target, body string
+		want         int
+		contains     []string
+	}{
+		{refuse, pass, 200, []string{`"changed":true`, `"refused":["pass"]`, `"all_subscriptions_refused":false`}},
+		{refuse, pass, 200, []string{`"changed":false`, `"refused":["pass"]`}},
+		{refuse, unlimited, 200, []string{`"changed":true`, `"refused":["unlimited","pass"]`}},
+		{allow, pass, 200, []string{`"changed":true`, `"refused":["unlimited"]`}},
+		{allow, pass, 200, []string{`"changed":false`, `"refused":["unlimited"]`}},
+		{refuse, all, 200, []string{`"changed":true`, `"refused":["all","unlimited"]`, `"all_subscriptions_refused":true`}},
+		{refuse, all, 200, []string{`"changed":false`}},
+		{refuse, pass, 409, []string{`"all_subscriptions_refused"`, "Nothing was changed"}},
+		{allow, unlimited, 409, []string{`"all_subscriptions_refused"`, "Nothing was changed"}},
+		{allow, clearAll, 200, []string{`"changed":true`, `"refused":["unlimited"]`}},
+		{allow, clearAll, 200, []string{`"changed":false`, `"refused":["unlimited"]`}},
+		{allow, unlimited, 200, []string{`"changed":true`, `"refused":[]`}},
 	} {
-		if rec := do(locker, http.MethodPost, step.target, k, step.body); rec.Code != 200 || !strings.Contains(rec.Body.String(), step.changed) || !strings.Contains(rec.Body.String(), step.banned) {
-			t.Fatalf("%s: %d %s", step.target, rec.Code, rec.Body)
+		rec := do(locker, http.MethodPost, step.target, k, step.body)
+		if rec.Code != step.want || strings.Contains(rec.Body.String(), "ban") {
+			t.Fatalf("step %d: %d %s", i, rec.Code, rec.Body)
+		}
+		for _, c := range step.contains {
+			if !strings.Contains(rec.Body.String(), c) {
+				t.Fatalf("step %d: no %s in %s", i, c, rec.Body)
+			}
 		}
 	}
-	if rec := do(locker, http.MethodGet, ban, k, ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `{"bans":[{`) {
-		t.Fatalf("list %d %s", rec.Code, rec.Body)
+	if rec := do(locker, http.MethodGet, refuse, k, ""); strings.TrimSpace(rec.Body.String()) != `{"refusals":[]}` {
+		t.Fatalf("empty list %d %s", rec.Code, rec.Body)
 	}
-	if rec := do(locker, http.MethodGet, ban+"?account_id=acct_x", k, ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"release_note":"reviewed"`) {
+	if rec := do(locker, http.MethodGet, refuse+"?account_id=acct_x", k, ""); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"release_note":"terms"`) {
 		t.Fatalf("history %d %s", rec.Code, rec.Body)
+	}
+	do(locker, http.MethodPost, refuse, k, pass)
+	now = now.Add(time.Minute)
+	locker.now = now
+	do(locker, http.MethodPost, refuse, k, strings.Replace(all, "acct_x", "acct_y", 1))
+	want := `{"refusals":[{"account_id":"acct_y","plan":"all","note":"terms","refused_at_utc":"2026-12-30T12:01:00Z"},{"account_id":"acct_x","plan":"pass","note":"terms","refused_at_utc":"2026-12-30T12:00:00Z"}]}`
+	if rec := do(locker, http.MethodGet, refuse, k, ""); strings.TrimSpace(rec.Body.String()) != want {
+		t.Fatalf("list %d %s", rec.Code, rec.Body)
 	}
 }
 
@@ -267,7 +224,7 @@ func TestSubscriptionBanSignIns(t *testing.T) {
 		}
 	}
 	release := NewPlanNonRenewalHandler(AdminDeps{OperatorKey: "op-secret", Store: store, Logger: zerolog.Nop(), Now: clock})
-	req := httptest.NewRequest(http.MethodPost, AdminAccountSubscriptionMatchPath, strings.NewReader(`{"account_id":"acct_y","note":"other person"}`))
+	req := httptest.NewRequest(http.MethodPost, AdminSubscriptionRefusalMatchPath, strings.NewReader(`{"account_id":"acct_y","note":"other person"}`))
 	req.Header.Set("Authorization", "Bearer op-secret")
 	rec := httptest.NewRecorder()
 	release.ServeHTTP(rec, req)

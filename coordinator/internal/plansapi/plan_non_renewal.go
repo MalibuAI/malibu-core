@@ -14,34 +14,22 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/prepaid"
 )
 
-// Operator-only routes on the provider surface that stop an account's plans.
+// Operator-only routes on the provider surface for subscription refusals
+// (SPEC-005 §2.1j, §2.1k). "plan" is always required: "pass" (Pass and Pass
+// Plus), "unlimited" or "all". Refusing one plan leaves the other available.
 //
-// Non-renewal of one plan, "unlimited" or "pass" (SPEC-005 §2.1j). It also bans
-// the account from subscriptions unless "ban" is false:
+//	GET  /admin/accounts/subscription-refusal               active refusals of all accounts
+//	GET  /admin/accounts/subscription-refusal?account_id=X  one account's plans and history
+//	POST /admin/accounts/subscription-refusal               {"account_id", "plan", "mode", "note"}
+//	POST /admin/accounts/subscription-refusal/clear         {"account_id", "plan", "note"}
+//	POST /admin/accounts/subscription-refusal/match-release {"account_id", "note"}
 //
-//	GET  /admin/plans/non-renewal               active locks of all accounts
-//	GET  /admin/plans/non-renewal?account_id=X  one account's plans and history
-//	POST /admin/plans/non-renewal               {"account_id", "plan", "note", "ban"}
-//	POST /admin/plans/non-renewal/clear         {"account_id", "plan", "note"}
-//
-// Subscription bans (SPEC-005 §2.1k); mode is "period_end" or "now":
-//
-//	GET  /admin/accounts/subscription-ban               active bans of all accounts
-//	GET  /admin/accounts/subscription-ban?account_id=X  one account's plans and history
-//	POST /admin/accounts/subscription-ban               {"account_id", "mode", "note"}
-//	POST /admin/accounts/subscription-unban             {"account_id", "note"}
-//	POST /admin/accounts/subscription-match-release     {"account_id", "note"}
-//
-// The last one lifts what other accounts' bans do to this account.
+// "mode" ("period_end" or "now") belongs to plan "all" and is required there.
+// The last route lifts what refusals of other accounts do to this account.
 const (
-	AdminPlanNonRenewalPath           = "/admin/plans/non-renewal"
-	AdminPlanNonRenewalClearPath      = "/admin/plans/non-renewal/clear"
-	AdminAccountSubscriptionBanPath   = "/admin/accounts/subscription-ban"
-	AdminAccountSubscriptionUnbanPath = "/admin/accounts/subscription-unban"
-	AdminAccountSubscriptionMatchPath = "/admin/accounts/subscription-match-release"
-
-	// nonRenewalBansByDefault is the choice when a non-renewal leaves out "ban".
-	nonRenewalBansByDefault = true
+	AdminSubscriptionRefusalPath      = "/admin/accounts/subscription-refusal"
+	AdminSubscriptionRefusalClearPath = "/admin/accounts/subscription-refusal/clear"
+	AdminSubscriptionRefusalMatchPath = "/admin/accounts/subscription-refusal/match-release"
 )
 
 // PlanNonRenewalNoticesPath mounts the read-only internal query the gateway
@@ -51,16 +39,16 @@ const PlanNonRenewalNoticesPath = "/internal/plans/non-renewal-notices"
 // PlanRenewalLocker stops plans in the ledger and in Stripe (implemented by
 // prepaid.Service).
 type PlanRenewalLocker interface {
-	LockPlanRenewal(ctx context.Context, accountID, plan, note string, ban bool) (changed bool, err error)
+	LockPlanRenewal(ctx context.Context, accountID, plan, note string) (changed bool, err error)
 	BanSubscriptions(ctx context.Context, accountID, mode, note string) (changed bool, err error)
 }
 
-// PlanNonRenewalHandler serves the operator non-renewal and ban routes.
+// PlanNonRenewalHandler serves the subscription refusal routes.
 type PlanNonRenewalHandler struct {
 	deps AdminDeps
 }
 
-// NewPlanNonRenewalHandler constructs the operator non-renewal handler.
+// NewPlanNonRenewalHandler constructs the subscription refusal handler.
 func NewPlanNonRenewalHandler(deps AdminDeps) *PlanNonRenewalHandler {
 	if deps.Now == nil {
 		deps.Now = func() time.Time { return time.Now().UTC() }
@@ -76,7 +64,6 @@ type planStopRequest struct {
 	Note      string          `json:"note"`
 	Plan      json.RawMessage `json:"plan"`
 	Mode      json.RawMessage `json:"mode"`
-	Ban       json.RawMessage `json:"ban"`
 }
 
 func isJSONNull(raw json.RawMessage) bool {
@@ -96,27 +83,14 @@ func decodeOptionalString(raw json.RawMessage) (val string, present, ok bool) {
 	return val, true, true
 }
 
-func decodeOptionalBool(raw json.RawMessage) (val, present, ok bool) {
-	if len(raw) == 0 {
-		return false, false, true
-	}
-	if isJSONNull(raw) {
-		return false, true, false
-	}
-	if err := json.Unmarshal(raw, &val); err != nil {
-		return false, true, false
-	}
-	return val, true, true
-}
-
 func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(h.deps.OperatorKey) == "" || !auth.OperatorOnlyBearerMatches(r.Header, h.deps.OperatorKey) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "operator bearer token required")
 		return
 	}
 	path := r.URL.Path
-	set := path == AdminPlanNonRenewalPath || path == AdminAccountSubscriptionBanPath
-	if !set && path != AdminPlanNonRenewalClearPath && path != AdminAccountSubscriptionUnbanPath && path != AdminAccountSubscriptionMatchPath {
+	set := path == AdminSubscriptionRefusalPath
+	if !set && path != AdminSubscriptionRefusalClearPath && path != AdminSubscriptionRefusalMatchPath {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 		return
 	}
@@ -130,7 +104,7 @@ func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if h.deps.Store == nil || (set && r.Method == http.MethodPost && h.deps.RenewalLocker == nil) {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "non_renewal_unavailable", "Stopping plans is unavailable")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "subscription_refusal_unavailable", "Subscription refusal is unavailable")
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -152,21 +126,21 @@ func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_account", "Invalid account")
 		return
 	}
-	onePlan := path == AdminPlanNonRenewalPath || path == AdminPlanNonRenewalClearPath
+	needsPlan := path != AdminSubscriptionRefusalMatchPath
 	plan, hasPlan, planOK := decodeOptionalString(req.Plan)
-	if !planOK || onePlan != hasPlan || (onePlan && !billing.ValidRenewalLockPlan(plan)) {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_plan", `plan must be "unlimited" or "pass" for a non-renewal, and left out for a ban`)
+	all := plan == billing.PlanRefusalAll
+	if !planOK || needsPlan != hasPlan || (needsPlan && !all && !billing.ValidRenewalLockPlan(plan)) {
+		msg := `plan is required: "pass" (Pass and Pass Plus), "unlimited" or "all"`
+		if !needsPlan {
+			msg = "plan does not apply to a match release"
+		}
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_plan", msg)
 		return
 	}
-	needsMode := path == AdminAccountSubscriptionBanPath
+	needsMode := set && all
 	mode, hasMode, modeOK := decodeOptionalString(req.Mode)
 	if !modeOK || needsMode != hasMode || (needsMode && mode != billing.RenewalLockModePeriodEnd && mode != billing.RenewalLockModeNow) {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_mode", `mode must be "period_end" or "now" for a ban, and left out otherwise`)
-		return
-	}
-	banVal, hasBan, banOK := decodeOptionalBool(req.Ban)
-	if !banOK || (hasBan && path != AdminPlanNonRenewalPath) {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_ban", "ban applies only to a non-renewal")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_mode", `mode must be "period_end" or "now" to refuse plan "all", and left out otherwise: one plan always stops at the end of its period`)
 		return
 	}
 	if !billing.ValidRenewalLockNote(req.Note) {
@@ -175,23 +149,20 @@ func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	}
 	var changed bool
 	var err error
-	switch path {
-	case AdminPlanNonRenewalPath:
-		ban := nonRenewalBansByDefault
-		if hasBan {
-			ban = banVal
-		}
-		changed, err = h.deps.RenewalLocker.LockPlanRenewal(r.Context(), req.AccountID, plan, req.Note, ban)
-	case AdminPlanNonRenewalClearPath:
-		changed, err = h.deps.Store.UnlockPlanRenewal(r.Context(), req.AccountID, plan, req.Note, h.deps.Now())
-	case AdminAccountSubscriptionBanPath:
+	now := h.deps.Now()
+	switch {
+	case set && all:
 		changed, err = h.deps.RenewalLocker.BanSubscriptions(r.Context(), req.AccountID, mode, req.Note)
-	case AdminAccountSubscriptionMatchPath:
-		changed, err = h.deps.Store.ReleaseSubscriptionMatches(r.Context(), req.AccountID, req.Note, h.deps.Now())
+	case set:
+		changed, err = h.deps.RenewalLocker.LockPlanRenewal(r.Context(), req.AccountID, plan, req.Note)
+	case path == AdminSubscriptionRefusalMatchPath:
+		changed, err = h.deps.Store.ReleaseSubscriptionMatches(r.Context(), req.AccountID, req.Note, now)
+	case all:
+		changed, err = h.deps.Store.UnbanSubscriptions(r.Context(), req.AccountID, req.Note, now)
 	default:
-		changed, err = h.deps.Store.UnbanSubscriptions(r.Context(), req.AccountID, req.Note, h.deps.Now())
+		changed, err = h.deps.Store.UnlockPlanRenewal(r.Context(), req.AccountID, plan, req.Note, now)
 	}
-	h.deps.Logger.Warn().Err(err).Str("account_id", req.AccountID).Str("path", path).Bool("changed", changed).Msg("operator plan stop request")
+	h.deps.Logger.Warn().Err(err).Str("account_id", req.AccountID).Str("path", path).Str("plan", plan).Str("mode", mode).Bool("changed", changed).Msg("subscription refusal request")
 	switch {
 	case err == nil:
 	case errors.Is(err, billing.ErrPlanInvalidInput):
@@ -200,14 +171,18 @@ func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	case errors.Is(err, prepaid.ErrRenewalLockStoreUnavailable):
 		h.unavailable(w, err, req.AccountID)
 		return
-	case errors.Is(err, prepaid.ErrRenewalLockNoPlan):
-		writeError(w, http.StatusNotFound, "invalid_request_error", "plan_not_found", "The account has no running plan of this kind")
+	case errors.Is(err, billing.ErrAllSubscriptionsRefused):
+		msg := `All subscriptions are refused for this account, so one plan cannot be allowed by itself. Nothing was changed. Clear plan "all" first, then refuse the plan that should stay refused`
+		if set {
+			msg = `All subscriptions are refused for this account already, this plan included. Nothing was changed. To refuse only this plan, clear plan "all" first`
+		}
+		writeError(w, http.StatusConflict, "invalid_request_error", "all_subscriptions_refused", msg)
 		return
 	case errors.Is(err, billing.ErrUnlimitedRevocationDisabled):
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "revocation_disabled", "Unlimited plan revocation is disabled (unlimited_plan.revocation_enabled), so a running Unlimited Plan cannot end at once and the account may not be banned; check its state, or use mode period_end")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "revocation_disabled", "Unlimited plan revocation is disabled (unlimited_plan.revocation_enabled), so a running Unlimited Plan cannot end at once and the refusal may not be recorded; check the account's state, or use mode period_end")
 		return
 	case errors.Is(err, prepaid.ErrStripeUpstream), errors.Is(err, prepaid.ErrUnlimitedCardUnavailable), errors.Is(err, prepaid.ErrPassCardUnavailable):
-		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "The decision is saved, but stopping the plan in Stripe did not finish, so it may still renew. It is tried again every few minutes; check renewal_off, or stop the subscription in Stripe")
+		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "The refusal is saved, but stopping the plan in Stripe did not finish, so it may still renew. It is tried again every few minutes; check renewal_off, or stop the subscription in Stripe")
 		return
 	default:
 		h.unavailable(w, err, req.AccountID)
@@ -227,21 +202,12 @@ func (h *PlanNonRenewalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 func (h *PlanNonRenewalHandler) get(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	if !q.Has("account_id") {
-		var key string
-		var list any
-		var err error
-		if r.URL.Path == AdminAccountSubscriptionBanPath {
-			key = "bans"
-			list, err = h.deps.Store.ActiveSubscriptionBans(r.Context())
-		} else {
-			key = "locks"
-			list, err = h.deps.Store.ActiveRenewalLocks(r.Context())
-		}
+		list, err := h.deps.Store.ActiveSubscriptionRefusals(r.Context())
 		if err != nil {
 			h.unavailable(w, err, "")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{key: list})
+		writeJSON(w, http.StatusOK, map[string]any{"refusals": list})
 		return
 	}
 	accountID := q.Get("account_id")
@@ -258,8 +224,8 @@ func (h *PlanNonRenewalHandler) get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *PlanNonRenewalHandler) unavailable(w http.ResponseWriter, err error, accountID string) {
-	h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("plan stop request failed")
-	writeError(w, http.StatusServiceUnavailable, "server_error", "non_renewal_failed", "Could not read or change the account's plans")
+	h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("subscription refusal request failed")
+	writeError(w, http.StatusServiceUnavailable, "server_error", "subscription_refusal_failed", "Could not finish the request; check the account's state before you repeat it")
 }
 
 // NewPlanNonRenewalNoticesHandler serves GET /internal/plans/non-renewal-notices
@@ -384,9 +350,9 @@ func writePlanRefusal(w http.ResponseWriter, err error) bool {
 func writeGrantRefusal(w http.ResponseWriter, err error) bool {
 	code, _, refused := billing.PlanRefusal(err)
 	if refused {
-		msg := "Malibu does not renew the Unlimited plan for this account, so no free period can be given until the lock is released"
+		msg := "Malibu does not renew the Unlimited plan for this account, so no free period can be given until the subscription refusal is cleared"
 		if code == billing.SubscriptionsUnavailableCode {
-			msg = "Subscriptions are switched off for this account, so no free period can be given until the ban is lifted or the match released"
+			msg = "Subscriptions are switched off for this account, so no free period can be given until the subscription refusal is cleared or the match released"
 		}
 		writeError(w, http.StatusConflict, "invalid_request_error", code, msg)
 	}

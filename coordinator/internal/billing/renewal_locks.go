@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -105,11 +106,11 @@ type RenewalLock struct {
 	LockedAtUTC          string `json:"locked_at_utc"`
 	ReleasedAtUTC        string `json:"released_at_utc,omitempty"`
 	ReleaseNote          string `json:"release_note,omitempty"`
-	// BanID is the subscription ban the lock came with, if any.
-	BanID int64 `json:"ban_id,omitempty"`
+	// BanID is the refusal of all plans the lock came with, if any.
+	BanID int64 `json:"refusal_id,omitempty"`
 	// MatchedBanID or MatchedLockID is what locked the plan on this account when
 	// that was a match with another account (plan_lock_matches.go).
-	MatchedBanID  int64 `json:"matched_ban_id,omitempty"`
+	MatchedBanID  int64 `json:"matched_refusal_id,omitempty"`
 	MatchedLockID int64 `json:"matched_lock_id,omitempty"`
 }
 
@@ -129,11 +130,14 @@ type RenewalLockPlanState struct {
 
 // RenewalLockStatus is an account's lock state for the operator.
 type RenewalLockStatus struct {
-	AccountID           string                 `json:"account_id"`
-	SubscriptionsBanned bool                   `json:"subscriptions_banned"`
+	AccountID string `json:"account_id"`
+	// Refused names the active refusals of the account: "all" and, decided on
+	// their own, "pass" and "unlimited".
+	Refused             []string               `json:"refused"`
+	SubscriptionsBanned bool                   `json:"all_subscriptions_refused"`
 	Plans               []RenewalLockPlanState `json:"plans"`
 	Locks               []RenewalLock          `json:"locks"`
-	Bans                []SubscriptionBan      `json:"bans"`
+	Bans                []SubscriptionBan      `json:"refusals_of_all"`
 	// SubscriptionsMatched is true when another account's ban refuses plans to
 	// this one, see Matches. Matches count only while matching is enabled.
 	SubscriptionsMatched bool                   `json:"subscriptions_matched"`
@@ -461,17 +465,32 @@ func (s *Store) RecordStoppedPlanSubscription(ctx context.Context, accountID, pl
 }
 
 // UnlockPlanRenewal releases every active lock of the plan, and those that they
-// caused on matched accounts. Renewal stays off
-// until the customer turns it on.
+// caused on matched accounts. Renewal stays off until the customer turns it on.
+// While every plan is refused it changes nothing and returns
+// ErrAllSubscriptionsRefused, because the plan would stay refused.
 func (s *Store) UnlockPlanRenewal(ctx context.Context, accountID, plan, note string, now time.Time) (changed bool, err error) {
 	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
 	if accountID == "" || !ValidRenewalLockPlan(plan) || !validAccountFreezeNote(note) {
 		return false, ErrPlanInvalidInput
 	}
 	at := now.UTC().Format(time.RFC3339Nano)
-	return s.changeRenewalLock(ctx, func(conn *sql.Conn) error { return releaseMatchLocksTx(ctx, conn, at, note) }, `
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := noBanQ(ctx, conn, accountID); err != nil {
+			return err
+		}
+		res, err := conn.ExecContext(ctx, `
 UPDATE plan_renewal_locks SET released_at_utc = ?, release_note = ?
  WHERE account_id = ? AND plan = ? AND released_at_utc = ''`, at, note, accountID, plan)
+		if err != nil {
+			return fmt.Errorf("renewal lock: release: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if changed = n > 0; err == nil && changed {
+			err = releaseMatchLocksTx(ctx, conn, at, note)
+		}
+		return err
+	})
+	return changed && err == nil, err
 }
 
 // changeRenewalLock runs the query and, if it changed a row, also, in one
@@ -529,7 +548,19 @@ func (s *Store) RenewalLockStatusFor(ctx context.Context, accountID string, now 
 	if err != nil {
 		return RenewalLockStatus{}, err
 	}
-	out.SubscriptionsBanned = len(out.Bans) > 0 && out.Bans[0].ReleasedAtUTC == ""
+	out.Refused = []string{}
+	if out.SubscriptionsBanned = len(out.Bans) > 0 && out.Bans[0].ReleasedAtUTC == ""; out.SubscriptionsBanned {
+		out.Refused = append(out.Refused, PlanRefusalAll)
+	}
+	refused, err := s.listRenewalLocks(ctx, `WHERE account_id = ? AND `+refusedPlanLockSQL, accountID)
+	if err != nil {
+		return RenewalLockStatus{}, err
+	}
+	for _, l := range refused {
+		if !slices.Contains(out.Refused, l.Plan) {
+			out.Refused = append(out.Refused, l.Plan)
+		}
+	}
 	if out.SubscriptionsMatched, err = subscriptionBanMatchedQ(ctx, s.db, accountID); err != nil {
 		return RenewalLockStatus{}, err
 	}
@@ -587,11 +618,6 @@ func lockTimeUTC(ms int64) string {
 		return ""
 	}
 	return time.UnixMilli(ms).UTC().Format(time.RFC3339)
-}
-
-// ActiveRenewalLocks lists the newest active locks of all accounts.
-func (s *Store) ActiveRenewalLocks(ctx context.Context) ([]RenewalLock, error) {
-	return s.listRenewalLocks(ctx, `WHERE released_at_utc = ''`)
 }
 
 func (s *Store) listRenewalLocks(ctx context.Context, where string, args ...any) ([]RenewalLock, error) {

@@ -680,10 +680,10 @@ SELECT credits - taken_credits - collected_credits, granted_at_utc, status = 'gr
 SELECT COALESCE(a.github_created_at_utc, '') FROM account_github_links l
   LEFT JOIN account_github_ages a ON a.account_id = l.account_id AND a.github_user_id = l.github_user_id
  WHERE l.account_id = ? AND l.github_user_id > 0`, want: []string{"(account_id=?)"}},
-		{name: "promo credit after the buyer gift", class: "periodic", src: "affiliate_buyer_gifts.go",
-			sql: `
-SELECT COALESCE(SUM(amount_credits), 0) FROM promo_credit_events
- WHERE account_id = ?1 AND id > (SELECT id FROM promo_credit_events WHERE idempotency_key = 'ref_first_deposit:' || ?1)`, want: []string{"idx_pce_account"}},
+		{name: "promo credit after the buyer gift", class: "periodic", src: "code", sql: laterPromoCreditSQL,
+			want: []string{"idx_pce_account", "idx_promo_credit_clawbacks_acct"}, allowScan: []string{"gift"}},
+		{name: "buyer gift pass cards", class: "periodic", src: "affiliate_buyer_gifts.go",
+			sql: `SELECT card_fingerprint FROM pass_card_fingerprints WHERE account_id = ?`, want: []string{"idx_pass_card_fp_account"}},
 		{name: "buyer gifts of a shared payer", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
 SELECT COUNT(*) FROM affiliate_buyer_gifts g JOIN affiliate_attributions aa ON aa.referred_account_id = g.account_id

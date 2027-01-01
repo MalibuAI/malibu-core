@@ -245,6 +245,7 @@ const buyerGiftPayerOthersCTE = `
     others(account_id) AS (
         SELECT f.account_id FROM mine CROSS JOIN account_card_fingerprints f ON f.card_fingerprint = mine.k
         UNION SELECT f.account_id FROM mine CROSS JOIN unlimited_trial_fingerprints f ON f.card_fingerprint = mine.k AND f.card_fingerprint <> ''
+        UNION SELECT f.account_id FROM mine CROSS JOIN pass_card_fingerprints f ON f.card_fingerprint = mine.k
         UNION SELECT w.account_id FROM mine CROSS JOIN account_payer_wallets w ON w.wallet_key = mine.k
         UNION SELECT w.account_id FROM mine CROSS JOIN account_payout_wallets w ON lower(w.wallet_address) = mine.k
         UNION SELECT w.account_id FROM mine CROSS JOIN account_wallet_links w ON lower(w.wallet_key) = mine.k
@@ -289,6 +290,23 @@ SELECT lower(payer) FROM prepaid_payments
  GROUP BY lower(payer)
  ORDER BY SUM(amount_credits) DESC, lower(payer)`
 
+func passCardFingerprintsQ(ctx context.Context, q allowanceDB, accountID string) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT card_fingerprint FROM pass_card_fingerprints WHERE account_id = ?`, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("buyer gift: pass cards: %w", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var fp string
+		if err := rows.Scan(&fp); err != nil {
+			return nil, fmt.Errorf("buyer gift: scan pass card: %w", err)
+		}
+		out = append(out, fp)
+	}
+	return out, rows.Err()
+}
+
 func buyerGiftPayerKeysQ(ctx context.Context, q allowanceDB, accountID string) (string, bool, error) {
 	known, err := accountCardFingerprintsTx(ctx, q, accountID)
 	if err != nil {
@@ -298,7 +316,12 @@ func buyerGiftPayerKeysQ(ctx context.Context, q allowanceDB, accountID string) (
 	if err != nil {
 		return "", false, err
 	}
-	keys := make([]string, 0, len(known)+len(wallets))
+	// The card of a Malibu Pass is kept apart and pays for no top-up.
+	passCards, err := passCardFingerprintsQ(ctx, q, accountID)
+	if err != nil {
+		return "", false, err
+	}
+	keys := append(make([]string, 0, len(known)+len(wallets)+len(passCards)), passCards...)
 	for k := range known {
 		keys = append(keys, k)
 	}
@@ -384,24 +407,31 @@ SELECT COUNT(*) FROM affiliate_buyer_gifts g JOIN affiliate_attributions aa ON a
 	return out, nil
 }
 
-// unspentBuyerGiftTx gives the part of a gift that is not spent yet. Credit is
+// laterPromoCreditSQL is the promo credit given after the gift of account ?1, less
+// what refunds and disputes took back of it.
+const laterPromoCreditSQL = `
+WITH gift(id) AS (SELECT id FROM promo_credit_events WHERE idempotency_key = 'ref_first_deposit:' || ?1)
+SELECT COALESCE((SELECT SUM(e.amount_credits) FROM promo_credit_events e WHERE e.account_id = ?1 AND e.id > (SELECT id FROM gift)), 0)
+     - COALESCE((SELECT SUM(c.clawed_back_promo_credits) FROM promo_credit_clawbacks c
+                   JOIN promo_credit_events e ON e.idempotency_key = 'promo_stripe_payg:' || c.payment_intent_id
+                  WHERE c.account_id = ?1 AND e.id > (SELECT id FROM gift)), 0)`
+
+// unspentBuyerGiftQ gives the part of a gift that is not spent yet. Credit is
 // spent in the order it was given, so what came after the gift is not part of it.
-func unspentBuyerGiftTx(ctx context.Context, conn *sql.Conn, accountID string, kept int64) (int64, error) {
-	bal, err := promoBalance(ctx, conn, accountID)
+func unspentBuyerGiftQ(ctx context.Context, q allowanceDB, accountID string, kept int64) (int64, error) {
+	bal, err := promoBalance(ctx, q, accountID)
 	if err != nil {
 		return 0, err
 	}
 	var later int64
-	if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE(SUM(amount_credits), 0) FROM promo_credit_events
- WHERE account_id = ?1 AND id > (SELECT id FROM promo_credit_events WHERE idempotency_key = 'ref_first_deposit:' || ?1)`, accountID).Scan(&later); err != nil {
+	if err := q.QueryRowContext(ctx, laterPromoCreditSQL, accountID).Scan(&later); err != nil {
 		return 0, fmt.Errorf("buyer gift: later promo credit: %w", err)
 	}
-	return max(min(kept, bal.Available()-later), 0), nil
+	return max(min(kept, bal.Available()-max(later, 0)), 0), nil
 }
 
 func reclaimOneBuyerGiftTx(ctx context.Context, conn *sql.Conn, accountID string, kept int64) error {
-	take, err := unspentBuyerGiftTx(ctx, conn, accountID, kept)
+	take, err := unspentBuyerGiftQ(ctx, conn, accountID, kept)
 	if err != nil {
 		return err
 	}
@@ -664,11 +694,11 @@ SELECT credits, taken_credits, collected_credits, status = 'granted' AND returne
 		// What was not taken back from a returned or blocked gift was used.
 		g.UsedCredits = g.Credits - g.TakenCredits - collected
 		if active {
-			bal, err := promoBalance(ctx, q, accountID)
+			unspent, err := unspentBuyerGiftQ(ctx, q, accountID, g.UsedCredits)
 			if err != nil {
 				return out, err
 			}
-			g.UsedCredits = max(g.UsedCredits-bal.Available(), 0)
+			g.UsedCredits -= unspent
 		}
 		out.Gift = &g
 		return out, nil // given once

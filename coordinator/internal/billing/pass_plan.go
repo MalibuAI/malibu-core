@@ -1460,6 +1460,9 @@ ON CONFLICT(card_fingerprint) DO UPDATE SET
 			stamp); err != nil {
 			return fmt.Errorf("pass: upsert card fingerprint: %w", err)
 		}
+		if err := reclaimDuplicateBuyerGiftsTx(ctx, conn, in.AccountID); err != nil {
+			return err
+		}
 
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO pass_subscription_invoices (

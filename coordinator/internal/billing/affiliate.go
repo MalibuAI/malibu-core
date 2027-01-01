@@ -445,7 +445,7 @@ ON CONFLICT(account_id) DO UPDATE SET
 		accountID, githubUserID, stamp); err != nil {
 		return fmt.Errorf("affiliate: sync github link: %w", err)
 	}
-	return reclaimDuplicateBuyerGiftsTx(ctx, conn, accountID)
+	return reconcileAccountSelfReferralsTx(ctx, conn, accountID)
 }
 
 // SyncAccountGitHub links a gateway buyer account to its verified GitHub user ID

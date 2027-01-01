@@ -395,6 +395,18 @@ func TestBuyerGiftOnePersonOneGift(t *testing.T) {
 			}
 			return s.RecordStripePayerWallet(ctx, "pi_"+a, "alipay:both", at)
 		},
+		"card of a Malibu Pass": func(s *Store, ctx context.Context, a string, at time.Time) error {
+			if a == "u2" {
+				return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+					if _, err := conn.ExecContext(ctx, `INSERT INTO pass_card_fingerprints (card_fingerprint, account_id, stripe_subscription_id, state, updated_at_utc) VALUES ('fp_both', ?, 'sub', 'active', 'x')`, a); err != nil {
+						return err
+					}
+					return reclaimDuplicateBuyerGiftsTx(ctx, conn, a)
+				})
+			}
+			return e2(s.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: "pi_" + a,
+				AccountID: a, StripeCustomerID: "cus_" + a, AmountCredits: 9_000_000, PaymentMethodID: "pm_" + a, CardFingerprint: "fp_both"}, at))
+		},
 		"github": func(s *Store, ctx context.Context, a string, at time.Time) error {
 			return s.SyncAccountGitHub(ctx, a, 77, at)
 		},
@@ -485,6 +497,26 @@ func TestBuyerGiftReclaimKeepsOtherPromoCredit(t *testing.T) {
 			t.Fatalf("spent %d: gift %+v", tc.spent, g)
 		}
 	}
+}
+
+// A later promo grant that was refunded does not protect the gift.
+func TestBuyerGiftReclaimAfterRefundedPromo(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	auAttr(t, s, "ref", "u2", now)
+	for i, a := range []string{"u1", "u2"} {
+		seedAdditionalPrepaidDeposit(t, s, a, "n_"+a, 100_000_000, uMn(now, i))
+		bgPromo(t, s, a, 10_000_000, uMn(now, i+1))
+	}
+	ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := e2(grantPromoCreditsTx(ctx, conn, "u2", "promo_code", 10_000_000, "promo_stripe_payg:pi_x", "{}", uMn(now, 4))); err != nil {
+			return err
+		}
+		_, _, err := clawbackGrantedPromoTx(ctx, conn, "u2", "pi_x", "code", "refund:x", 10_000_000, "stripe_refund", uMn(now, 5))
+		return err
+	}))
+	ok(t, s.SyncAccountGitHub(ctx, "u1", 77, uMn(now, 6)))
+	ok(t, s.SyncAccountGitHub(ctx, "u2", 77, uMn(now, 7)))
+	bgPromo(t, s, "u2", 0, uMn(now, 8))
 }
 
 // No offer is shown that the self-referral check would refuse.

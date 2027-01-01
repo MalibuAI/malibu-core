@@ -220,7 +220,8 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   GitHub user is at least 90 days old. The gateway sends the verified creation time
   as `X-MacProvider-GitHub-Created-At`. Card top-ups and older referrals do not need
   it. Without it the top-up is credited in full and the gift stays open.
-- Accounts that share a card, Alipay or WeChat Pay account, verified wallet, or
+- Accounts that share a card (also one that paid for a Malibu Pass), Alipay or
+  WeChat Pay account, verified wallet, or
   GitHub or Google sign-in count as one person, who gets one gift. When this shows
   only after a gift was given, at any time, the earliest gift stays and the later
   ones lose their unspent credit. Spent credit is not charged, and other promo

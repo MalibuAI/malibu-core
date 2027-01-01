@@ -649,6 +649,10 @@ def main():
         why = tier2_root_error(arg("--tier2-coordinator-config"))
         with open(ctl / "verify-directory-calls.log", "a") as fh:
             fh.write("%s %s %s\n" % (arg("--directory"), arg("--tier2-coordinator-config"), "error" if why else "ok"))
+        with open(ctl / "verify-directory-flags.log", "a") as fh:
+            fh.write("%s rollback_target=%d allow_expired_tier2=%d\n" % (
+                os.path.basename(os.path.normpath(arg("--directory") or "")),
+                "--rollback-target" in args, "--allow-expired-tier2" in args))
         if why:
             print("catalog-release: ERROR: " + why, file=sys.stderr)
             sys.exit(1)
@@ -1181,6 +1185,28 @@ PY
 grep -qF "$OPKEY" "$T/out" "$T/err" && fail "preflight printed the operator bearer"
 [ -z "$(ls "$CCR_RTMP")" ] || fail "preflight left its Pearl scratch dir"
 note "ok: preflight GO"
+
+# --allow-expired-live-tier2 excuses an expired Tier-2 catalog on the LIVE
+# release's rollback-target verify only, never on the incoming release.
+setup_env; rm -f "$CCR_TEST_CTL/verify-directory-flags.log"
+run preflight
+grep -qx 'live rollback_target=1 allow_expired_tier2=0' "$CCR_TEST_CTL/verify-directory-flags.log" &&
+  ! grep -q 'allow_expired_tier2=1' "$CCR_TEST_CTL/verify-directory-flags.log" ||
+  fail "without the opt-in no verify may allow an expired Tier-2: $(cat "$CCR_TEST_CTL/verify-directory-flags.log")"
+setup_env; rm -f "$CCR_TEST_CTL/verify-directory-flags.log"
+RC=0; (cd "$R" && bash scripts/catalog-content-release.sh --preflight --commit "$COMMIT" --allow-expired-live-tier2) >"$T/out" 2>"$T/err" || RC=$?
+[ "$RC" -eq 0 ] || fail "preflight with --allow-expired-live-tier2 must stay GO (rc=$RC): $(tail -n 5 "$T/err")"
+grep -qx 'live rollback_target=1 allow_expired_tier2=1' "$CCR_TEST_CTL/verify-directory-flags.log" ||
+  fail "--allow-expired-live-tier2 must reach the live rollback-target verify: $(cat "$CCR_TEST_CTL/verify-directory-flags.log")"
+[ "$(grep -c 'allow_expired_tier2=1' "$CCR_TEST_CTL/verify-directory-flags.log")" = 1 ] &&
+  grep -qx 'release rollback_target=0 allow_expired_tier2=0' "$CCR_TEST_CTL/verify-directory-flags.log" ||
+  fail "--allow-expired-live-tier2 must never reach the incoming release: $(cat "$CCR_TEST_CTL/verify-directory-flags.log")"
+grep -q 'expired live Tier-2 allowed by --allow-expired-live-tier2' "$T/out" ||
+  fail "the rollback_preconditions detail must name the opt-in: $(cat "$T/out")"
+RC=0; (cd "$R" && bash scripts/catalog-content-release.sh --host-check --commit "$COMMIT" --allow-expired-live-tier2) >"$T/out" 2>"$T/err" || RC=$?
+[ "$RC" -eq 1 ] && grep -q 'applies only to --preflight and --deploy' "$T/err" ||
+  fail "--allow-expired-live-tier2 must be refused outside --preflight/--deploy (rc=$RC): $(cat "$T/err")"
+note "ok: --allow-expired-live-tier2 reaches only the live rollback-target verify"
 
 setup_env; printf 'pricing\n' >"$CCR_TEST_CTL/lane"; expect_no_go "wrong lane" content_gate
 setup_env; touch "$CCR_TEST_CTL/closure-fail"; expect_no_go "closure miss" content_gate

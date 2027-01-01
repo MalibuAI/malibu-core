@@ -12,8 +12,9 @@
 #
 # Usage:
 #   scripts/catalog-content-release.sh --preflight --commit <40-hex sha> [--preflight-verdict <file>]
+#       [--allow-expired-live-tier2]
 #   scripts/catalog-content-release.sh --deploy    --commit <40-hex sha> \
-#       [--pricing-diff-sha256 <hex> [--preflight-verdict <file>]]
+#       [--pricing-diff-sha256 <hex> [--preflight-verdict <file>]] [--allow-expired-live-tier2]
 #   scripts/catalog-content-release.sh --recover-pricing-txn
 #   scripts/catalog-content-release.sh --host-check --commit <40-hex sha>
 #   scripts/catalog-content-release.sh --help
@@ -45,6 +46,12 @@
 # rates of existing rate-card rows moved, `catalog-release.py
 # pricing-only-check`) needs no canary: its canary checks are not required and
 # evidence (c) is skipped.
+# --allow-expired-live-tier2 (opt-in, --preflight/--deploy only) lets the LIVE
+#   release verify as the rollback target although its signed Tier-2 catalog
+#   has expired, so a release that renews the expiry can replace it. It passes
+#   --allow-expired-tier2 only to the live release's verify-directory
+#   --rollback-target call; the incoming release is always verified in full
+#   and an expired incoming Tier-2 catalog still refuses.
 # --host-check (read-only, #1693 enabling rollout) proves Pearl is ready for a
 #   pricing release at <sha> without needing one: the commit is on origin/main
 #   and is this tooling, no lock or journal is held, the on-disk config is the
@@ -132,6 +139,7 @@ MODE=""
 COMMIT=""
 PRICING_ACK=""
 PREFLIGHT_VERDICT_FILE=""
+ALLOW_EXPIRED_LIVE_TIER2=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --preflight|--deploy|--recover-pricing-txn|--host-check)
@@ -140,6 +148,7 @@ while [ $# -gt 0 ]; do
     --commit) [ $# -ge 2 ] || { echo "--commit needs a value" >&2; exit 1; }; COMMIT="$2"; shift ;;
     --pricing-diff-sha256) [ $# -ge 2 ] || { echo "--pricing-diff-sha256 needs a value" >&2; exit 1; }; PRICING_ACK="$2"; shift ;;
     --preflight-verdict) [ $# -ge 2 ] || { echo "--preflight-verdict needs a value" >&2; exit 1; }; PREFLIGHT_VERDICT_FILE="$2"; shift ;;
+    --allow-expired-live-tier2) ALLOW_EXPIRED_LIVE_TIER2=1 ;;
     --help|-h) usage; exit 0 ;;
     *) echo "unknown argument: $1 (see --help)" >&2; exit 1 ;;
   esac
@@ -153,6 +162,9 @@ fi
 if [ -n "$PREFLIGHT_VERDICT_FILE" ]; then
   case "$MODE" in recover-pricing-txn|host-check) echo "--preflight-verdict does not apply to --$MODE" >&2; exit 1 ;; esac
   [ -f "$PREFLIGHT_VERDICT_FILE" ] || { echo "--preflight-verdict is not a file" >&2; exit 1; }
+fi
+if [ "$ALLOW_EXPIRED_LIVE_TIER2" = 1 ]; then
+  case "$MODE" in preflight|deploy) ;; *) echo "--allow-expired-live-tier2 applies only to --preflight and --deploy" >&2; exit 1 ;; esac
 fi
 if [ "$MODE" = recover-pricing-txn ] && [ -n "$COMMIT" ]; then
   echo "--recover-pricing-txn takes no --commit (the journal carries the state)" >&2; exit 1
@@ -647,7 +659,7 @@ pf_pearl() {
 
 # Fetch the LIVE release read-only and prove the rollback target verifies.
 pf_live() {
-  local entry missing=""
+  local entry missing="" live_expiry_args="" live_expiry_note=""
   mkdir -p "$LIVE"
   if ! SSH "tar -C '$REMOTE_AUTOTUNE_DIR/$CURRENT_TARGET' -cf - ." | tar -xf - -C "$LIVE"; then
     record rollback_preconditions 0 "cannot read the live release $CURRENT_TARGET"; return 1
@@ -656,7 +668,15 @@ pf_live() {
   # --rollback-target: the live release is judged as the rollback target, so a
   # pinned pre-#316 artifact feed keeps verifying (catalog-release.py
   # ROLLBACK_SEPARATION_GRANDFATHER); every other check is unchanged.
-  if ! python3 -I "$SCRIPT_DIR/catalog-release.py" verify-directory --rollback-target --directory "$LIVE" \
+  # --allow-expired-live-tier2 adds --allow-expired-tier2 here only: the live
+  # release is already serving, the incoming one is never excused.
+  if [ "$ALLOW_EXPIRED_LIVE_TIER2" = 1 ]; then
+    live_expiry_args="--allow-expired-tier2"
+    live_expiry_note=" (expired live Tier-2 allowed by --allow-expired-live-tier2)"
+    log "operator opt-in: the live release may carry an expired Tier-2 catalog"
+  fi
+  # shellcheck disable=SC2086 # live_expiry_args is empty or one fixed flag
+  if ! python3 -I "$SCRIPT_DIR/catalog-release.py" verify-directory --rollback-target $live_expiry_args --directory "$LIVE" \
       --tier2-coordinator-config "$WORK/gate/tier2-trust-root.yaml" >"$WORK/verify-live.out" 2>&1; then
     record rollback_preconditions 0 "live release $CURRENT_TARGET does not verify: $(tail -n 3 "$WORK/verify-live.out")"; return 1
   fi
@@ -668,7 +688,7 @@ pf_live() {
     record rollback_preconditions 0 "releases/$RELEASE_DIRNAME already exists on Pearl"; return 1
   fi
   [ "$LIVE_ID" != "$REL_ID" ] || { record rollback_preconditions 0 "release $REL_ID is already live"; return 1; }
-  record rollback_preconditions 1 "live $LIVE_ID ($CURRENT_TARGET) verifies; retained window present"
+  record rollback_preconditions 1 "live $LIVE_ID ($CURRENT_TARGET) verifies$live_expiry_note; retained window present"
 }
 
 pf_content_gate() {

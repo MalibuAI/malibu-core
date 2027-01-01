@@ -69,7 +69,8 @@ SELECT m.account_id, k.plan, m.ban_id, 0 AS lock_id
     ON k.account_id = b.account_id AND k.released_at_utc = '' AND k.source = 'operator' AND k.matched_ban_id = 0 AND k.matched_lock_id = 0
   CROSS JOIN subscription_ban_matches m
     ON m.ban_id = b.id AND m.released_at_utc = ''
- WHERE b.released_at_utc = ''`
+ WHERE b.released_at_utc = ''
+   AND NOT EXISTS (SELECT 1 FROM subscription_bans ob WHERE ob.account_id = m.account_id AND ob.released_at_utc = '')`
 
 // newMatchLocksSQL are the candidates that their cause has not locked before. A
 // ban locks only a plan that runs, since the match already refuses a new one.

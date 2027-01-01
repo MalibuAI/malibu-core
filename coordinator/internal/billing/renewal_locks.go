@@ -409,7 +409,7 @@ SELECT ?1, ?2, ?3
            UNION ALL
            SELECT account_id, 'unlimited' AS plan FROM unlimited_subscriptions WHERE stripe_subscription_id = ?1
          ) sub
-         JOIN plan_renewal_locks o INDEXED BY idx_plan_renewal_locks_operator
+         CROSS JOIN plan_renewal_locks o INDEXED BY idx_plan_renewal_locks_operator
            ON o.account_id = sub.account_id AND o.plan = sub.plan
           AND o.mode = 'period_end' AND o.source = 'operator' AND o.released_at_utc = ''
           AND o.matched_ban_id > 0 AND ` + banMatchingOnSQL + `

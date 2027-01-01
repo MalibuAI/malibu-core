@@ -149,6 +149,85 @@ UPDATE ledger_request_credits
        quarantine_reason = COALESCE(quarantine_reason, 'missing_request_log'),
        updated_at_utc = ?` + orphanCandidatePredicateSQL(planPlaceholders(recoverLedgerBatchRows)),
 			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
+		// The recovery request phase (recovery_phase=request) runs these
+		// per request_log row of a batch, in the read-only prefilter and
+		// again in the write transaction for dirty rows.
+		{name: "recovery request rows", class: "periodic", src: "recovery.go",
+			srcText:   "`\nSELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_assigned_id,\n       rl.prompt_tokens, rl.cached_prompt_tokens, rl.completion_tokens, rl.estimated_completion_tokens,\n       rl.status, rl.stream, rl.error_code, rl.cache_quarantine_reason,\n       rl.retried, rl.requested_privacy_mode, rl.effective_privacy_outcome,\n       rl.positive_verification_excluded, rl.rewards_excluded,\n       -- SPEC-002 v1.5.2 / SPEC-005 v0.3.3 (issue #168): prefer\n       -- persisted rl.attempt_n when non-NULL; fall back to the\n       -- v0.3.1 id-ASC derivation for legacy NULL rows during the\n       -- rollout window. Both paths compute identical ordinals.\n       `+requestLogAttemptOrdinalSQL(\"rl\")+` AS attempt_n\n  FROM request_log rl\n\t WHERE rl.id IN (`+clause+`)\n\t   AND rl.provider_assigned_id IS NOT NULL\n\t   AND rl.status != 503\n\t ORDER BY rl.ts_utc, rl.id`",
+			srcValues: map[string]string{"requestLogAttemptOrdinalSQL(\"rl\")": requestLogAttemptOrdinalSQL("rl"), "clause": planPlaceholders(recoverLedgerBatchRows)},
+			want:      []string{"SEARCH rl USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "recovery provider identity", class: "periodic", src: "recovery.go",
+			sql: `
+	SELECT provider_id, config_snapshot_id, provider_reported_prompt_tokens, runtime_source FROM ledger_provider_identity_snapshots
+	 WHERE request_id = ? AND attempt_n = ? AND provider_assigned_id = ?
+		 ORDER BY id DESC LIMIT 1`,
+			want: []string{"(request_id=? AND attempt_n=? AND provider_assigned_id=?)"}},
+		{name: "recovery config snapshot by id", class: "periodic", src: "snapshot.go",
+			sql: `
+SELECT provider_share_bps, global_multiplier_ppm, rate_card_json
+  FROM ledger_config_snapshots
+ WHERE id = ?`,
+			want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "recovery config snapshot at", class: "periodic", src: "snapshot.go",
+			sql: `
+SELECT id, provider_share_bps, global_multiplier_ppm, rate_card_json
+  FROM ledger_config_snapshots
+ WHERE effective_at_utc <= ?
+ ORDER BY effective_at_utc DESC, id DESC
+ LIMIT 1`,
+			want: []string{"idx_lcs_effective_at (effective_at_utc<?)"}},
+		{name: "recovery pool manifest route", class: "periodic", src: "settlement_receipts.go",
+			sql: `
+SELECT provider_session_id, provider_generation_id, paid_entrypoint,
+       provider_receipt_key_id, provider_receipt_key_source, model_id,
+       provider_reported_model_hash, expected_catalog_model_hash, catalog_id,
+       catalog_body_digest, catalog_signature_key_id,
+       catalog_signature_pubkey_fingerprint, catalog_expires_at_unix_ms,
+       spec008_hash_status, route_snapshot_policy_version, route_snapshot_mode,
+       route_decision_ts_unix_ms, request_start_ts_unix_ms,
+       pending_deadline_seconds, prompt_hash_basis, prompt_hash,
+       compute_integrity_capture_required, compute_integrity_sampling_profile_covered,
+       compute_integrity_hardware_runtime_class_digest,
+       route_snapshot_digest, route_snapshot_json
+FROM settlement_route_snapshots
+WHERE account_scope = ? AND request_id = ? AND attempt_n = ? AND provider_id = ?`,
+			want: []string{"(account_scope=? AND request_id=? AND attempt_n=? AND provider_id=?)"}},
+		{name: "recovery settlement policy", class: "periodic", src: "recovery.go",
+			sql: `
+SELECT account_scope, route_snapshot_mode, route_snapshot_policy_version
+  FROM settlement_route_snapshots
+ WHERE account_scope = ?
+   AND request_id = ? AND attempt_n = ? AND provider_id = ?
+ ORDER BY id DESC
+ LIMIT 1`,
+			want: []string{"(account_scope=? AND request_id=? AND attempt_n=? AND provider_id=?)"}},
+		{name: "recovery existing credit", class: "periodic", src: "recovery.go",
+			sql: `
+SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, estimated_completion_tokens,
+       prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
+       provider_share_bps, fault_flag, quarantined, settled, settlement_id,
+       COALESCE(settlement_policy_mode, 'legacy'),
+       COALESCE(member_pricing_applied, 0),
+       prompt_cache_hit_rate_per_mtok,
+       COALESCE(prefill_multiplier_ppm, 1000000)
+  FROM ledger_request_credits
+ WHERE request_id = ? AND attempt_n = ? AND provider_id = ?
+ LIMIT 1`,
+			want: []string{"(request_id=? AND attempt_n=? AND provider_id=?)"}},
+		{name: "recovery existing credit operator rows", class: "periodic", src: "recovery.go",
+			sql:  `SELECT COALESCE(SUM(operator_credits), 0), COUNT(*) FROM ledger_operator_credits WHERE request_credit_id = ?`,
+			want: []string{"(request_credit_id=?)"}},
+		{name: "recovery existing credit verified receipt", class: "periodic", src: "recovery.go",
+			srcText:   "`\nSELECT sao.usage_canonical_json\n  FROM ledger_request_credits lrc\n  JOIN settlement_receipt_verdicts srv\n    ON srv.account_scope_hash = lrc.settlement_account_scope_hash\n   AND srv.request_id = lrc.request_id\n   AND srv.attempt_n = lrc.attempt_n\n   AND srv.provider_id = lrc.provider_id\n   AND srv.route_snapshot_mode = 'enforce'\n   AND srv.route_snapshot_policy_version = lrc.settlement_policy_version\n   AND srv.closed = 1\n  JOIN settlement_route_snapshots srs\n    ON srs.request_id = lrc.request_id\n   AND srs.attempt_n = lrc.attempt_n\n   AND srs.provider_id = lrc.provider_id\n   AND srs.route_snapshot_digest = srv.route_snapshot_digest\n   AND srs.route_snapshot_mode = 'enforce'\n   AND srs.route_snapshot_policy_version = lrc.settlement_policy_version\n  JOIN settlement_attempt_outputs sao\n    ON sao.account_scope = srs.account_scope\n   AND sao.request_id = srs.request_id\n   AND sao.attempt_n = srs.attempt_n\n   AND sao.provider_id = srs.provider_id\n   AND sao.overlapping_or_duplicate = 0\n WHERE lrc.id = ?\n   AND `+payableSettlementOutcomeSQL(\"srv\", \"srs\")+`\n   AND lrc.settlement_policy_mode = 'enforce'\n   AND lrc.settlement_account_scope_hash IS NOT NULL\n   AND lrc.settlement_policy_version IS NOT NULL\n LIMIT 1`",
+			srcValues: map[string]string{"payableSettlementOutcomeSQL(\"srv\", \"srs\")": payableSettlementOutcomeSQL("srv", "srs")},
+			want:      []string{"SEARCH lrc USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "recovery existing credit evidence archived", class: "periodic", src: "recovery.go",
+			sql:  `SELECT COUNT(*) FROM settlement_evidence_archived_credits WHERE request_credit_id = ?`,
+			want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "recovery ledger row exists", class: "periodic", src: "recovery.go",
+			srcText: "`\nSELECT EXISTS(\n    SELECT 1\n      FROM ledger_request_credits\n     WHERE `+requestAttemptMatchPredicateSQL+`\n)`",
+			want:    []string{"(request_id=? AND attempt_n=?)"}},
+
 		// --- periodic: settlement run (settlement.go) ---
 		// TODO(#355 follow-up: settlement quarantine watermark): the two
 		// RunSettlement quarantine UPDATEs search idx_lrc_quarantine by

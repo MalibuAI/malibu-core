@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	statsrollup "github.com/augstar/macprovider-coordinator/internal/stats/rollup"
 	"net"
 	"net/http"
@@ -184,6 +185,28 @@ func TestSettlementStartupScanRunsRecoveryWhenSettlementJobDisabled(t *testing.T
 		}
 	case <-time.After(time.Second):
 		t.Fatal("startup recovery did not run when settlement.job_enabled=false")
+	}
+}
+
+func TestSettlementStartupScanLogsBudgetPauseAsInfo(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantLevel string
+		wantMsg   string
+	}{
+		{"paused", fmt.Errorf("wrapped: %w", billing.ErrRecoveryBudgetExhausted), "info", "billing startup scan paused at checkpoint"},
+		{"failed", context.DeadlineExceeded, "warn", "billing startup scan failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			scanner := startupScanFunc(func(context.Context, config.SettlementConfig, time.Time) error { return tc.err })
+			startSettlementStartupScan(context.Background(), scanner, config.Default().Settlement, time.Unix(100, 0).UTC(), zerolog.New(&buf))
+			out := buf.String()
+			if !strings.Contains(out, `"level":"`+tc.wantLevel+`"`) || !strings.Contains(out, tc.wantMsg) {
+				t.Fatalf("log=%s want level %s and %q", out, tc.wantLevel, tc.wantMsg)
+			}
+		})
 	}
 }
 

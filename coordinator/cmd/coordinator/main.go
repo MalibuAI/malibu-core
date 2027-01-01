@@ -2945,6 +2945,12 @@ func startSettlementStartupScan(ctx context.Context, scanner settlementStartupSc
 	}
 	started := time.Now()
 	if err := scanner.StartStartupScan(ctx, settlement, now); err != nil {
+		if errors.Is(err, billing.ErrRecoveryBudgetExhausted) {
+			// The run checkpointed before the startup budget ran out; the
+			// next startup scan or nightly reconcile resumes it.
+			logger.Info().Dur("duration", time.Since(started)).Msg("billing startup scan paused at checkpoint; resumes on next reconcile")
+			return
+		}
 		logger.Warn().Err(err).Dur("duration", time.Since(started)).Msg("billing startup scan failed")
 		return
 	}

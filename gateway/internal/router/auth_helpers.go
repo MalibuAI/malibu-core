@@ -18,6 +18,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/notifications"
 	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/handoff"
 )
 
 // operatorAuthorized guards the general operator routes (admin.operator_key;
@@ -800,9 +801,10 @@ func (s *Server) requireBearerWithMeta(w http.ResponseWriter, r *http.Request) (
 		writeError(w, http.StatusForbidden, "permission_error", "seller_key_not_for_inference", "Seller keys (ml_seller_) can only use /v1/seller/* routes; use an account API key here")
 		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 	}
-	// Fail closed before key validation RPCs once answer handoff completed so
-	// callers retry on the new primary instead of taking a cross-machine RPC
-	// followed by a local reseller metadata failure.
+	// Fail closed before key validation RPCs once answer handoff completed
+	// (matching handoff.Store's stateRemote check) so callers retry on the new
+	// primary instead of taking a cross-machine RPC followed by a local
+	// reseller metadata failure.
 	if s.replicationFence.hooks.Answers != nil && s.replicationFence.hooks.Answers.HandedOver() {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "api_key_lookup_unavailable", "API key lookup is unavailable during handoff; retry shortly")
 		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
@@ -840,6 +842,10 @@ func (s *Server) requireBearerWithMeta(w http.ResponseWriter, r *http.Request) (
 	// a reseller child or provisioning key can never downgrade to standard.
 	meta, err := s.lookupResellerKeyMeta(r.Context(), validation.KeyID)
 	if err != nil {
+		if errors.Is(err, errResellerMetaUnavailable) || errors.Is(err, handoff.ErrHandedOver) {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "api_key_lookup_unavailable", "API key lookup is unavailable during handoff; retry shortly")
+			return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
+		}
 		writeError(w, http.StatusInternalServerError, "server_error", "api_key_lookup_failed", "Could not validate API key")
 		return storage.KeyValidation{}, storage.ResellerKeyMeta{}, false
 	}

@@ -346,8 +346,6 @@ func (s *Server) syncKeyAllowedModels(ctx context.Context, v *storage.KeyValidat
 	if v == nil || v.AllowedModelsSynced {
 		return nil
 	}
-	gen := keyAllowedModelsGeneration(v.KeyID)
-	before := gen.Load()
 	isChild := isResellerChildRequest(ctx)
 	if !isChild {
 		meta, merr := s.lookupResellerKeyMeta(ctx, v.KeyID)
@@ -356,6 +354,15 @@ func (s *Server) syncKeyAllowedModels(ctx context.Context, v *storage.KeyValidat
 		}
 		isChild = meta.KeyKind == storage.KeyKindResellerChild
 	}
+	return s.syncKeyAllowedModelsWithChild(ctx, v, reqID, isChild)
+}
+
+func (s *Server) syncKeyAllowedModelsWithChild(ctx context.Context, v *storage.KeyValidation, reqID string, isChild bool) error {
+	if v == nil || v.AllowedModelsSynced {
+		return nil
+	}
+	gen := keyAllowedModelsGeneration(v.KeyID)
+	before := gen.Load()
 	ownPolicy, err := s.keyBudgetFor(ctx, v.AccountID, v.KeyID, reqID)
 	switch {
 	case errors.Is(err, errKeyBudgetNotFound):

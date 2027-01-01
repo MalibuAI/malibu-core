@@ -472,10 +472,24 @@ func TestResellerMetaLookupFailsClosed(t *testing.T) {
 		t.Fatalf("non-prefixed prov wrong IP on /v1/keys: got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// Missing metadata interface must fail closed (never downgrade to standard).
+	// Verify real OpenReadOnly readStore() enforces non-prefixed reseller keys on the WAL reader pool.
+	roStore, err := sqlite.OpenReadOnly(ctx, s.cfg.Storage.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = roStore.Close() })
 	orig := s.readOnlyStore
+	s.readOnlyStore = roStore
+	if rec := do(http.MethodGet, "/v1/balance", childTok); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), errCodeChildKeyForbidden) {
+		t.Fatalf("read-only non-prefixed child on /v1/balance: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := do(http.MethodGet, "/v1/keys", provTok); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), errCodeProvisioningIPForbidden) {
+		t.Fatalf("read-only non-prefixed prov wrong IP on /v1/keys: got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Missing metadata interface must fail closed (never downgrade to standard).
 	s.readOnlyStore = stubNoMetaStore{ReadStore: store}
-	if rec := do(http.MethodGet, "/v1/models", childTok); rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "api_key_lookup_failed") {
+	if rec := do(http.MethodGet, "/v1/models", childTok); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "api_key_lookup_unavailable") {
 		t.Fatalf("missing meta store: got %d body=%s", rec.Code, rec.Body.String())
 	}
 	// ErrNotFound from metadata lookup must fail closed.

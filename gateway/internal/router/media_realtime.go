@@ -600,7 +600,7 @@ func (rs *realtimeSession) recheckAccess(ctx context.Context) *mediaBillingError
 			rs.finish(rtRevoked)
 			return &mediaBillingError{status: http.StatusForbidden, typ: "permission_error", code: rtRevoked.code, msg: rtRevoked.message}
 		}
-		if err := rs.s.syncKeyAllowedModels(ctx, &v, rs.id); err != nil {
+		if err := rs.s.syncKeyAllowedModelsWithChild(ctx, &v, rs.id, false); err != nil {
 			return mediaBillingUnavailable()
 		}
 		tier, _, _, code, _ := rs.s.resolveRequestTrustTier(rs.req, &v)

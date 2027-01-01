@@ -208,6 +208,7 @@ func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, 
 	q := url.Values{}
 	q.Set("only_to", "true")
 	q.Set("contract_address", usdtContract)
+	q.Set("order_by", "block_timestamp,desc")
 	q.Set("limit", fmt.Sprintf("%d", limit))
 	path := fmt.Sprintf("/v1/accounts/%s/transactions/trc20?%s", url.PathEscape(tronAddress), q.Encode())
 	var resp struct {
@@ -223,7 +224,7 @@ func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, 
 		return nil, errors.New("tron rpc trc20 list returned success=false")
 	}
 	seen := make(map[string]struct{}, len(resp.Data))
-	out := make([]string, 0, len(resp.Data))
+	out := make([]string, 0, min(len(resp.Data), limit))
 	for _, item := range resp.Data {
 		txid := strings.ToLower(strings.TrimSpace(item.TransactionID))
 		if !tronTxIDPattern.MatchString(txid) {
@@ -234,6 +235,9 @@ func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, 
 		}
 		seen[txid] = struct{}{}
 		out = append(out, txid)
+		if len(out) >= limit {
+			break
+		}
 	}
 	return out, nil
 }
@@ -289,6 +293,7 @@ func verifyTronTRC20Tx(
 		blockNumber      uint64
 		blockTimestampMs int64
 		minConfs         uint64
+		unconfirmed      bool
 	)
 
 	for i, rpc := range rpcs {
@@ -310,17 +315,12 @@ func verifyTronTRC20Tx(
 		if !strings.EqualFold(tx.TxID, txid) || !strings.EqualFold(info.ID, txid) {
 			return tronTransferVerification{retryable: true, err: errors.New("Tron RPC returned mismatched txid")}
 		}
-		if head < info.BlockNumber {
-			return tronTransferVerification{blockNumber: info.BlockNumber, confirmations: 0, final: false, retryable: true}
+		confs := uint64(0)
+		if head >= info.BlockNumber {
+			confs = head - info.BlockNumber
 		}
-		confs := head - info.BlockNumber
 		if confs < uint64(minConfirmations) {
-			pending := tronTransferVerification{blockNumber: info.BlockNumber, confirmations: confs, final: false, retryable: true}
-			// For display only: nothing is credited from a result that is not final.
-			if _, amt, ok := parseTronTRC20Transfer(tx, info, usdtHex20, targetHex20); ok {
-				pending.amountCredits = amt
-			}
-			return pending
+			unconfirmed = true
 		}
 		senderHex20, amt, ok := parseTronTRC20Transfer(tx, info, usdtHex20, targetHex20)
 		if i == 0 {
@@ -338,6 +338,20 @@ func verifyTronTRC20Tx(
 				err:         errTronRPCDisagreement,
 			}
 		}
+	}
+
+	if unconfirmed {
+		// All configured RPCs agreed on this transfer; still display-only until final.
+		pending := tronTransferVerification{
+			blockNumber:   blockNumber,
+			confirmations: minConfs,
+			final:         false,
+			retryable:     true,
+		}
+		if firstOK {
+			pending.amountCredits = amountCredits
+		}
+		return pending
 	}
 
 	if !firstOK {

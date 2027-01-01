@@ -1088,3 +1088,218 @@ func TestTronDeposits_PendingKeepsOldestConfirming(t *testing.T) {
 		t.Fatalf("PaidCredits = %d, want 65000000", bal.PaidCredits)
 	}
 }
+
+func TestTronDeposits_PendingRequiresDualRPCAgreement(t *testing.T) {
+	newState := func(head uint64) *mockTronRPCState {
+		return &mockTronRPCState{headBlock: head, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	}
+	s1, s2 := newState(68_000_108), newState(68_000_108)
+	svc, _, _, _ := newTestTronService(t, s1, s2)
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+
+	rec := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_dual_pending", map[string]any{"rail": "tron_trc20"})
+	var resp struct {
+		DepositAddress string `json:"deposit_address"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	hex20, _ := TronAddressToHex20(resp.DepositAddress)
+	txid := "a" + strings.Repeat("1", 63)
+	tx, info := makeTronTransferFixture(txid, testTronUSDTContractHex20, testTronSenderHex20, hex20, big.NewInt(25_000_000), 68_000_100, "SUCCESS", "SUCCESS", true)
+
+	// Only s1 sees the unconfirmed transfer: must NOT display pending_deposit.
+	s1.mu.Lock()
+	s1.txs[txid], s1.infos[txid] = tx, info
+	s1.recentByAddr[resp.DepositAddress] = []string{txid}
+	s1.mu.Unlock()
+	svc.tick(context.Background())
+	if p := tronPendingFromBalance(t, svc, "acct_dual_pending"); p != nil {
+		t.Fatalf("single-RPC unconfirmed transfer displayed pending_deposit: %v", p)
+	}
+
+	// s2 sees the same transfer as REVERT: must NOT display pending_deposit.
+	badTx, badInfo := makeTronTransferFixture(txid, testTronUSDTContractHex20, testTronSenderHex20, hex20, big.NewInt(25_000_000), 68_000_100, "REVERT", "REVERT", true)
+	s2.mu.Lock()
+	s2.txs[txid], s2.infos[txid] = badTx, badInfo
+	s2.mu.Unlock()
+	svc.tick(context.Background())
+	if p := tronPendingFromBalance(t, svc, "acct_dual_pending"); p != nil {
+		t.Fatalf("disagreeing RPCs displayed pending_deposit: %v", p)
+	}
+
+	// Both agree, s2 lags by 2 blocks: displays the lower confirmation count (6).
+	s2.mu.Lock()
+	s2.headBlock = 68_000_106
+	s2.txs[txid], s2.infos[txid] = tx, info
+	s2.mu.Unlock()
+	svc.tick(context.Background())
+	p := tronPendingFromBalance(t, svc, "acct_dual_pending")
+	if p == nil || p["confirmations"] != float64(6) || !strings.HasPrefix(p["amount_usdt"].(string), "25") {
+		t.Fatalf("pending_deposit = %v, want 25 USDT with min confirmations 6", p)
+	}
+}
+
+func TestTronDeposits_ActiveConfirmingBurstDoesNotStarveIdleReserve(t *testing.T) {
+	newState := func() *mockTronRPCState {
+		return &mockTronRPCState{headBlock: 68_000_108, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	}
+	s1, s2 := newState(), newState()
+	svc, store, _, _ := newTestTronService(t, s1, s2)
+	start := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return start }
+
+	// One idle account (created 3h before active burst) with a final 30 USDT deposit.
+	idleRec := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_idle_starve", map[string]any{"rail": "tron_trc20"})
+	var idleResp struct {
+		DepositAddress string `json:"deposit_address"`
+	}
+	_ = json.Unmarshal(idleRec.Body.Bytes(), &idleResp)
+	idleHex, _ := TronAddressToHex20(idleResp.DepositAddress)
+	idleTxID := "b" + strings.Repeat("0", 63)
+	idleTx, idleInfo := makeTronTransferFixture(idleTxID, testTronUSDTContractHex20, testTronSenderHex20, idleHex, big.NewInt(30_000_000), 68_000_050, "SUCCESS", "SUCCESS", true)
+	for _, st := range []*mockTronRPCState{s1, s2} {
+		st.mu.Lock()
+		st.txs[idleTxID], st.infos[idleTxID] = idleTx, idleInfo
+		st.recentByAddr[idleResp.DepositAddress] = []string{idleTxID}
+		st.mu.Unlock()
+	}
+
+	// Move forward 3h and create 4 active accounts, each with 4 confirming transfers (16 > tronVerifyPerTick=10).
+	now := start.Add(3 * time.Hour)
+	svc.now = func() time.Time { return now }
+	for a := 0; a < 4; a++ {
+		acct := fmt.Sprintf("acct_active_pin_%d", a)
+		rec := doTronReq(svc, http.MethodPost, "deposit-intent", acct, map[string]any{"rail": "tron_trc20"})
+		var resp struct {
+			DepositAddress string `json:"deposit_address"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+		hex20, _ := TronAddressToHex20(resp.DepositAddress)
+		var ids []string
+		for j := 0; j < 4; j++ {
+			id := fmt.Sprintf("c%x%062x", a, j+1)
+			tx, info := makeTronTransferFixture(id, testTronUSDTContractHex20, testTronSenderHex20, hex20, big.NewInt(10_000_000), 68_000_100, "SUCCESS", "SUCCESS", true)
+			for _, st := range []*mockTronRPCState{s1, s2} {
+				st.mu.Lock()
+				st.txs[id], st.infos[id] = tx, info
+				st.mu.Unlock()
+			}
+			ids = append(ids, id)
+		}
+		for _, st := range []*mockTronRPCState{s1, s2} {
+			st.mu.Lock()
+			st.recentByAddr[resp.DepositAddress] = ids
+			st.mu.Unlock()
+		}
+	}
+
+	svc.tick(context.Background())
+	if bal, _ := store.PrepaidBalanceFor(context.Background(), "acct_idle_starve"); bal.PaidCredits != 30_000_000 {
+		t.Fatalf("idle reserved deposit starved by active burst: PaidCredits = %d, want 30000000", bal.PaidCredits)
+	}
+}
+
+func TestTronDeposits_FullPageEvictionDoesNotDropConfirmingDeposit(t *testing.T) {
+	newState := func() *mockTronRPCState {
+		return &mockTronRPCState{headBlock: 68_000_108, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	}
+	s1, s2 := newState(), newState()
+	svc, store, _, _ := newTestTronService(t, s1, s2)
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+
+	rec := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_evict", map[string]any{"rail": "tron_trc20"})
+	var resp struct {
+		DepositAddress string `json:"deposit_address"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	hex20, _ := TronAddressToHex20(resp.DepositAddress)
+	depositID := "d" + strings.Repeat("5", 63)
+	dTx, dInfo := makeTronTransferFixture(depositID, testTronUSDTContractHex20, testTronSenderHex20, hex20, big.NewInt(50_000_000), 68_000_100, "SUCCESS", "SUCCESS", true)
+	for _, st := range []*mockTronRPCState{s1, s2} {
+		st.mu.Lock()
+		st.txs[depositID], st.infos[depositID] = dTx, dInfo
+		st.recentByAddr[resp.DepositAddress] = []string{depositID}
+		st.mu.Unlock()
+	}
+
+	svc.tick(context.Background())
+	if p := tronPendingFromBalance(t, svc, "acct_evict"); p == nil {
+		t.Fatal("expected pending_deposit before dust burst")
+	}
+
+	// Fill the 20-item discovery page with already-rejected dust so the real deposit is pushed off the page.
+	dust := make([]string, 0, tronDiscoverLimit)
+	for i := 0; i < tronDiscoverLimit; i++ {
+		id := fmt.Sprintf("e%063x", i+1)
+		if err := store.RecordRejectedTronDepositTx(context.Background(), "acct_evict", id, "below_min_deposit", 5_000_000, now); err != nil {
+			t.Fatal(err)
+		}
+		dust = append(dust, id)
+	}
+	for _, st := range []*mockTronRPCState{s1, s2} {
+		st.mu.Lock()
+		st.recentByAddr[resp.DepositAddress] = dust
+		st.mu.Unlock()
+	}
+
+	svc.tick(context.Background())
+	if p := tronPendingFromBalance(t, svc, "acct_evict"); p == nil {
+		t.Fatal("pending_deposit dropped when pushed off full 20-item page")
+	}
+
+	// Once final, the evicted deposit is verified directly and credited.
+	for _, st := range []*mockTronRPCState{s1, s2} {
+		st.mu.Lock()
+		st.headBlock = 68_000_200
+		st.mu.Unlock()
+	}
+	svc.tick(context.Background())
+	if p := tronPendingFromBalance(t, svc, "acct_evict"); p != nil {
+		t.Fatalf("pending_deposit still shown after evicted deposit credited: %v", p)
+	}
+	if bal, _ := store.PrepaidBalanceFor(context.Background(), "acct_evict"); bal.PaidCredits != 50_000_000 {
+		t.Fatalf("PaidCredits = %d, want 50000000", bal.PaidCredits)
+	}
+}
+
+func TestListRecentTRC20To_SetsOrderOmitsOnlyConfirmedAndCapsLimit(t *testing.T) {
+	var seenQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenQuery = r.URL.RawQuery
+		data := make([]map[string]any, 0, 5)
+		for i := 0; i < 5; i++ {
+			data = append(data, map[string]any{"transaction_id": fmt.Sprintf("%064x", i+1)})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": data})
+	}))
+	t.Cleanup(srv.Close)
+	client := newHTTPTronRPCClient(TronRPCEndpointConfig{URL: srv.URL})
+	got, err := client.ListRecentTRC20To(context.Background(), "TTest", testTronUSDTContract, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2", len(got))
+	}
+	if !strings.Contains(seenQuery, "order_by=block_timestamp%2Cdesc") {
+		t.Fatalf("query missing order_by=block_timestamp,desc: %s", seenQuery)
+	}
+	if strings.Contains(seenQuery, "only_confirmed") {
+		t.Fatalf("query unexpectedly contains only_confirmed: %s", seenQuery)
+	}
+}
+
+func TestTronDeposits_PruneExpiredTronPending(t *testing.T) {
+	svc := &Service{}
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	svc.tronPending.Store("expired_acct", tronPendingDeposit{txID: "1", credits: 10, confirmations: 1, seenAt: base})
+	svc.tronPending.Store("fresh_acct", tronPendingDeposit{txID: "2", credits: 10, confirmations: 1, seenAt: base.Add(tronPendingTTL)})
+	svc.pruneExpiredTronPending(base.Add(tronPendingTTL + time.Second))
+	if _, ok := svc.tronPending.Load("expired_acct"); ok {
+		t.Fatal("expired entry was not pruned")
+	}
+	if _, ok := svc.tronPending.Load("fresh_acct"); !ok {
+		t.Fatal("fresh entry was wrongly pruned")
+	}
+}

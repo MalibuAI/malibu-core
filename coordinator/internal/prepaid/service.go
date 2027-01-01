@@ -78,9 +78,12 @@ const (
 	tronWatchWindow             = 7 * 24 * time.Hour
 	tronIdleCheckInterval       = 10 * time.Minute
 	tronPendingTTL              = 5 * time.Minute
+	tronDiscoverLimit           = 20
 	tronVerifyPerTick           = 10
+	tronIdleVerifyReserve       = 3
 	tronVerifyPerAddressPerTick = 4
 	tronReconcileTickBudget     = 8 * time.Second
+	tronDiscoveryErrorBackoff   = time.Minute
 )
 
 var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
@@ -1445,6 +1448,7 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 	defer cancel()
 
 	now := s.now().UTC()
+	s.pruneExpiredTronPending(s.now())
 	addrs, err := ts.RecentlyViewedTronDepositAddresses(tronCtx, now.Add(-tronWatchWindow), now.Add(-tronActiveWindow), now.Add(-tronIdleCheckInterval), tronWatchPerTick)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -1452,15 +1456,24 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 		}
 		return
 	}
-	verifiedThisTick := 0
+	var activeAddrs, idleAddrs []billing.TronDepositAddress
 	for _, addr := range addrs {
-		if tronCtx.Err() != nil || verifiedThisTick >= tronVerifyPerTick {
-			return
+		if addr.IsIdle {
+			idleAddrs = append(idleAddrs, addr)
+		} else {
+			activeAddrs = append(activeAddrs, addr)
+		}
+	}
+
+	verifiedThisTick := 0
+	processAddr := func(reqCtx context.Context, addr billing.TronDepositAddress, verifyLimit int) bool {
+		if reqCtx.Err() != nil || verifiedThisTick >= verifyLimit {
+			return false
 		}
 		existingPending, hasExistingPending := s.pendingTronDeposit(addr.AccountID)
-		candidates, candidatesOK := s.discoverRecentTronTxIDs(tronCtx, addr.TronAddress)
-		if tronCtx.Err() != nil {
-			return
+		candidates, candidatesOK := s.discoverRecentTronTxIDs(reqCtx, addr.TronAddress)
+		if reqCtx.Err() != nil {
+			return false
 		}
 		seen := make(map[string]bool, len(candidates))
 		for _, txid := range candidates {
@@ -1468,20 +1481,60 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 		}
 		settled := map[string]bool{}
 		var firstPending *tronPendingDeposit
+		verifyTx := func(txid string) bool {
+			if reqCtx.Err() != nil || verifiedThisTick >= verifyLimit {
+				return false
+			}
+			verifiedThisTick++
+			v := verifyTronTRC20Tx(reqCtx, s.tronRPCs, txid, s.tronContractHex20, addr.TronHexAddress, s.tronMinConfirmations, s.tronMinDepositCredits)
+			if v.err != nil {
+				if v.final && !v.retryable {
+					reason := tronRejectReason(v.err)
+					rejectThreshold := int64(0)
+					if reason == "below_min_deposit" {
+						rejectThreshold = s.tronMinDepositCredits
+					}
+					if recErr := ts.RecordRejectedTronDepositTx(reqCtx, addr.AccountID, txid, reason, rejectThreshold, s.now().UTC()); recErr != nil && ctx.Err() == nil {
+						s.cfg.Logger.Warn().Err(recErr).Str("account_id", addr.AccountID).Str("txid", txid).Msg("tron rejected txid persist failed")
+					}
+					settled[txid] = true
+				}
+				return true
+			}
+			if !v.final {
+				if v.amountCredits > 0 && v.amountCredits >= s.tronMinDepositCredits && firstPending == nil {
+					firstPending = &tronPendingDeposit{txID: txid, credits: v.amountCredits, confirmations: v.confirmations, seenAt: s.now()}
+				}
+				return true
+			}
+			bonus, crErr := ts.CreditTronDeposit(reqCtx, addr.AccountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, v.blockTimestampMs, s.now().UTC())
+			if crErr != nil {
+				if errors.Is(crErr, billing.ErrDepositTxAlreadyUsed) {
+					settled[txid] = true
+				} else if ctx.Err() == nil {
+					s.cfg.Logger.Warn().Err(crErr).Str("account_id", addr.AccountID).Str("txid", txid).Msg("tron deposit auto-credit failed; retrying")
+				}
+				return true
+			}
+			settled[txid] = true
+			s.cfg.Logger.Info().Str("account_id", addr.AccountID).Int64("credits", v.amountCredits).Int64("bonus", bonus).Str("txid", txid).Msg("Tron TRC-20 USDT deposit credited")
+			return true
+		}
+
 		if len(candidates) > 0 {
-			alreadyCredited, cErr := ts.CreditedTronDepositTxIDs(tronCtx, candidates)
+			alreadyCredited, cErr := ts.CreditedTronDepositTxIDs(reqCtx, candidates)
 			if cErr != nil {
 				if ctx.Err() == nil {
 					s.cfg.Logger.Warn().Err(cErr).Str("account_id", addr.AccountID).Msg("tron credited txid check failed")
 				}
-				continue
+				return true
 			}
-			alreadyRejected, rErr := ts.RejectedTronDepositTxIDs(tronCtx, addr.AccountID, candidates, s.tronMinDepositCredits)
+			alreadyRejected, rErr := ts.RejectedTronDepositTxIDs(reqCtx, addr.AccountID, candidates, s.tronMinDepositCredits)
 			if rErr != nil {
 				if ctx.Err() == nil {
 					s.cfg.Logger.Warn().Err(rErr).Str("account_id", addr.AccountID).Msg("tron rejected txid check failed")
 				}
-				continue
+				return true
 			}
 			verifiedForAddr := 0
 			// Oldest first: new small transfers must not hold up an older deposit.
@@ -1490,66 +1543,86 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 					settled[txid] = true
 					continue
 				}
-				if tronCtx.Err() != nil || verifiedThisTick >= tronVerifyPerTick || verifiedForAddr >= tronVerifyPerAddressPerTick {
+				if verifiedForAddr >= tronVerifyPerAddressPerTick || !verifyTx(txid) {
 					break
 				}
-				verifiedThisTick++
 				verifiedForAddr++
-				v := verifyTronTRC20Tx(tronCtx, s.tronRPCs, txid, s.tronContractHex20, addr.TronHexAddress, s.tronMinConfirmations, s.tronMinDepositCredits)
-				if v.err != nil {
-					if v.final && !v.retryable {
-						reason := tronRejectReason(v.err)
-						rejectThreshold := int64(0)
-						if reason == "below_min_deposit" {
-							rejectThreshold = s.tronMinDepositCredits
-						}
-						if recErr := ts.RecordRejectedTronDepositTx(tronCtx, addr.AccountID, txid, reason, rejectThreshold, s.now().UTC()); recErr != nil && ctx.Err() == nil {
-							s.cfg.Logger.Warn().Err(recErr).Str("account_id", addr.AccountID).Str("txid", txid).Msg("tron rejected txid persist failed")
-						}
-						settled[txid] = true
-					}
-					continue
-				}
-				if !v.final {
-					if v.amountCredits >= s.tronMinDepositCredits && firstPending == nil {
-						firstPending = &tronPendingDeposit{txID: txid, credits: v.amountCredits, confirmations: v.confirmations, seenAt: s.now()}
-					}
-					continue
-				}
-				bonus, crErr := ts.CreditTronDeposit(tronCtx, addr.AccountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, v.blockTimestampMs, s.now().UTC())
-				if crErr != nil {
-					if errors.Is(crErr, billing.ErrDepositTxAlreadyUsed) {
-						settled[txid] = true
-					} else if ctx.Err() == nil {
-						s.cfg.Logger.Warn().Err(crErr).Str("account_id", addr.AccountID).Str("txid", txid).Msg("tron deposit auto-credit failed; retrying")
-					}
-					continue
-				}
-				settled[txid] = true
-				s.cfg.Logger.Info().Str("account_id", addr.AccountID).Int64("credits", v.amountCredits).Int64("bonus", bonus).Str("txid", txid).Msg("Tron TRC-20 USDT deposit credited")
 			}
 		}
-		existingUnresolved := hasExistingPending && candidatesOK && seen[existingPending.txID] && !settled[existingPending.txID]
+
+		// If the confirming transfer disappeared from a full page of 20 items,
+		// newer transfers may have pushed it off the page; verify it directly
+		// before clearing it.
+		absentFromFullPage := hasExistingPending && candidatesOK && !seen[existingPending.txID] && !settled[existingPending.txID] && len(candidates) >= tronDiscoverLimit
+		if absentFromFullPage {
+			if alreadyCredited, cErr := ts.CreditedTronDepositTxIDs(reqCtx, []string{existingPending.txID}); cErr == nil && alreadyCredited[existingPending.txID] {
+				settled[existingPending.txID] = true
+			} else if alreadyRejected, rErr := ts.RejectedTronDepositTxIDs(reqCtx, addr.AccountID, []string{existingPending.txID}, s.tronMinDepositCredits); rErr == nil && alreadyRejected[existingPending.txID] {
+				settled[existingPending.txID] = true
+			} else {
+				verifyTx(existingPending.txID)
+			}
+		}
+
+		keepPending := false
+		existingUnresolved := hasExistingPending && candidatesOK && (seen[existingPending.txID] || len(candidates) >= tronDiscoverLimit) && !settled[existingPending.txID]
 		if firstPending != nil {
 			if !existingUnresolved || firstPending.txID == existingPending.txID {
 				s.tronPending.Store(addr.AccountID, *firstPending)
 			}
-			// Not marked as checked, so it is due again next tick.
-			continue
-		}
-		if hasExistingPending {
-			if settled[existingPending.txID] || (candidatesOK && !seen[existingPending.txID]) {
+			keepPending = true
+		} else if hasExistingPending {
+			if settled[existingPending.txID] || (candidatesOK && !seen[existingPending.txID] && len(candidates) < tronDiscoverLimit) {
 				s.clearPendingTronDeposit(addr.AccountID, existingPending.txID)
 			} else {
-				// Not marked as checked, so it is due again next tick.
-				continue
+				keepPending = true
 			}
 		}
-		if tronCtx.Err() != nil {
-			return
+		if reqCtx.Err() != nil {
+			return false
 		}
-		_ = ts.TouchTronDepositWatchCheck(ctx, addr.AccountID, s.now().UTC())
+		touchAt := s.now().UTC()
+		if keepPending && addr.IsIdle {
+			if !candidatesOK {
+				// Retry shortly without hammering failing RPCs or pinning the queue.
+				touchAt = touchAt.Add(-tronIdleCheckInterval + tronDiscoveryErrorBackoff)
+			} else {
+				// Still due next tick, but rotates FIFO behind overdue idle addresses.
+				touchAt = touchAt.Add(-tronIdleCheckInterval)
+			}
+		}
+		_ = ts.TouchTronDepositWatchCheck(ctx, addr.AccountID, touchAt)
+		return true
 	}
+
+	activeVerifyLimit := tronVerifyPerTick
+	activeCtx := tronCtx
+	activeCancel := func() {}
+	if len(idleAddrs) > 0 {
+		activeVerifyLimit = max(1, tronVerifyPerTick-tronIdleVerifyReserve)
+		activeBudget := budget * 3 / 4
+		activeCtx, activeCancel = context.WithTimeout(tronCtx, activeBudget)
+	}
+	for _, addr := range activeAddrs {
+		if !processAddr(activeCtx, addr, activeVerifyLimit) {
+			break
+		}
+	}
+	activeCancel()
+	for _, addr := range idleAddrs {
+		if !processAddr(tronCtx, addr, tronVerifyPerTick) {
+			break
+		}
+	}
+}
+
+func (s *Service) pruneExpiredTronPending(now time.Time) {
+	s.tronPending.Range(func(k, v any) bool {
+		if p, ok := v.(tronPendingDeposit); ok && now.Sub(p.seenAt) > tronPendingTTL {
+			s.tronPending.CompareAndDelete(k, p)
+		}
+		return true
+	})
 }
 
 // tronPendingDeposit is a transfer seen on Tron that is not final yet.
@@ -1585,7 +1658,7 @@ func (s *Service) clearPendingTronDeposit(accountID, txID string) {
 
 func (s *Service) discoverRecentTronTxIDs(ctx context.Context, tronAddress string) ([]string, bool) {
 	for _, rpc := range s.tronRPCs {
-		txids, err := rpc.ListRecentTRC20To(ctx, tronAddress, s.tronContract, 20)
+		txids, err := rpc.ListRecentTRC20To(ctx, tronAddress, s.tronContract, tronDiscoverLimit)
 		if err == nil {
 			return txids, true
 		}

@@ -32,6 +32,7 @@ type TronDepositAddress struct {
 	TronAddress     string `json:"tron_address"`
 	TronHexAddress  string `json:"tron_hex_address"`
 	CreatedAtUTC    string `json:"created_at_utc"`
+	IsIdle          bool   `json:"-"`
 }
 
 func tronTxHashKey(txidLower string) string {
@@ -163,12 +164,12 @@ func (s *Store) RecentlyViewedTronDepositAddresses(ctx context.Context, since, a
 		limit = 20
 	}
 	activeFrom := activeSince.UTC().Format(time.RFC3339Nano)
-	active, err := s.listTronWatch(ctx, activeFrom, farFutureStamp, farFutureStamp, limit)
+	active, err := s.listTronWatch(ctx, activeFrom, farFutureStamp, farFutureStamp, limit, false)
 	if err != nil {
 		return nil, err
 	}
 	idle, err := s.listTronWatch(ctx, since.UTC().Format(time.RFC3339Nano), activeFrom,
-		idleCheckedBefore.UTC().Format(time.RFC3339Nano), limit)
+		idleCheckedBefore.UTC().Format(time.RFC3339Nano), limit, true)
 	if err != nil {
 		return nil, err
 	}
@@ -176,14 +177,18 @@ func (s *Store) RecentlyViewedTronDepositAddresses(ctx context.Context, since, a
 	return append(active, idle[:min(len(idle), limit-len(active))]...), nil
 }
 
-func (s *Store) listTronWatch(ctx context.Context, viewedFrom, viewedBefore, checkedBefore string, limit int) ([]TronDepositAddress, error) {
+func (s *Store) listTronWatch(ctx context.Context, viewedFrom, viewedBefore, checkedBefore string, limit int, isIdle bool) ([]TronDepositAddress, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.created_at_utc
-  FROM prepaid_tron_watch w
-  JOIN prepaid_tron_deposit_addresses a ON a.account_id = w.account_id
- WHERE w.viewed_at_utc >= ? AND w.viewed_at_utc < ? AND w.checked_at_utc < ?
- ORDER BY w.checked_at_utc ASC, w.viewed_at_utc DESC
- LIMIT ?`, viewedFrom, viewedBefore, checkedBefore, limit)
+  FROM (
+        SELECT account_id, checked_at_utc, viewed_at_utc
+          FROM prepaid_tron_watch
+         WHERE viewed_at_utc >= ? AND viewed_at_utc < ? AND checked_at_utc < ?
+         ORDER BY checked_at_utc ASC, viewed_at_utc DESC
+         LIMIT ?
+       )
+  JOIN prepaid_tron_deposit_addresses a USING (account_id)
+ ORDER BY checked_at_utc ASC, viewed_at_utc DESC`, viewedFrom, viewedBefore, checkedBefore, limit)
 	if err != nil {
 		return nil, fmt.Errorf("prepaid: list tron watched addresses: %w", err)
 	}
@@ -196,6 +201,7 @@ SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.c
 			return nil, err
 		}
 		a.DerivationIndex = uint32(idx)
+		a.IsIdle = isIdle
 		out = append(out, a)
 	}
 	return out, rows.Err()

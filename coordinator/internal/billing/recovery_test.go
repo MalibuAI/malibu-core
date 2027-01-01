@@ -667,9 +667,7 @@ func parseSingleRowRead(t *testing.T, q string) (cols []string, table string, ke
 	if from < 0 || where < from {
 		t.Fatalf("unexpected single-row read %q", q)
 	}
-	for _, c := range strings.Split(sel[:from], ", ") {
-		cols = append(cols, strings.TrimSpace(c))
-	}
+	cols = splitSQLList(sel[:from])
 	table = strings.TrimSpace(sel[from+len(" FROM ") : where])
 	pred := sel[where+len(" WHERE "):]
 	for _, cut := range []string{" ORDER BY ", " LIMIT "} {
@@ -689,6 +687,27 @@ func parseSingleRowRead(t *testing.T, q string) (cols []string, table string, ke
 	return cols, table, keys, tail
 }
 
+// splitSQLList splits a select list at top-level commas, so an expression
+// such as COALESCE(x, 0) stays whole.
+func splitSQLList(list string) []string {
+	var out []string
+	depth, start := 0, 0
+	for i, r := range list {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(list[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	return append(out, strings.TrimSpace(list[start:]))
+}
+
 // parseBatchedRead returns the table columns a VALUES-keyed batched read
 // selects (alias stripped, k.* key echo dropped) and the columns its ON
 // clause matches to k.
@@ -701,8 +720,7 @@ func parseBatchedRead(t *testing.T, q string) (cols, keys []string) {
 	if from < 0 || on < from {
 		t.Fatalf("unexpected batched read %q", q)
 	}
-	for _, c := range strings.Split(sel[:from], ", ") {
-		c = strings.TrimSpace(c)
+	for _, c := range splitSQLList(sel[:from]) {
 		if strings.HasPrefix(c, "k.") {
 			continue
 		}
@@ -728,7 +746,7 @@ func parseBatchedRead(t *testing.T, q string) (cols, keys []string) {
 
 func tableHasUniqueKey(t *testing.T, db *sql.DB, table string, cols []string) bool {
 	t.Helper()
-	rows, err := db.Query(`SELECT name FROM pragma_index_list(?) WHERE "unique" = 1`, table)
+	rows, err := db.Query(`SELECT name FROM pragma_index_list(?) WHERE "unique" = 1 AND partial = 0`, table)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -857,11 +875,18 @@ func TestOrphanScanInputFloorSources(t *testing.T) {
 		}
 	}
 	buf := captureSlog(t)
+	orphanFloorProbeWarnedAt.Store(0)
+	t.Cleanup(func() { orphanFloorProbeWarnedAt.Store(0) })
 	if got, floor, err := store.orphanScanInput(ctx, in, now, time.Time{}); err != nil || floor.source != orphanFloorSourceRetention || !got.ScanFrom.Equal(retentionFloor) {
 		t.Fatalf("probe budget exhausted got %v floor=%+v err=%v want retention floor", got.ScanFrom, floor, err)
 	}
 	if !strings.Contains(buf.String(), "level=WARN") || !strings.Contains(buf.String(), "do not parse") {
 		t.Fatalf("probe exhaustion not logged: %q", buf.String())
+	}
+	// The next batch of the run does not warn again.
+	buf.Reset()
+	if _, _, err := store.orphanScanInput(ctx, in, now, time.Time{}); err != nil || strings.Contains(buf.String(), "do not parse") {
+		t.Fatalf("probe exhaustion warned again: %q err=%v", buf.String(), err)
 	}
 	// Only malformed values: the retention floor alone.
 	if _, err := store.db.Exec(`UPDATE request_log SET ts_utc = '0000-bad-' || id`); err != nil {

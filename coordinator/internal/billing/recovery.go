@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
@@ -374,10 +375,14 @@ const (
 // request_log_retention_days, which moves the retention floor back across
 // rows the shorter retention already pruned. The pruner (and the wholesale
 // fold, with the same cutoff) deletes oldest-first, so after a raise nothing
-// near the oldest row is still being deleted and no margin is needed. The
-// bound holds only while no row older than the last prune cutoff survives
-// (a straggler, e.g. a restored row, lowers the minimum); then the floor
-// falls back toward the retention floor, never below it. An empty
+// near the oldest row is still being deleted. The bound holds only while no
+// row older than the last prune cutoff survives. Stragglers lower the
+// minimum: an account request whose attempts straddle the cutoff (the fold
+// keeps the whole request while any row is young, the pruner still deletes
+// the account-less rows around it) and restored rows. The floor then falls
+// back toward the retention floor, never below it, so a raise can still
+// expose credits a few seconds before the old cutoff; origin/main exposed
+// the whole gap. An empty
 // request_log carries no such mark and leaves the retention floor alone.
 // prev is the floor an earlier batch of the same run applied: the floor
 // never moves back within a run, even if an older request_log row appears
@@ -428,8 +433,7 @@ func (s *Store) oldestRequestLogTS(ctx context.Context) (time.Time, bool, error)
 	}
 	for probe := 0; raw.Valid; probe++ {
 		if probe == recoverOrphanOldestLogProbes {
-			slog.Warn("ledger recovery orphan floor: oldest request_log timestamps do not parse; keeping the retention floor",
-				"probes", recoverOrphanOldestLogProbes)
+			warnOrphanFloorProbesExhausted()
 			break
 		}
 		if ts, err := time.Parse(time.RFC3339Nano, raw.String); err == nil {
@@ -442,6 +446,26 @@ func (s *Store) oldestRequestLogTS(ctx context.Context) (time.Time, bool, error)
 		}
 	}
 	return time.Time{}, false, nil
+}
+
+// orphanFloorProbeWarnEvery rate-limits the probe-exhaustion Warn: the floor
+// is taken once per orphan batch, and the same malformed rows would
+// otherwise warn on every batch of a run.
+const orphanFloorProbeWarnEvery = time.Hour
+
+var orphanFloorProbeWarnedAt atomic.Int64
+
+func warnOrphanFloorProbesExhausted() {
+	now := time.Now().UnixNano()
+	last := orphanFloorProbeWarnedAt.Load()
+	if last != 0 && now-last < int64(orphanFloorProbeWarnEvery) {
+		return
+	}
+	if !orphanFloorProbeWarnedAt.CompareAndSwap(last, now) {
+		return
+	}
+	slog.Warn("ledger recovery orphan floor: oldest request_log timestamps do not parse; keeping the retention floor",
+		"probes", recoverOrphanOldestLogProbes)
 }
 
 const (

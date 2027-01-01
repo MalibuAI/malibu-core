@@ -62,7 +62,7 @@ func TestPGStoreLivePersistRefreshBatched(t *testing.T) {
 			if i == 7 {
 				snap = nil // must default to {}
 			}
-			miners = append(miners, MinerUpsert{PubkeyHex: pub(i), Handle: fmt.Sprintf("h%d-g%d", i, gen), SettledCount: int64(i + gen), SnapshotJSON: snap})
+			miners = append(miners, MinerUpsert{PubkeyHex: pub(i), Handle: fmt.Sprintf("h%d-g%d", i, gen), SettledCount: int64(i + gen), WashStatus: "clean", SnapshotJSON: snap})
 			var flags []string
 			if i%2 == 0 {
 				flags = []string{"f"}
@@ -72,8 +72,8 @@ func TestPGStoreLivePersistRefreshBatched(t *testing.T) {
 		}
 		// Duplicate keys inside the first batch: upserts keep the last
 		// value, the DO NOTHING ledger keeps the first.
-		miners = append([]MinerUpsert{{PubkeyHex: pub(1), Handle: "stale"}}, miners...)
-		miners = append(miners, MinerUpsert{PubkeyHex: pub(2), Handle: fmt.Sprintf("dup-last-g%d", gen), SnapshotJSON: []byte(`{}`)})
+		miners = append([]MinerUpsert{{PubkeyHex: pub(1), Handle: "stale", WashStatus: "clean"}}, miners...)
+		miners = append(miners, MinerUpsert{PubkeyHex: pub(2), Handle: fmt.Sprintf("dup-last-g%d", gen), WashStatus: "clean", SnapshotJSON: []byte(`{}`)})
 		daily = append([]DailySnapshotMetrics{{PubkeyHex: pub(1), EpochDay: day, PollCount: -1}}, daily...)
 		daily = append(daily, DailySnapshotMetrics{PubkeyHex: pub(2), EpochDay: day.Add(time.Hour), PollCount: 9000 + gen})
 		ledger = append(ledger, LedgerEntry{PubkeyHex: pub(5), EpochDay: day, Track: TrackPassivePioneer, PointsMicro: -1, IdempotencyKey: fmt.Sprintf("k0-g%d", gen), Status: StatusUnclaimed, PolicyVersion: DefaultPolicyVersion})

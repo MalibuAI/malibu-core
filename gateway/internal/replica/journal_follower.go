@@ -1013,7 +1013,17 @@ func (f *JournalFollower) ClearPlannedPromote() error {
 	defer f.mu.Unlock()
 	if f.closed {
 		// Stopped by an earlier, partial promotion of this process: no pass
-		// runs again, so the record is rewritten in place.
+		// runs again, so the record is rewritten in place, under the
+		// mirror lock that Close released: a mirror another follower
+		// holds is left as it is.
+		if _, ok, err := ReadJournalMirrorSource(f.Dir); err != nil || !ok {
+			return err
+		}
+		lock, err := instance.TryLock(f.Dir)
+		if err != nil {
+			return fmt.Errorf("replica: journal mirror lock: %w", err)
+		}
+		defer func() { _ = lock.Unlock() }()
 		src, ok, err := ReadJournalMirrorSource(f.Dir)
 		if err != nil || !ok || (src.Closed == "" && len(src.ClosedSegments) == 0) {
 			return err

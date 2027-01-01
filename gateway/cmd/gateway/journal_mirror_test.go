@@ -2362,12 +2362,31 @@ func TestJournalMirrorClearMarkDryRunAndClosedFollower(t *testing.T) {
 		t.Fatalf("a dry run dropped the mark: %+v", src)
 	}
 	_ = h.ctrl.journal.f.Close()
+	// Another holder of the mirror lock: the stopped follower writes
+	// nothing.
+	other, err := instance.TryLock(h.mirror)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.ctrl.journal.f.ClearPlannedPromote(); err == nil {
+		t.Fatal("a stopped follower cleared the mark of a mirror another holder locks")
+	}
+	if src, _, _ := replica.ReadJournalMirrorSource(h.mirror); src.Closed != replica.JournalClosedPlannedPromote {
+		t.Fatalf("a locked mirror was rewritten: %+v", src)
+	}
+	_ = other.Unlock()
 	if err := h.ctrl.journal.f.ClearPlannedPromote(); err != nil {
 		t.Fatal(err)
 	}
 	if src, _, _ := replica.ReadJournalMirrorSource(h.mirror); src.Closed != "" || len(src.ClosedSegments) != 0 {
 		t.Fatalf("mark kept by a stopped follower: %+v", src)
 	}
+	// The lock taken for the rewrite is given back.
+	lock, err := instance.TryLock(h.mirror)
+	if err != nil {
+		t.Fatalf("mirror lock still held after the clear: %v", err)
+	}
+	_ = lock.Unlock()
 }
 
 // The archives count follows an operator removing archives.

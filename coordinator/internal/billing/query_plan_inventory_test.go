@@ -651,6 +651,33 @@ SELECT COALESCE((SELECT SUM(credited_credits - clawback_offset_credits - refunde
 		{name: "buyer gift payer reused", src: "code", class: "periodic", sql: buyerGiftPayerReusedSQL, args: []any{"a", "[]", "topup"},
 			// The CTEs hold the few payers of one account; json_each reads them.
 			allowScan: []string{"mine", "others", "json_each"}},
+		{name: "buyer gift room", class: "periodic", src: "affiliate_buyer_gifts.go",
+			sql: `
+SELECT kind, credits - taken_credits - collected_credits, paid_at_utc FROM affiliate_buyer_gifts WHERE account_id = ?`, want: []string{"(account_id=?)"}},
+		{name: "buyer gift payer lookup", class: "periodic", src: "affiliate_buyer_gifts.go",
+			sql: `
+SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ? AND card_fingerprint = ''
+               AND ((card_lookup_method_id <> '' AND card_lookup_tries < ?) OR created_at_utc > ?))`, want: []string{"(account_id=?"}},
+		{name: "buyer gift shared payer", class: "periodic", src: "affiliate_buyer_gifts.go",
+			sql: `
+SELECT COALESCE(MIN(lower(payer)), '') FROM prepaid_payments
+ WHERE account_id = ? AND COALESCE(payer, '') <> '' AND (nonce LIKE 'tx:base_hd:%' OR nonce LIKE 'tx:tron_trc20:%')`, want: []string{"(account_id=?"}},
+		{name: "buyer gifts of a shared payer", class: "periodic", src: "affiliate_buyer_gifts.go",
+			sql: `
+SELECT COUNT(*) FROM affiliate_buyer_gifts g JOIN affiliate_attributions aa ON aa.referred_account_id = g.account_id
+ WHERE g.payer_ref = ?1 AND g.payer_ref <> '' AND g.granted_at_utc >= ?2 AND g.kind = ?3 AND aa.referrer_account_id = ?4 AND g.account_id <> ?5`, want: []string{"idx_affiliate_buyer_gifts_payer"}},
+		{name: "buyer gift returned", class: "periodic", src: "affiliate_buyer_gifts.go",
+			sql: `
+UPDATE affiliate_buyer_gifts
+   SET taken_credits = ?, collected_credits = ?, returned_credits = ?, returned_final = ?, updated_at_utc = ?
+ WHERE account_id = ? AND kind = ?`, want: []string{"(account_id=? AND kind=?)"}},
+		{name: "buyer gift summary", class: "hot", src: "affiliate_buyer_gifts.go",
+			sql: `
+SELECT kind, credits, taken_credits, collected_credits, status = 'granted' AND returned_credits < credits, granted_at_utc FROM affiliate_buyer_gifts WHERE account_id = ? ORDER BY granted_at_utc, kind`, want: []string{"(account_id=?)"}},
+		{name: "affiliate queue retry", class: "periodic", src: "affiliate_queue.go",
+			sql: `UPDATE affiliate_queue SET due_ms = ? WHERE id = ?`, want: []string{"INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "buyer gift waiting", class: "hot", src: "affiliate_buyer_gifts.go",
+			srcText: "`\nSELECT EXISTS(SELECT 1 FROM affiliate_queue WHERE account_id = ?1 AND kind = '`+affiliateQueueGiftTopup+`')\n    OR EXISTS(SELECT 1 FROM pending_promo_grants WHERE account_id = ?1 AND status = 'pending' AND is_first_purchase = 1)`", want: []string{"idx_affiliate_queue_account"}},
 		{name: "relay-blind unrecorded sweep", src: "code", class: "periodic", sql: unrecordedRelayBlindSweepSQL},
 	}
 }
@@ -725,6 +752,7 @@ var planLowCardinalityColumns = map[string]bool{
 var planSrcValues = map[string]string{
 	"accountFrozenSQL":                accountFrozenSQL,
 	"prepaidRequestRowsSQL":           prepaidRequestRowsSQL,
+	"affiliateQueueGiftTopup":         "gift_topup",
 	"unlimitedTrialInvoiceMatchSQL":   unlimitedTrialInvoiceMatchSQL,
 	`sqliteTimeBefore("ts_utc")`:      sqliteTimeBefore("ts_utc"),
 	"prkRetentionEligibleSQL":         prkRetentionEligibleSQL,

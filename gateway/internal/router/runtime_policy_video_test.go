@@ -415,8 +415,31 @@ func TestRuntimePolicyDynamicVideoRelayRoutesLifecycle(t *testing.T) {
 	if key, ok := srv.videoUpstreamKey(relayVideoBase); !ok || key != "relay-video-env-secret-0123456789" {
 		t.Fatalf("retained videoUpstreamKey missing after route removal: ok=%v", ok)
 	}
-	if ttl := srv.routerBackend.retainedVideoTTL.Load(); ttl == nil || (*ttl)["kling-4.5-preview"] != 86400 {
+	if ttl := srv.routerBackend.retainedVideoTTL.Load(); ttl == nil || (*ttl)["kling-4.5-preview"].ttl != 86400 {
 		t.Fatalf("retained content_ttl_s missing after route removal: %+v", ttl)
+	}
+	// Repeated add/remove cycles stay bounded and prune expired entries.
+	mgrRet := newRouterBackendManager(cfg.RouterBackend, "", time.Second)
+	baseTime := now
+	for i := 0; i < maxRetainedVideoTTLs+25; i++ {
+		id := "ephem-" + strings.Repeat("a", 1) + "-" + string(rune('a'+(i%26))) + "-" + baseTime.Add(time.Duration(i)*time.Second).Format("150405")
+		mgrRet.recordRetainedVideoMetadataLocked([]config.RouterBackendVideoModelConfig{{
+			ID: id, BaseURL: "https://ephem-" + id + ".example.invalid/_relay/video", APIKey: "k", ContentTTLSeconds: 28800,
+		}}, baseTime.Add(time.Duration(i)*time.Second))
+	}
+	mgrRet.recordRetainedVideoMetadataLocked(nil, baseTime.Add(time.Hour))
+	if gotKeys := len(*mgrRet.retainedVideoKeys.Load()); gotKeys > maxRetainedVideoKeys {
+		t.Fatalf("retainedVideoKeys exceeded cap: %d > %d", gotKeys, maxRetainedVideoKeys)
+	}
+	if gotTTLs := len(*mgrRet.retainedVideoTTL.Load()); gotTTLs > maxRetainedVideoTTLs {
+		t.Fatalf("retainedVideoTTL exceeded cap: %d > %d", gotTTLs, maxRetainedVideoTTLs)
+	}
+	mgrRet.recordRetainedVideoMetadataLocked(nil, baseTime.Add(retainedVideoKeyGrace+2*time.Hour))
+	if gotKeys := len(*mgrRet.retainedVideoKeys.Load()); gotKeys != 0 {
+		t.Fatalf("retainedVideoKeys did not expire: %d", gotKeys)
+	}
+	if gotTTLs := len(*mgrRet.retainedVideoTTL.Load()); gotTTLs != 0 {
+		t.Fatalf("retainedVideoTTL did not expire: %d", gotTTLs)
 	}
 
 	// 5b. Normalized collision against static image/audio models (via public_model_ids overlay) fails closed.

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -463,20 +464,93 @@ func validateCombinedModelsWithPolicy(
 	return nil
 }
 
-func (m *routerBackendManager) recordRetainedVideoMetadataLocked(merged []config.RouterBackendVideoModelConfig) {
-	if len(merged) == 0 {
-		return
-	}
-	nextKeys := make(map[string]string, len(merged))
-	if prev := m.retainedVideoKeys.Load(); prev != nil {
-		for k, v := range *prev {
-			nextKeys[k] = v
+const (
+	maxRetainedVideoKeys  = 64
+	maxRetainedVideoTTLs  = 512
+	retainedVideoKeyGrace = videoRetention
+	retainedVideoTTLGrace = (config.MaxVideoModelTimeoutSeconds * time.Second) + videoNoKeyGrace + 30*time.Minute
+)
+
+type retainedVideoKeyEntry struct {
+	apiKey    string
+	expiresAt time.Time // zero means currently active in mergedVideoModels
+}
+
+type retainedVideoTTLEntry struct {
+	ttl       int
+	expiresAt time.Time // zero means currently active in mergedVideoModels
+}
+
+func pruneAndCapRetainedKeys(entries map[string]retainedVideoKeyEntry, now time.Time) {
+	for k, e := range entries {
+		if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
+			delete(entries, k)
 		}
 	}
-	nextTTLs := make(map[string]int, len(merged))
+	if len(entries) <= maxRetainedVideoKeys {
+		return
+	}
+	type candidate struct {
+		k   string
+		exp time.Time
+	}
+	retired := make([]candidate, 0, len(entries))
+	for k, e := range entries {
+		if !e.expiresAt.IsZero() {
+			retired = append(retired, candidate{k: k, exp: e.expiresAt})
+		}
+	}
+	sort.Slice(retired, func(i, j int) bool { return retired[i].exp.Before(retired[j].exp) })
+	for i := 0; i < len(retired) && len(entries) > maxRetainedVideoKeys; i++ {
+		delete(entries, retired[i].k)
+	}
+}
+
+func pruneAndCapRetainedTTLs(entries map[string]retainedVideoTTLEntry, now time.Time) {
+	for k, e := range entries {
+		if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
+			delete(entries, k)
+		}
+	}
+	if len(entries) <= maxRetainedVideoTTLs {
+		return
+	}
+	type candidate struct {
+		k   string
+		exp time.Time
+	}
+	retired := make([]candidate, 0, len(entries))
+	for k, e := range entries {
+		if !e.expiresAt.IsZero() {
+			retired = append(retired, candidate{k: k, exp: e.expiresAt})
+		}
+	}
+	sort.Slice(retired, func(i, j int) bool { return retired[i].exp.Before(retired[j].exp) })
+	for i := 0; i < len(retired) && len(entries) > maxRetainedVideoTTLs; i++ {
+		delete(entries, retired[i].k)
+	}
+}
+
+func (m *routerBackendManager) recordRetainedVideoMetadataLocked(merged []config.RouterBackendVideoModelConfig, now time.Time) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nextKeys := make(map[string]retainedVideoKeyEntry, len(merged))
+	if prev := m.retainedVideoKeys.Load(); prev != nil {
+		for k, e := range *prev {
+			if e.expiresAt.IsZero() {
+				e.expiresAt = now.Add(retainedVideoKeyGrace)
+			}
+			nextKeys[k] = e
+		}
+	}
+	nextTTLs := make(map[string]retainedVideoTTLEntry, len(merged))
 	if prev := m.retainedVideoTTL.Load(); prev != nil {
-		for k, v := range *prev {
-			nextTTLs[k] = v
+		for k, e := range *prev {
+			if e.expiresAt.IsZero() {
+				e.expiresAt = now.Add(retainedVideoTTLGrace)
+			}
+			nextTTLs[k] = e
 		}
 	}
 	for _, vm := range merged {
@@ -485,12 +559,14 @@ func (m *routerBackendManager) recordRetainedVideoMetadataLocked(merged []config
 			base, key = m.cfg.BaseURL, m.cfg.APIKey
 		}
 		if normBase := config.NormalizeVideoBaseURL(base); normBase != "" && strings.TrimSpace(key) != "" {
-			nextKeys[normBase] = key
+			nextKeys[normBase] = retainedVideoKeyEntry{apiKey: key}
 		}
 		if vm.ID != "" {
-			nextTTLs[vm.ID] = vm.ContentTTLSeconds
+			nextTTLs[vm.ID] = retainedVideoTTLEntry{ttl: vm.ContentTTLSeconds}
 		}
 	}
+	pruneAndCapRetainedKeys(nextKeys, now)
+	pruneAndCapRetainedTTLs(nextTTLs, now)
 	m.retainedVideoKeys.Store(&nextKeys)
 	m.retainedVideoTTL.Store(&nextTTLs)
 }
@@ -788,7 +864,7 @@ func (m *routerBackendManager) applyDynamicRoutesWithCommit(
 	m.dynamicVideoRoutes = cloneGatewayPolicyVideoRelayRoutes(videoRoutes)
 	m.dynamicVideoModels = append([]config.RouterBackendVideoModelConfig(nil), hydratedVideos...)
 	mergedVideos := mergeStaticAndDynamicVideoModels(m.cfg.VideoModels, m.dynamicVideoModels)
-	m.recordRetainedVideoMetadataLocked(mergedVideos)
+	m.recordRetainedVideoMetadataLocked(mergedVideos, now)
 	m.mergedVideoModels.Store(&mergedVideos)
 	m.logBlockedDynamicVideoStartFrames(m.dynamicVideoModels)
 	cur := m.state.Load()

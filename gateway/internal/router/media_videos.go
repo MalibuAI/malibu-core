@@ -207,8 +207,10 @@ func (s *Server) videoUpstreamKey(base string) (string, bool) {
 	}
 	if s.routerBackend != nil {
 		if retained := s.routerBackend.retainedVideoKeys.Load(); retained != nil {
-			if key, ok := (*retained)[base]; ok {
-				return key, true
+			if e, ok := (*retained)[base]; ok {
+				if e.expiresAt.IsZero() || s.now().UTC().Before(e.expiresAt) {
+					return e.apiKey, true
+				}
 			}
 		}
 	}
@@ -1674,7 +1676,9 @@ func (s *Server) advanceVideoJob(ctx context.Context, vs videoJobStore, j *stora
 				ttl = m.ContentTTLSeconds
 			} else if s.routerBackend != nil {
 				if retained := s.routerBackend.retainedVideoTTL.Load(); retained != nil {
-					ttl = (*retained)[j.Model]
+					if e, ok := (*retained)[j.Model]; ok && (e.expiresAt.IsZero() || now.Before(e.expiresAt)) {
+						ttl = e.ttl
+					}
 				}
 			}
 			if ttl > 0 {

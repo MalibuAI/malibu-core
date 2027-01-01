@@ -170,8 +170,14 @@ func TestJournalAdoptAfterPeerGonePromote(t *testing.T) {
 	}
 	a.close()
 
-	// Restart.
+	// Restart. The rename fails first: pending, nothing settled twice.
 	a, calls2 := h.primary(t)
+	_ = os.Chmod(filepath.Dir(h.mirror), 0o555)
+	a.startup(context.Background())
+	_ = os.Chmod(filepath.Dir(h.mirror), 0o755)
+	if st := a.status(); st.State != router.JournalAdoptionPending || st.LastError == "" || usageRows(t, h.db) != effects {
+		t.Fatalf("status with the rename failing %+v", st)
+	}
 	a.startup(context.Background())
 	if st := a.status(); st.State != router.JournalAdoptionDone || st.Pending() != 0 {
 		t.Fatalf("status after the restart %+v, want done", st)

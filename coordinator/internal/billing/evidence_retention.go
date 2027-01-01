@@ -214,6 +214,9 @@ type EvidenceRetentionOptions struct {
 	ArchiveMinFreeBytes   int64
 	ArchiveMinFreePercent int
 	OffhostVerifier       EvidenceArchiveOffhostVerifier
+	// TerminalHolds is billing.retention.terminal_holds (SPEC-022 R-15.2
+	// amended, R-15.13).
+	TerminalHolds TerminalHoldOptions
 }
 
 // EvidenceRetentionOptionsFromConfig derives options from coordinator
@@ -242,6 +245,11 @@ func EvidenceRetentionOptionsFromConfig(rc config.BillingRetentionConfig, sc con
 		ArchiveMinFreeBytes:       rc.ArchiveMinFreeBytes,
 		ArchiveMinFreePercent:     rc.ArchiveMinFreePercent,
 		OffhostVerifier:           CommandOffhostVerifier(rc.OffhostVerifyCommand, time.Duration(rc.OffhostVerifyTimeoutSeconds)*time.Second),
+		TerminalHolds: TerminalHoldOptions{
+			PayableEnabled:   rc.TerminalHolds.PayableEnabled,
+			UnpayableEnabled: rc.TerminalHolds.UnpayableEnabled,
+			After:            time.Duration(rc.TerminalHolds.AfterDays) * 24 * time.Hour,
+		},
 	}
 }
 
@@ -361,7 +369,10 @@ type EvidenceRetentionReport struct {
 	// live row no longer equals its archived copy.
 	RouteJournalKeptRows int64                           `json:"route_snapshot_journal_kept_rows,omitempty"`
 	Vacuum               []EvidenceRetentionVacuumReport `json:"vacuum,omitempty"`
-	Error                string                          `json:"error,omitempty"`
+	// Unpayable is the SPEC-022 R-15.13 never-payable stage of the run (nil:
+	// it did not run).
+	Unpayable *UnpayableArchiveReport `json:"unpayable,omitempty"`
+	Error     string                  `json:"error,omitempty"`
 }
 
 // EvidenceRetentionVacuumReport is the incremental-vacuum outcome of one
@@ -632,7 +643,8 @@ END;`); err != nil {
 			}
 		}
 	}
-	return nil
+	// SPEC-022 R-15.13: the never-payable marker table and its guards.
+	return s.ensureUnpayableArchiveTables(ctx)
 }
 
 type evidenceQueryer interface {
@@ -942,6 +954,17 @@ type evidenceRetentionCutoffs struct {
 // collected request. firstVerified maps provider_id to that provider's
 // earliest closed, valid, verified verdict id.
 func evaluateRetentionEligibility(b requestEvidenceBundle, cut evidenceRetentionCutoffs, firstVerified map[string]int64, checkRouteJournal bool) (bool, string) {
+	return evaluateRetentionEligibilityAt(b, cut, firstVerified, checkRouteJournal, time.Time{})
+}
+
+// evaluateRetentionEligibilityAt is evaluateRetentionEligibility with the
+// payable terminal-hold rule (SPEC-022 R-15.2 as amended in v0.4.29): with
+// terminal set (billing.retention.terminal_holds.payable_enabled), a request
+// whose credits are all settled into a live payout, and whose credits were
+// all created and verdicts all closed before terminal, is not held for a
+// quarantined verdict or an account scope without a route snapshot. Every
+// other condition still applies.
+func evaluateRetentionEligibilityAt(b requestEvidenceBundle, cut evidenceRetentionCutoffs, firstVerified map[string]int64, checkRouteJournal bool, terminal time.Time) (bool, string) {
 	if len(b.credits) == 0 {
 		return false, retentionSkipNoCredit
 	}
@@ -976,6 +999,7 @@ func evaluateRetentionEligibility(b requestEvidenceBundle, cut evidenceRetention
 			return false, retentionSkipPayoutVoided
 		}
 	}
+	waived := terminalHoldWaived(b, terminal)
 	// The gateway's relay-blind recovery reads R-14 coverage from the route
 	// snapshot itself, so a relay-blind request stays hot. Every other
 	// request's finality is frozen at deletion under its snapshot scope
@@ -995,7 +1019,7 @@ func evaluateRetentionEligibility(b requestEvidenceBundle, cut evidenceRetention
 		}
 	}
 	for _, c := range b.credits {
-		if c.scopeHash != "" && !snapshotScopes[c.scopeHash] {
+		if c.scopeHash != "" && !snapshotScopes[c.scopeHash] && !waived {
 			return false, retentionSkipScopeUnresolved
 		}
 	}
@@ -1003,7 +1027,7 @@ func evaluateRetentionEligibility(b requestEvidenceBundle, cut evidenceRetention
 		if outcome, _ := v.str("settlement_outcome"); outcome == SettlementOutcomeRelayBlindSettled {
 			return false, retentionSkipRelayBlind
 		}
-		if h, ok := v.str("account_scope_hash"); ok && !snapshotScopes[h] {
+		if h, ok := v.str("account_scope_hash"); ok && !snapshotScopes[h] && !waived {
 			return false, retentionSkipScopeUnresolved
 		}
 	}
@@ -1013,7 +1037,7 @@ func evaluateRetentionEligibility(b requestEvidenceBundle, cut evidenceRetention
 		if closed != 1 || outcome == SettlementOutcomePending {
 			return false, retentionSkipVerdictOpen
 		}
-		if outcome == SettlementOutcomeQuarantined {
+		if outcome == SettlementOutcomeQuarantined && !waived {
 			return false, retentionSkipVerdictQuarantined
 		}
 		if !verdictClosedBefore(v, cut.creditBefore) {
@@ -1421,6 +1445,8 @@ func (s *Store) selectRetentionCandidates(ctx context.Context, opts EvidenceRete
 	first := &providerFirstVerifiedVerdicts{q: s.reader(), cache: map[string]int64{}}
 	journalDB := s.routeSnapshotJournalDB.Load()
 	caughtUpHorizon := cut.creditBefore.Add(-(evidenceRetentionCaughtUpInterval + opts.RunBudget))
+	// SPEC-022 R-15.2 (v0.4.29): payable terminal holds past after_days.
+	terminal := s.terminalHoldCutoff(opts, false, s.nowUTC())
 	// evaluate collects one request and runs the R-15.2 predicate; ok means
 	// it was emitted. With precheckFinality (a hold that only the deletion
 	// re-check refused, because its settlement finality was still open) the
@@ -1447,10 +1473,12 @@ func (s *Store) selectRetentionCandidates(ctx context.Context, opts EvidenceRete
 		if err != nil {
 			return false, "", err
 		}
-		if ok, reason := evaluateRetentionEligibility(b, cut, firstVerified, true); !ok {
+		if ok, reason := evaluateRetentionEligibilityAt(b, cut, firstVerified, true, terminal); !ok {
 			return false, reason, nil
 		}
-		if precheckFinality && persist {
+		// A payable terminal hold freezes only the scopes that closed, so an
+		// open finality does not refuse it.
+		if precheckFinality && persist && !terminalHoldWaived(b, terminal) {
 			req := archivedRequest{RequestID: requestID, Rows: map[string][]archiveRow{
 				"settlement_route_snapshots": b.evidence["settlement_route_snapshots"],
 			}}
@@ -1535,7 +1563,8 @@ func (s *Store) selectRetentionCandidates(ctx context.Context, opts EvidenceRete
 		// phase 1's.
 		rows, err := s.reader().QueryContext(ctx, `
 SELECT lrc.id, lrc.request_id, lrc.ts_utc,
-       EXISTS (SELECT 1 FROM settlement_evidence_archived_credits a WHERE a.request_credit_id = lrc.id),
+       EXISTS (SELECT 1 FROM settlement_evidence_archived_credits a WHERE a.request_credit_id = lrc.id)
+           OR EXISTS (SELECT 1 FROM settlement_evidence_archived_unpayable_credits u WHERE u.request_credit_id = lrc.id),
        COALESCE(h.credit_id <= ?, 0), COALESCE(h.reason, '')
   FROM ledger_request_credits lrc
   LEFT JOIN settlement_evidence_retention_holds h ON h.request_id = lrc.request_id
@@ -1716,7 +1745,12 @@ func (s *Store) anyCreditArchived(ctx context.Context, q evidenceQueryer, b requ
 		ids[i] = c.id
 	}
 	ph, args := int64Placeholders(ids)
-	rows, err := q.QueryContext(ctx, `SELECT 1 FROM settlement_evidence_archived_credits WHERE request_credit_id IN (`+ph+`) LIMIT 1`, args...)
+	// SPEC-022 R-15.13: a never-payable marker is archived too.
+	rows, err := q.QueryContext(ctx, `
+SELECT 1 FROM settlement_evidence_archived_credits WHERE request_credit_id IN (`+ph+`)
+UNION ALL
+SELECT 1 FROM settlement_evidence_archived_unpayable_credits WHERE request_credit_id IN (`+ph+`)
+LIMIT 1`, append(append([]any{}, args...), args...)...)
 	if err != nil {
 		return false, err
 	}
@@ -1914,12 +1948,28 @@ func (s *Store) RunEvidenceRetention(ctx context.Context, opts EvidenceRetention
 	default:
 		report.Status = EvidenceRetentionStatusNothingEligible
 	}
+	// SPEC-022 R-15.13: the never-payable stage runs after the main lap,
+	// within the same budget, unless a refusal stopped the run.
+	// A stage error is returned after the lap report, backlog count and
+	// vacuum, which the main lap's work still earns.
+	var serr error
+	if opts.TerminalHolds.UnpayableEnabled && report.StopReason != EvidenceRetentionStopRefused {
+		var stage UnpayableArchiveReport
+		stage, serr = s.runUnpayableArchiveStage(ctx, opts, deadline)
+		report.Unpayable = &stage
+		// A disable or a cancelled run stops at once, as the main lap does.
+		if errors.Is(serr, ErrEvidenceRetentionDisabled) || ctx.Err() != nil {
+			return report, serr
+		}
+	} else {
+		report.Unpayable = s.unpayableArchiveOffReport(ctx, opts)
+	}
 	if err := s.fillRetentionLapReport(ctx, &report); err != nil {
-		return report, err
+		return report, errors.Join(serr, err)
 	}
 	report.BacklogCandidateCredits = s.countRetentionBacklogCredits(ctx, opts, report.WatermarkCreditID)
 	report.Vacuum = s.incrementalVacuumAll(ctx, opts)
-	return report, nil
+	return report, serr
 }
 
 // retentionRunProgress is one run's pass bookkeeping.
@@ -2147,7 +2197,8 @@ SELECT lrc.ts_utc
    AND lrc.quarantined = 0
    AND ((lrc.settled = 0 AND lrc.settlement_id IS NULL)
         OR (lrc.settled = 1 AND p.status IN ('ready','consumed')))
-   AND NOT EXISTS (SELECT 1 FROM settlement_evidence_archived_credits a WHERE a.request_credit_id = lrc.id)`,
+   AND NOT EXISTS (SELECT 1 FROM settlement_evidence_archived_credits a WHERE a.request_credit_id = lrc.id)
+   AND NOT EXISTS (SELECT 1 FROM settlement_evidence_archived_unpayable_credits u WHERE u.request_credit_id = lrc.id)`,
 			lo, lo+evidenceRetentionScanChunk)
 		if err != nil {
 			return -1
@@ -2202,31 +2253,44 @@ type evidenceArchiveRecord struct {
 // not yet deleted, so a refused or interrupted run resumes it instead of
 // writing a duplicate.
 func (s *Store) pendingEvidenceArchive(ctx context.Context, opts EvidenceRetentionOptions) (*evidenceArchiveRecord, bool, error) {
+	rec, err := s.pendingEvidenceArchiveOfKind(ctx, evidenceArchiveKindPayable)
+	return rec, rec != nil, err
+}
+
+// pendingEvidenceArchiveOfKind returns the oldest pending archive of one
+// kind: the main lap resumes payable archives, the never-payable stage
+// (SPEC-022 R-15.13) its own.
+func (s *Store) pendingEvidenceArchiveOfKind(ctx context.Context, kind string) (*evidenceArchiveRecord, error) {
 	var rec evidenceArchiveRecord
 	var countsJSON string
 	err := s.db.QueryRowContext(ctx, `
 SELECT id, file_name, status, sha256, size_bytes, request_count, row_counts_json, cutoff_window_end_utc, created_at_utc, min_credit_id
   FROM settlement_evidence_archives
- WHERE status IN ('exported','offhost_verified')
+ WHERE status IN ('exported','offhost_verified') AND kind = ?
  ORDER BY id
- LIMIT 1`).Scan(&rec.id, &rec.fileName, &rec.status, &rec.manifest.SHA256, &rec.manifest.SizeBytes, &rec.manifest.RequestCount, &countsJSON, &rec.manifest.CutoffWindowEndUTC, &rec.manifest.CreatedAtUTC, &rec.minCreditID)
+ LIMIT 1`, kind).Scan(&rec.id, &rec.fileName, &rec.status, &rec.manifest.SHA256, &rec.manifest.SizeBytes, &rec.manifest.RequestCount, &countsJSON, &rec.manifest.CutoffWindowEndUTC, &rec.manifest.CreatedAtUTC, &rec.minCreditID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if err := json.Unmarshal([]byte(countsJSON), &rec.manifest.RowCounts); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	rec.manifest.Format = evidenceArchiveFormat
 	rec.manifest.ArchiveFile = rec.fileName
-	return &rec, true, nil
+	return &rec, nil
 }
 
 // recordEvidenceArchive finishes a written archive and records it as
 // exported.
 func (s *Store) recordEvidenceArchive(ctx context.Context, w *evidenceArchiveWriter, minCreditID int64) (*evidenceArchiveRecord, error) {
+	return s.recordEvidenceArchiveOfKind(ctx, w, minCreditID, evidenceArchiveKindPayable)
+}
+
+// recordEvidenceArchiveOfKind is recordEvidenceArchive for one archive kind.
+func (s *Store) recordEvidenceArchiveOfKind(ctx context.Context, w *evidenceArchiveWriter, minCreditID int64, kind string) (*evidenceArchiveRecord, error) {
 	manifest, path, err := w.finish()
 	if err != nil {
 		return nil, err
@@ -2239,10 +2303,10 @@ func (s *Store) recordEvidenceArchive(ctx context.Context, w *evidenceArchiveWri
 	res, err := s.db.ExecContext(ctx, `
 INSERT INTO settlement_evidence_archives (
     file_name, sha256, size_bytes, request_count, row_counts_json,
-    cutoff_window_end_utc, status, created_at_utc, updated_at_utc, min_credit_id
-) VALUES (?, ?, ?, ?, ?, ?, 'exported', ?, ?, ?)`,
+    cutoff_window_end_utc, status, created_at_utc, updated_at_utc, min_credit_id, kind
+) VALUES (?, ?, ?, ?, ?, ?, 'exported', ?, ?, ?, ?)`,
 		manifest.ArchiveFile, manifest.SHA256, manifest.SizeBytes, manifest.RequestCount, string(countsJSON),
-		manifest.CutoffWindowEndUTC, stamp, stamp, minCreditID)
+		manifest.CutoffWindowEndUTC, stamp, stamp, minCreditID, kind)
 	if err != nil {
 		// Keep the durable file: it is harmless and the next run re-selects.
 		return nil, fmt.Errorf("record archive %s: %w", filepath.Base(path), err)
@@ -2273,6 +2337,15 @@ UPDATE settlement_evidence_archives
 // batch is one short BEGIN IMMEDIATE transaction that re-checks R-15.2 for
 // every request; the run then pauses so the hot-path writer is never starved.
 func (s *Store) deleteArchivedEvidence(ctx context.Context, opts EvidenceRetentionOptions, archiveID int64, archive verifiedEvidenceArchive, deadline time.Time, report *EvidenceRetentionReport) (int, error) {
+	return s.deleteArchivedEvidenceOfKind(ctx, opts, evidenceArchiveKindPayable, archiveID, archive, deadline, report)
+}
+
+// deleteArchivedEvidenceOfKind is deleteArchivedEvidence for one archive
+// kind: a never-payable archive (SPEC-022 R-15.13) re-checks its own
+// predicate, writes markers instead of tombstones, freezes the finality of
+// every scope that closed, and stops when its switch is turned off.
+func (s *Store) deleteArchivedEvidenceOfKind(ctx context.Context, opts EvidenceRetentionOptions, kind string, archiveID int64, archive verifiedEvidenceArchive, deadline time.Time, report *EvidenceRetentionReport) (int, error) {
+	unpayable := kind == evidenceArchiveKindUnpayable
 	now := s.nowUTC()
 	cut, err := s.evidenceRetentionCutoffsAt(ctx, opts, now)
 	if err != nil {
@@ -2290,6 +2363,9 @@ func (s *Store) deleteArchivedEvidence(ctx context.Context, opts EvidenceRetenti
 		// A SIGHUP that disables retention stops deletion at the next batch.
 		if current, ok := s.evidenceRetentionOptions(); ok && !current.Enabled {
 			return ErrEvidenceRetentionDisabled
+		}
+		if unpayable && s.terminalHoldCutoff(opts, true, s.nowUTC()).IsZero() {
+			return errUnpayableArchiveDisabled
 		}
 		// The budget is checked at batch boundaries only; an archive cut
 		// short stays pending and the next run resumes it.
@@ -2328,7 +2404,13 @@ func (s *Store) deleteArchivedEvidence(ctx context.Context, opts EvidenceRetenti
 		// so a buyer reservation still held at the gateway can settle after
 		// the evidence is gone. The in-transaction row comparison refuses any
 		// request whose evidence changed after this read.
+		// A payable terminal hold (SPEC-022 R-15.2, v0.4.29) and a
+		// never-payable request (R-15.13) freeze only the scopes that closed.
+		// The walk past an open scope runs only when a terminal hold can
+		// apply, so the default payable path reads what it read before.
 		finalities := map[string][]frozenFinality{}
+		closedOnly := map[string][]frozenFinality{}
+		terminal := s.terminalHoldCutoff(opts, false, s.nowUTC())
 		for _, req := range chunk {
 			frozen, ok, err := frozenRequestFinalityFunc(s, ctx, req, s.nowUTC().UnixMilli())
 			if err != nil {
@@ -2336,9 +2418,23 @@ func (s *Store) deleteArchivedEvidence(ctx context.Context, opts EvidenceRetenti
 			}
 			if ok {
 				finalities[req.RequestID] = frozen
+				closedOnly[req.RequestID] = frozen
+				continue
+			}
+			if unpayable || !terminal.IsZero() {
+				if closedOnly[req.RequestID], err = s.frozenClosedRequestFinality(ctx, req, s.nowUTC().UnixMilli()); err != nil {
+					return err
+				}
 			}
 		}
-		handled, done, cleanup, err := s.deleteArchivedBatch(ctx, opts.pacer, archiveID, chunk, cut, journalOK, finalities, report)
+		var handled int
+		var done, cleanup []archivedRequest
+		var err error
+		if unpayable {
+			handled, done, cleanup, err = s.deleteUnpayableBatch(ctx, opts.pacer, opts, archiveID, chunk, journalOK, closedOnly, report)
+		} else {
+			handled, done, cleanup, err = s.deleteArchivedBatch(ctx, opts.pacer, archiveID, chunk, cut, terminal, journalOK, finalities, closedOnly, report)
+		}
 		if err != nil {
 			return err
 		}
@@ -2376,6 +2472,9 @@ func (s *Store) deleteArchivedEvidence(ctx context.Context, opts EvidenceRetenti
 			return fmt.Errorf("%w: request %q changed since verification", ErrEvidenceArchiveInvalid, req.RequestID)
 		}
 		tombstoned, err := s.requestTombstonedByArchive(ctx, archiveID, req)
+		if unpayable {
+			tombstoned, err = s.requestMarkedByArchive(ctx, archiveID, req)
+		}
 		if err != nil {
 			return err
 		}
@@ -2452,7 +2551,11 @@ func evaluateRouteJournalOnly(b requestEvidenceBundle) (bool, string) {
 // passes the rest again), the requests it deleted, and the requests whose
 // route-journal copies must now be removed: those plus requests this archive
 // already tombstoned in an earlier run that stopped before its journal step.
-func (s *Store) deleteArchivedBatch(ctx context.Context, pacer *retentionPacer, archiveID int64, batch []archivedRequest, cut evidenceRetentionCutoffs, journalOK map[string]bool, finalities map[string][]frozenFinality, report *EvidenceRetentionReport) (int, []archivedRequest, []archivedRequest, error) {
+//
+// terminal is the payable terminal-hold cutoff (zero: off); closedOnly holds
+// the finality of each request's closed scopes, frozen for a payable
+// terminal hold whose finality never closed.
+func (s *Store) deleteArchivedBatch(ctx context.Context, pacer *retentionPacer, archiveID int64, batch []archivedRequest, cut evidenceRetentionCutoffs, terminal time.Time, journalOK map[string]bool, finalities, closedOnly map[string][]frozenFinality, report *EvidenceRetentionReport) (int, []archivedRequest, []archivedRequest, error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return 0, nil, nil, err
@@ -2474,7 +2577,7 @@ func (s *Store) deleteArchivedBatch(ctx context.Context, pacer *retentionPacer, 
 	first := &providerFirstVerifiedVerdicts{q: conn, cache: map[string]int64{}}
 	var done, cleanup []archivedRequest
 	tableDeleted := map[string]int64{}
-	floorRecorded, earlyFloorRecorded := false, false
+	floorRecorded, earlyFloorRecorded, terminalFloorRecorded := false, false, false
 	// A request this batch keeps hot for a reason that can clear goes to the
 	// holds table, in the same transaction; a deleted one leaves it.
 	held := func(req archivedRequest, reason string) error {
@@ -2492,6 +2595,15 @@ func (s *Store) deleteArchivedBatch(ctx context.Context, pacer *retentionPacer, 
 		b, err := collectRequestEvidence(ctx, conn, req.RequestID)
 		if err != nil {
 			return 0, nil, nil, err
+		}
+		// A request the never-payable stage (R-15.13) archived is done.
+		if markers, _, err := creditMarkers(ctx, conn, b, 0); err != nil {
+			return 0, nil, nil, err
+		} else if markers > 0 {
+			if err := held(req, retentionSkipAlreadyArchived); err != nil {
+				return 0, nil, nil, err
+			}
+			continue
 		}
 		tombstones, byThisArchive, err := creditTombstones(ctx, conn, b, archiveID)
 		if err != nil {
@@ -2515,7 +2627,7 @@ func (s *Store) deleteArchivedBatch(ctx context.Context, pacer *retentionPacer, 
 		if err != nil {
 			return 0, nil, nil, err
 		}
-		if ok, reason := evaluateRetentionEligibility(b, cut, firstVerified, false); !ok {
+		if ok, reason := evaluateRetentionEligibilityAt(b, cut, firstVerified, false, terminal); !ok {
 			if err := held(req, reason); err != nil {
 				return 0, nil, nil, err
 			}
@@ -2534,6 +2646,15 @@ func (s *Store) deleteArchivedBatch(ctx context.Context, pacer *retentionPacer, 
 			continue
 		}
 		frozen, ok := finalities[req.RequestID]
+		// needsWaiver: the request leaves only because of the terminal hold.
+		needsWaiver := false
+		if terminalHoldWaived(b, terminal) {
+			if !ok {
+				frozen, ok, needsWaiver = closedOnly[req.RequestID], true, true
+			} else if plain, _ := evaluateRetentionEligibilityAt(b, cut, firstVerified, false, time.Time{}); !plain {
+				needsWaiver = true
+			}
+		}
 		if !ok {
 			if err := held(req, retentionSkipFinalityOpen); err != nil {
 				return 0, nil, nil, err
@@ -2549,6 +2670,15 @@ func (s *Store) deleteArchivedBatch(ctx context.Context, pacer *retentionPacer, 
 				return 0, nil, nil, err
 			}
 			floorRecorded = true
+		}
+		if !terminalFloorRecorded && needsWaiver {
+			// SPEC-022 v0.4.29 R-15.2: a terminal hold archives quarantined
+			// verdict counts, which a contract-23 coordinator reads as zero
+			// failures; it commits with contract 24.
+			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnpayableArchive); err != nil {
+				return 0, nil, nil, err
+			}
+			terminalFloorRecorded = true
 		}
 		if !earlyFloorRecorded && requestHasUnsettledCredit(b) {
 			// SPEC-022 v0.4.5 R-15.9: a credit tombstoned before it settled
@@ -2643,7 +2773,20 @@ type frozenFinality struct {
 var frozenRequestFinalityFunc = (*Store).frozenRequestFinality
 
 func (s *Store) frozenRequestFinality(ctx context.Context, req archivedRequest, nowUnixMS int64) ([]frozenFinality, bool, error) {
+	return s.walkFrozenRequestFinality(ctx, req, nowUnixMS, true)
+}
+
+// frozenClosedRequestFinality returns the finality of the scopes that are
+// closed and complete, walking past open ones: a terminal hold (SPEC-022
+// R-15.2 v0.4.29, R-15.13) freezes only those.
+func (s *Store) frozenClosedRequestFinality(ctx context.Context, req archivedRequest, nowUnixMS int64) ([]frozenFinality, error) {
+	out, _, err := s.walkFrozenRequestFinality(ctx, req, nowUnixMS, false)
+	return out, err
+}
+
+func (s *Store) walkFrozenRequestFinality(ctx context.Context, req archivedRequest, nowUnixMS int64, stopAtOpen bool) ([]frozenFinality, bool, error) {
 	var out []frozenFinality
+	allClosed := true
 	for _, scope := range archivedScopes(req) {
 		finality, found, err := s.RequestSettlementFinality(ctx, scope, req.RequestID, nowUnixMS)
 		if err != nil {
@@ -2653,7 +2796,11 @@ func (s *Store) frozenRequestFinality(ctx context.Context, req archivedRequest, 
 			continue
 		}
 		if !finality.Closed || !finality.ModeScopeComplete || finality.PendingAttempts > 0 {
-			return nil, false, nil
+			if stopAtOpen {
+				return nil, false, nil
+			}
+			allClosed = false
+			continue
 		}
 		finality.RequiredInternalRequestID = ""
 		finality.RelayBlindSettlementCoverage = ""
@@ -2663,7 +2810,7 @@ func (s *Store) frozenRequestFinality(ctx context.Context, req archivedRequest, 
 		}
 		out = append(out, frozenFinality{scopeHash: SettlementAccountScopeHash(scope), json: string(raw)})
 	}
-	return out, true, nil
+	return out, allClosed, nil
 }
 
 // archivedRequestSettlementFinality is the finality frozen when retention

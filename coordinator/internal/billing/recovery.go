@@ -1979,7 +1979,8 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 
 func creditEvidenceArchivedTx(ctx context.Context, q snapshotQueryer, requestCreditID int64) (bool, error) {
 	var n int
-	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM settlement_evidence_archived_credits WHERE request_credit_id = ?`, requestCreditID).Scan(&n)
+	// A never-payable marker (R-15.13) counts too: its row is frozen.
+	err := q.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM settlement_evidence_archived_credits WHERE request_credit_id = ?) + (SELECT COUNT(*) FROM settlement_evidence_archived_unpayable_credits WHERE request_credit_id = ?)`, requestCreditID, requestCreditID).Scan(&n)
 	return n > 0, err
 }
 

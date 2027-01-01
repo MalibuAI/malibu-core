@@ -1,11 +1,29 @@
 # SPEC-022 - Verified model settlement
 
-Version: v0.4.28
+Version: v0.4.29
 Status: Draft, lock-ready after round-4 closure
 Date drafted: 2026-06-30
 Depends on: SPEC-001, SPEC-002, SPEC-005, SPEC-006, SPEC-008, SPEC-010, SPEC-011, SPEC-015, SPEC-016, SPEC-042, SPEC-046, SPEC-047
 
 ## Change log
+
+### v0.4.29 (2027-01-01)
+
+R-15.2 (amended) and R-15.13 (new): terminal holds, both off by default
+(`billing.retention.terminal_holds`). A held request whose credits are all
+settled into a live payout, and which is held only for a quarantined
+verdict, an account scope without a route snapshot, or a finality that never
+closed, is eligible once every credit and verdict is older than `after_days`
+(default 90, never below 60 days and the floor of R-15.13); its credits keep
+their tombstones and stay payable, and only the finality of scopes that
+closed is frozen. Never-payable evidence (an unresolved or finally voided
+quarantine, or an enforce credit whose verdicts all closed without a payable
+outcome) older than `after_days` with no open card-funded review is written
+to its own verified archive and deleted. Each such credit gets a marker in
+`settlement_evidence_archived_unpayable_credits`, never a tombstone, so it
+never becomes payable, and a later force-credit is refused with
+`evidence_archived_unpayable`. The first such deletion records billing compat
+contract 24.
 
 ### v0.4.28 (2027-01-01)
 
@@ -2485,6 +2503,26 @@ eligible only when every one of the following holds:
 A request that fails any condition stays hot in full. When a run deletes a
 request's rows, it re-checks these conditions inside the delete transaction.
 
+(v0.4.29) Terminal holds. When `billing.retention.terminal_holds.payable_enabled`
+is true (default false, SIGHUP-reloadable, re-read at every delete batch),
+three conditions above are waived for a request whose credits are all
+settled with a `settlement_id` naming a `ready` or `consumed` payout, and
+whose credits were all created, and verdicts all closed, more than
+`terminal_holds.after_days` ago (default 90; floor in R-15.13):
+
+- a `quarantined` verdict no longer keeps it hot: the verdict cannot reopen,
+  and the credits are payable without it;
+- an account scope hash without a route snapshot no longer keeps it hot: no
+  finality is stored for that scope, whose lookup already answers not found;
+- a settlement finality that is not closed and complete no longer keeps it
+  hot: only the finality of scopes that are closed and complete is frozen.
+
+Every other condition still applies. Its credits are tombstoned as usual
+(R-15.6), so they stay payable exactly as before and no money moves. An
+unfrozen scope's lookup answers not found, as it does for any scope with no
+stored finality. A deletion that needed one of these waivers records billing
+compat contract 24 (it may archive `quarantined` verdict counts, R-15.13).
+
 R-15.3. Archive. Before anything is deleted, the eligible rows MUST be written
 to an archive file. Each archive file is gzip-compressed JSON lines and holds:
 
@@ -2900,7 +2938,7 @@ time, `after_days`, time; no update or delete). This is the record of
 unclaimed liability: a recorded payout still `ready` is owed. A first such
 request also records billing compat contract 22, so an older binary refuses
 the database. (v0.4.28) Later Epic #355 P1.5 stages record contracts of their
-own (R-15.12 records 23).
+own (R-15.12 records 23, R-15.13 records 24).
 
 Because the rule matches addresses as the runner selects them, a payout
 whose only address is blocked (`payout_allowed = 0`) counts as having none,
@@ -3014,6 +3052,103 @@ off stops a run at its next step or transaction. A stopped or refused run resume
 same archive. The run report counts archives written and pruned, rows exported,
 kept, pruned, and kept by the delete re-check. It also gives the cursor, the
 floor, and the horizon.
+
+R-15.13. (v0.4.29) Never-payable evidence archive. Evidence of a credit
+that can never be paid would otherwise stay hot for good in the holds table
+(R-15.5). When `billing.retention.terminal_holds.unpayable_enabled` is true
+(default false, SIGHUP-reloadable, re-read at every delete batch), a stage of
+the nightly retention run, after the main lap and under the same lock,
+budget, pacing and free-space floor, archives it:
+
+1. Age. `terminal_holds.after_days` (default 90) MUST be at least the
+   largest of 60 days, `billing.retention.verdict_close_grace_hours` plus the
+   reconcile horizon (R-15.2), the force-credit correction window, and
+   `storage.request_log_retention_days` plus 7 days. Configuration below it
+   is refused at load, and the stage refuses to run below it
+   (`refused_below_floor`).
+2. Walk. The stage walks the holds table by credit id from a persisted
+   cursor, over requests held as `credit_quarantined` or
+   `credit_not_payable`, once per run.
+3. Predicate. A request qualifies only when every one of the following
+   holds, and it is re-checked inside the delete transaction together with
+   its hold reason:
+   - it has credits and none is archived (tombstone or marker);
+   - no credit is settled or has a `settlement_id`, is in
+     `spec022_qualified_request_credits`, or has a card-funded record
+     (`card_funded_request_credits`) that is not voided (an open card
+     review counts as a dispute);
+   - each credit is either quarantined with no resolution (an unresolved
+     quarantine older than `after_days`, with no open dispute, counts as
+     abandoned), or quarantined with a latest `force_void` whose correction
+     window closed; or not quarantined, with no resolution, in `enforce`
+     mode, with at least one closed verdict for its attempt and no
+     `verified` verdict for it. A latest `force_credit`, or a held
+     compute-integrity hold of the credit's provider (an open dispute),
+     keeps the request hot;
+   - every verdict of the request is closed and not `pending`; none is
+     `relay_blind_settled` or its provider's earliest closed, valid,
+     `verified` verdict;
+   - every audit outbox row is drained or poisoned, every attempt-output
+     journal row materialized or poisoned, and every route-snapshot journal
+     row mirrored with its snapshot's digest;
+   - no attempt is relay-blind, and no pool-proven snapshot waits for its
+     rollup row;
+   - every credit was created and last written (so a quarantine counts
+     from when it was applied), every verdict closed, and every latest
+     resolution written more than `after_days` ago. A SIGHUP that raises
+     `after_days` applies from the next delete batch; one that lowers it
+     applies from the next run.
+4. Archive. Qualifying requests are written, in the format of R-15.3, to
+   their own archive files (`settlement-evidence-unpayable-*.jsonl.gz`),
+   recorded in `settlement_evidence_archives` with `kind = 'unpayable'`.
+   R-15.4 applies unchanged: the file is re-read, the off-host command (when
+   configured) confirms it, and deletion takes rows only from the file and
+   refuses a request whose hot rows differ. The main lap never resumes such
+   an archive, and it never pins the watermark.
+5. Delete. One transaction per batch writes a marker per credit in
+   `settlement_evidence_archived_unpayable_credits` (credit, request,
+   archive, reason `quarantine_unresolved`, `quarantine_voided` or
+   `verdicts_not_payable`, time), freezes the finality of every scope that is
+   closed and complete (R-15.6), counts the deleted verdicts (R-15.6),
+   deletes the evidence rows, and deletes the hold. The first deleting
+   transaction records billing compat contract 24.
+
+A marker is not a tombstone. The payable view reads only
+`settlement_evidence_archived_credits`, so a marker never makes a credit
+payable. Triggers keep the two tables disjoint, make a marker immutable and
+permanent while its credit exists, freeze the marked credit's money columns,
+refuse `quarantined` going back to 0, and refuse `settled = 1` or a
+`settlement_id` on it. A force-credit of a marked credit is refused with
+`evidence_archived_unpayable` (SPEC-005 §11.6), by the handler and by a
+trigger. The ledger credit row stays hot; it is never rolled up (R-15.11 rolls
+up only settled credits). Readers of payable totals, earnings, pending
+payouts and the explorer are unchanged, because the credits were not payable
+before and are not after. The settlement finality lookup treats a marked
+credit like a tombstoned one: its missing evidence never synthesizes a
+`settlement_evidence_missing` outcome. `coordinator-cli
+settlement-evidence-archive verify` checks such a file; `rederive` refuses
+its credits, and any quarantined credit, as never payable.
+
+Contract 24 keeps a binary without this stage from opening the database
+once a marker exists. Before that, a rolled-back binary may resume a
+pending `unpayable` archive as if it were payable: its R-15.2 re-check holds
+every request (no credit is payable), so it deletes nothing and may mark
+the archive `deleted`. The requests it did not reach keep their evidence
+and their hold, and a later walk selects them again.
+
+An archive the kill switch (or an off-host failure) leaves pending stays
+pending until the stage runs again; finality retention (R-15.12) waits
+behind its frozen rows meanwhile, and every run's report names it. The
+report gives the stage status (`off`, `nothing_eligible`, `deleted`,
+`run_budget_spent`, `disabled`, `refused_below_floor`,
+`refused_archive_disk_low`, `refused_archive_invalid`,
+`refused_offhost_unverified`), why a deleting run stopped early, a pending
+archive, the cutoff, floor, eligible and deleted requests, archives, skip
+counts by reason, and the walk cursor. The operator dry run
+(`GET .../settlement-evidence-retention?stage=unpayable&after=<credit
+id>&limit=<holds>`) evaluates the same predicate read-only, whether or not
+the stage is on, and reports eligible requests and credits by marker
+reason.
 
 ### R-16. Compute-integrity earnings hold (SPEC-022-R016)
 

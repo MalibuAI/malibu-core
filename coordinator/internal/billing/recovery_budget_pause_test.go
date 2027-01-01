@@ -115,8 +115,14 @@ SELECT status, recovery_phase, recovery_orphan_cursor_id
 		t.Fatalf("after pause: status=%q phase=%q cursor=%d want failed/orphan/%d", status, phase, cursorID, cursorAfterFirst)
 	}
 	recoverLedgerBudgetLowForTest = nil
+	orphanBatches = 0
 	if err := store.RecoverLedger(ctx, in); err != nil {
 		t.Fatalf("resumed RecoverLedger: %v", err)
+	}
+	// The fixture has one credit per request_log row; the first orphan batch
+	// is not rescanned after the pause.
+	if wantBatches := (2*recoverLedgerBatchRows + 4 - recoverLedgerBatchRows + recoverLedgerBatchRows - 1) / recoverLedgerBatchRows; orphanBatches != wantBatches {
+		t.Fatalf("resumed orphan batches=%d want %d", orphanBatches, wantBatches)
 	}
 	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_reconciliation_runs WHERE status = 'complete'`); got != 1 {
 		t.Fatalf("complete runs=%d want 1", got)

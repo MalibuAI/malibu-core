@@ -210,6 +210,74 @@ func TestSettlementStartupScanLogsBudgetPauseAsInfo(t *testing.T) {
 	}
 }
 
+func TestSettlementStartupScanBackgroundResumesPausedScanInSlices(t *testing.T) {
+	origGap, origMax := settlementStartupScanSliceGap, settlementStartupScanMaxSlices
+	settlementStartupScanSliceGap, settlementStartupScanMaxSlices = time.Millisecond, 5
+	t.Cleanup(func() { settlementStartupScanSliceGap, settlementStartupScanMaxSlices = origGap, origMax })
+
+	for _, tc := range []struct {
+		name       string
+		pauses     int32
+		finalErr   error
+		wantSlices int32
+	}{
+		{"completes after two pauses", 2, nil, 3},
+		{"stops on a real failure", 1, errors.New("boom"), 2},
+		{"stops at the slice limit", 100, nil, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			done := make(chan struct{})
+			scanner := startupScanFunc(func(ctx context.Context, _ config.SettlementConfig, _ time.Time) error {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Error("each slice must carry the startup scan deadline")
+				}
+				n := calls.Add(1)
+				if n <= tc.pauses {
+					if int(n) == settlementStartupScanMaxSlices {
+						close(done)
+					}
+					return billing.ErrRecoveryBudgetExhausted
+				}
+				close(done)
+				return tc.finalErr
+			})
+			startSettlementStartupScanInBackground(context.Background(), scanner, config.Default().Settlement, time.Unix(100, 0).UTC(), zerolog.Nop())
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("scan did not finish; slices=%d", calls.Load())
+			}
+			time.Sleep(20 * time.Millisecond) // no further slice may start
+			if got := calls.Load(); got != tc.wantSlices {
+				t.Fatalf("slices=%d want %d", got, tc.wantSlices)
+			}
+		})
+	}
+}
+
+func TestSettlementStartupScanBackgroundStopsOnCancelBetweenSlices(t *testing.T) {
+	origGap := settlementStartupScanSliceGap
+	settlementStartupScanSliceGap = time.Hour
+	t.Cleanup(func() { settlementStartupScanSliceGap = origGap })
+	ctx, cancel := context.WithCancel(context.Background())
+	var calls atomic.Int32
+	scanner := startupScanFunc(func(context.Context, config.SettlementConfig, time.Time) error {
+		calls.Add(1)
+		return billing.ErrRecoveryBudgetExhausted
+	})
+	startSettlementStartupScanInBackground(ctx, scanner, config.Default().Settlement, time.Unix(100, 0).UTC(), zerolog.Nop())
+	deadline := time.Now().Add(time.Second)
+	for calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	time.Sleep(20 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("slices=%d want 1 (cancel during the gap stops the loop)", got)
+	}
+}
+
 func TestSettlementStartupScanBackgroundDoesNotBlockListenerStartup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -490,22 +490,19 @@ func (s *Service) retryPlanStops(parentCtx context.Context, ls renewalLockStore)
 	}
 }
 
-// noteSignIns records the sign-ins the gateway sent with a plan request, so the
-// checks after it know a banned customer on another account. On an error the
-// plan must not be sold.
+// noteSignIns records the sign-ins sent with a plan request. On error the plan
+// must not be sold.
 func (s *Service) noteSignIns(ctx context.Context, r *http.Request, accountID string) error {
 	vals := r.Header.Values(SignInHashesHeader)
 	ls, ok := s.store.(renewalLockStore)
 	if !ok || len(vals) == 0 {
 		return nil
 	}
-	if len(vals) > 1 {
-		return billing.ErrPlanInvalidInput
-	}
-	if vals[0] == "" {
+	raw := strings.Join(vals, ",")
+	if len(vals) == 1 && raw == "" {
 		return nil
 	}
-	return ls.NoteSubscriptionSignIns(ctx, accountID, vals[0], s.now().UTC())
+	return ls.NoteSubscriptionSignIns(ctx, accountID, raw, s.now().UTC())
 }
 
 // noteSubscriptionCard matches the card of a subscription payment, which is

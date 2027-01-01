@@ -247,29 +247,24 @@ func TestSubscriptionBanSignIns(t *testing.T) {
 		t.Fatalf("a read that cannot be checked %d %s", rec.Code, rec.Body)
 	}
 	if rec := do(plans, http.MethodPost, PlansPrefix+"cancel", "gw-tok", "acct_z", "x", `{}`); rec.Code == 503 {
-		t.Fatalf("cancel must not be blocked by sign-in check %d %s", rec.Code, rec.Body)
+		t.Fatalf("cancel blocked by sign-in check %d %s", rec.Code, rec.Body)
 	}
-	// Duplicate Sign-In-Hashes headers must fail closed on bans and purchases,
-	// never silently dropping the second header.
-	dupReq := httptest.NewRequest(http.MethodPost, path, nil)
-	dupReq.Header.Set("Authorization", "Bearer gw-tok")
-	dupReq.Header.Set(AccountIDHeader, "acct_x")
-	dupReq.Header.Add(prepaid.SignInHashesHeader, "")
-	dupReq.Header.Add(prepaid.SignInHashesHeader, hash)
-	dupRec := httptest.NewRecorder()
-	bans.ServeHTTP(dupRec, dupReq)
-	if dupRec.Code != 400 {
-		t.Fatalf("duplicate sign-in header on bans: %d %s", dupRec.Code, dupRec.Body)
-	}
-	dupSub := httptest.NewRequest(http.MethodPost, subscribe, strings.NewReader(body))
-	dupSub.Header.Set("Authorization", "Bearer gw-tok")
-	dupSub.Header.Set(AccountIDHeader, "acct_y")
-	dupSub.Header.Add(prepaid.SignInHashesHeader, "")
-	dupSub.Header.Add(prepaid.SignInHashesHeader, hash)
-	dupSubRec := httptest.NewRecorder()
-	plans.ServeHTTP(dupSubRec, dupSub)
-	if dupSubRec.Code != 503 {
-		t.Fatalf("duplicate sign-in header on subscribe: %d %s", dupSubRec.Code, dupSubRec.Body)
+	for _, tc := range []struct {
+		h    http.Handler
+		url  string
+		acct string
+		want int
+	}{{bans, path, "acct_x", 400}, {plans, subscribe, "acct_y", 503}} {
+		r := httptest.NewRequest(http.MethodPost, tc.url, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer gw-tok")
+		r.Header.Set(AccountIDHeader, tc.acct)
+		r.Header.Add(prepaid.SignInHashesHeader, "")
+		r.Header.Add(prepaid.SignInHashesHeader, hash)
+		w := httptest.NewRecorder()
+		tc.h.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("dup header %s: %d %s", tc.url, w.Code, w.Body)
+		}
 	}
 	release := NewPlanNonRenewalHandler(AdminDeps{OperatorKey: "op-secret", Store: store, Logger: zerolog.Nop(), Now: clock})
 	req := httptest.NewRequest(http.MethodPost, AdminAccountSubscriptionMatchPath, strings.NewReader(`{"account_id":"acct_y","note":"other person"}`))

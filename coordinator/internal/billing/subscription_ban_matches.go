@@ -11,17 +11,12 @@ import (
 	"time"
 )
 
-// Subscription ban matching (SPEC-005 §2.1k items 8 to 12). A ban remembers the
-// cards and sign-ins of its account, and refuses plans to every other account
-// that uses one of them. All of it is off unless
-// prepaid.subscription_ban_matching_enabled is true: then a ban covers its own
-// account only, no card or sign-in is kept for it, and no match has an effect.
+// Subscription ban matching (SPEC-005 §2.1k items 8-12), off unless
+// prepaid.subscription_ban_matching_enabled is true.
 
 const (
-	banSignalCard = "card"
-	// banSignalSignIn values are keyed hashes made by the gateway. The
-	// coordinator cannot tell the sign-in from one.
-	banSignalSignIn = "sign_in"
+	banSignalCard   = "card"
+	banSignalSignIn = "sign_in" // HMAC hashes from gateway; coordinator cannot reverse
 
 	// SubscriptionBanMaxSignInHashes bounds the hashes of one account.
 	SubscriptionBanMaxSignInHashes = 32
@@ -29,13 +24,9 @@ const (
 
 var signInHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-// subscription_ban_signals keeps what identifies the owner of an active ban, on
-// its own, so that closing the account does not lose it. A released ban drops
-// its signals. A match is never deleted, and changes only by one release. An insert
-// that repeats a match is ignored without an error.
-//
-// subscription_ban_matching holds the switch, so that every check reads it in
-// its own transaction. No row means off.
+// subscriptionBanMatchSchema keeps active ban signals (surviving account
+// closure, dropped on release) and append-only, single-release matches. No row
+// in subscription_ban_matching means off.
 const subscriptionBanMatchSchema = `
 CREATE TABLE IF NOT EXISTS subscription_ban_matching (
     id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -87,23 +78,16 @@ func (s *Store) ensureSubscriptionBanMatchTables(ctx context.Context) error {
 	return nil
 }
 
-// banMatchingOnSQL is true while subscription ban matching is on.
 const banMatchingOnSQL = `EXISTS (SELECT 1 FROM subscription_ban_matching WHERE id = 1 AND enabled = 1)`
-
-// activeBanMatchSQL is every unreleased match with an active ban.
 const activeBanMatchSQL = `SELECT 1 FROM subscription_ban_matches m JOIN subscription_bans b ON b.id = m.ban_id
  WHERE m.released_at_utc = '' AND b.released_at_utc = ''`
-
 const subscriptionBanMatchedSQL = `SELECT ` + banMatchingOnSQL + ` AND EXISTS(` + activeBanMatchSQL + ` AND m.account_id = ?)`
 
 func banMatchingOnQ(ctx context.Context, q allowanceDB) (bool, error) {
 	return hasRow(ctx, q, "subscription ban matching", `SELECT `+banMatchingOnSQL)
 }
 
-// SetSubscriptionBanMatching applies prepaid.subscription_ban_matching_enabled
-// at boot and on each config reload. On covers the cards of existing bans at
-// once. Off takes effect at once and drops the cards and sign-ins kept for bans;
-// matches stay as history without effect, and count again when it is turned on.
+// SetSubscriptionBanMatching applies prepaid.subscription_ban_matching_enabled.
 func (s *Store) SetSubscriptionBanMatching(ctx context.Context, enabled bool, now time.Time) error {
 	at := now.UTC().Format(time.RFC3339Nano)
 	if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
@@ -142,20 +126,18 @@ func bannedAccountsQ(ctx context.Context, q allowanceDB) ([]string, error) {
 	return scanStrings(rows)
 }
 
-// dropUnusedBanSignalsTx drops every signal while matching is off, except a card
-// that is on a Radar list (radar_list_id; nothing in this file sets it).
+// dropUnusedBanSignalsTx drops signals while off (except Radar-listed cards).
 func dropUnusedBanSignalsTx(ctx context.Context, conn *sql.Conn) error {
 	return txExec(ctx, conn, "drop unused ban signals", `DELETE FROM subscription_ban_signals WHERE radar_list_id = '' AND NOT `+banMatchingOnSQL)
 }
 
-// cardUseTables record which account paid, or tried to pay, with which card.
+// cardUseTables record which account used which card fingerprint.
 var cardUseTables = []string{
 	"account_card_fingerprints", "unlimited_trial_fingerprints", "pass_card_fingerprints",
 	"prepaid_stripe_payments", "unlimited_subscription_invoices", "pass_subscription_invoices",
 }
 
-// SubscriptionBanMatch is an account that shares a card or a sign-in with the
-// banned account BannedAccountID. It is active while ReleasedAtUTC is empty.
+// SubscriptionBanMatch links an account to another account's ban.
 type SubscriptionBanMatch struct {
 	BanID           int64  `json:"ban_id"`
 	BannedAccountID string `json:"banned_account_id"`
@@ -172,8 +154,7 @@ func subscriptionBanMatchedQ(ctx context.Context, q allowanceDB, accountID strin
 	return hasRow(ctx, q, "subscription ban match", subscriptionBanMatchedSQL, accountID)
 }
 
-// matchBanSignalTx matches the account with every other active ban that has the
-// signal. A released match stays released.
+// matchBanSignalTx matches the account with active bans holding the signal.
 func matchBanSignalTx(ctx context.Context, conn *sql.Conn, accountID, kind, value, at string) error {
 	return txExec(ctx, conn, "match subscription ban", `
 INSERT OR IGNORE INTO subscription_ban_matches (ban_id, account_id, kind, matched_at_utc)
@@ -189,9 +170,7 @@ func activeBanIDQ(ctx context.Context, q allowanceDB, accountID string) (id int6
 	return id, err
 }
 
-// refreshBanCardsTx remembers every card the banned account used, and matches
-// the other accounts that used one of them. It does nothing without a ban
-// or while matching is off.
+// refreshBanCardsTx records the banned account's cards and matches other users.
 func refreshBanCardsTx(ctx context.Context, conn *sql.Conn, accountID, at string) error {
 	if on, err := banMatchingOnQ(ctx, conn); err != nil || !on {
 		return err
@@ -218,8 +197,7 @@ SELECT s.ban_id, u.account_id, 'card', ?3 FROM subscription_ban_signals s JOIN `
 	return nil
 }
 
-// RefreshSubscriptionBans repeats refreshBanCardsTx for every active ban, for
-// the cards used since. While matching is off it only drops what is left.
+// RefreshSubscriptionBans updates card signals/matches for active bans.
 func (s *Store) RefreshSubscriptionBans(ctx context.Context, now time.Time) error {
 	if on, err := banMatchingOnQ(ctx, s.db); err != nil {
 		return err
@@ -264,10 +242,7 @@ func ParseSignInHashes(raw string) ([]string, error) {
 	return hashes, nil
 }
 
-// NoteSubscriptionSignIns takes the sign-in hashes (ParseSignInHashes) of an
-// account that is about to use a plan route: those of a banned account are remembered, and any other account
-// is matched with the bans that have one of them. Accounts that match nothing
-// are not recorded, and while matching is off the hashes are not even read.
+// NoteSubscriptionSignIns records a banned account's sign-ins or matches others.
 func (s *Store) NoteSubscriptionSignIns(ctx context.Context, accountID, rawHashes string, now time.Time) error {
 	if on, err := banMatchingOnQ(ctx, s.db); err != nil || !on {
 		return err
@@ -279,7 +254,7 @@ func (s *Store) NoteSubscriptionSignIns(ctx context.Context, accountID, rawHashe
 	return s.noteBanSignals(ctx, accountID, banSignalSignIn, hashes, now)
 }
 
-// NoteSubscriptionCard matches the account with the bans that have the card.
+// NoteSubscriptionCard matches the account against active bans using this card.
 func (s *Store) NoteSubscriptionCard(ctx context.Context, accountID, fingerprint string, now time.Time) error {
 	return s.noteBanSignals(ctx, accountID, banSignalCard, []string{fingerprint}, now)
 }
@@ -345,8 +320,7 @@ INSERT OR IGNORE INTO subscription_ban_signals (ban_id, kind, value, created_at_
 	})
 }
 
-// BansWithoutSignIns lists the accounts of active bans that have no sign-in
-// yet, for the gateway to send them; none while matching is off.
+// BansWithoutSignIns lists active bans missing sign-in signals (empty if off).
 func (s *Store) BansWithoutSignIns(ctx context.Context, limit int) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT b.account_id FROM subscription_bans b
@@ -359,9 +333,7 @@ SELECT b.account_id FROM subscription_bans b
 	return scanStrings(rows)
 }
 
-// ReleaseSubscriptionMatches lifts the account's matches with other accounts'
-// bans: an operator found that it belongs to someone else. The same bans never
-// match it again. A ban of the account itself stays.
+// ReleaseSubscriptionMatches permanently lifts matches with other accounts' bans.
 func (s *Store) ReleaseSubscriptionMatches(ctx context.Context, accountID, note string, now time.Time) (changed bool, err error) {
 	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
 	if accountID == "" || !validAccountFreezeNote(note) {
@@ -371,8 +343,7 @@ func (s *Store) ReleaseSubscriptionMatches(ctx context.Context, accountID, note 
 		now.UTC().Format(time.RFC3339Nano), note, accountID)
 }
 
-// listSubscriptionMatches lists the matches of the account with other bans, and
-// of other accounts with its bans, newest first.
+// listSubscriptionMatches lists matches involving accountID, newest first.
 func (s *Store) listSubscriptionMatches(ctx context.Context, accountID string) ([]SubscriptionBanMatch, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT m.ban_id, b.account_id, m.account_id, m.kind, m.matched_at_utc, m.released_at_utc, m.release_note

@@ -10,8 +10,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
-// Off is the default: a ban covers its own account only and keeps nothing. On
-// covers the bans that exist, and off again stops at once and drops the data.
+// Off by default; on covers existing bans; off again drops signals.
 func TestSubscriptionBanMatchingSwitch(t *testing.T) {
 	store := newTestStripeBillingStore(t)
 	ctx := context.Background()
@@ -22,18 +21,18 @@ func TestSubscriptionBanMatchingSwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	count := func(table string) (n int) {
+	count := func(tbl string) (n int) {
 		t.Helper()
-		must(store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&n))
+		must(store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+tbl).Scan(&n))
 		return n
 	}
 	hash := strings.Repeat("a", 64)
-	for _, acct := range []string{"acct_a", "acct_closed", "acct_card", "acct_card2"} {
-		fp := map[string]string{"acct_a": "fp_1", "acct_card": "fp_1"}[acct]
-		if fp == "" {
-			fp = "fp_2"
+	for _, a := range []string{"acct_a", "acct_closed", "acct_card", "acct_card2"} {
+		fp := "fp_2"
+		if a == "acct_a" || a == "acct_card" {
+			fp = "fp_1"
 		}
-		_, err := store.db.ExecContext(ctx, `INSERT INTO account_card_fingerprints (account_id, card_fingerprint, updated_at_utc) VALUES (?, ?, 'x')`, acct, fp)
+		_, err := store.db.ExecContext(ctx, `INSERT INTO account_card_fingerprints (account_id, card_fingerprint, updated_at_utc) VALUES (?, ?, 'x')`, a, fp)
 		must(err)
 	}
 	// use is what the gateway, the webhooks and the background pass do.
@@ -87,7 +86,7 @@ func TestSubscriptionBanMatchingSwitch(t *testing.T) {
 		t.Fatalf("%d rows written while off", n)
 	}
 
-	// The bans above are covered from now on, the closed account's by its card.
+	// Existing bans are covered; closed account keeps its card.
 	must(store.SetSubscriptionBanMatching(ctx, true, now))
 	if got, err := store.BansWithoutSignIns(ctx, 10); err != nil || len(got) != 2 {
 		t.Fatalf("on: without sign-ins %v %v", got, err)
@@ -122,9 +121,10 @@ func TestSubscriptionBanMatches(t *testing.T) {
 	if err := store.SetSubscriptionBanMatching(ctx, true, now); err != nil {
 		t.Fatal(err)
 	}
-	card := func(acct, fp string) {
+	card := func(a, fp string) {
 		t.Helper()
-		if _, err := store.db.ExecContext(ctx, `INSERT INTO account_card_fingerprints (account_id, card_fingerprint, updated_at_utc) VALUES (?, ?, 'x')`, acct, fp); err != nil {
+		_, err := store.db.ExecContext(ctx, `INSERT INTO account_card_fingerprints (account_id, card_fingerprint, updated_at_utc) VALUES (?, ?, 'x')`, a, fp)
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -135,10 +135,10 @@ func TestSubscriptionBanMatches(t *testing.T) {
 		}
 		return n
 	}
-	allowed := func(acct string, want bool) {
+	allowed := func(a string, want bool) {
 		t.Helper()
-		if err := subscriptionsAllowedQ(ctx, store.db, acct); (err == nil) != want || (err != nil && !errors.Is(err, ErrSubscriptionsUnavailable)) {
-			t.Fatalf("%s allowed: %v, want %v", acct, err, want)
+		if err := subscriptionsAllowedQ(ctx, store.db, a); (err == nil) != want || (err != nil && !errors.Is(err, ErrSubscriptionsUnavailable)) {
+			t.Fatalf("%s: %v want %v", a, err, want)
 		}
 	}
 	h := func(c string) string { return strings.Repeat(c, 64) }
@@ -166,8 +166,7 @@ func TestSubscriptionBanMatches(t *testing.T) {
 		t.Fatalf("matched status %+v %v", st, err)
 	}
 
-	// Sign-ins: the gateway sends those of the banned account, then a new
-	// account with one of them is refused.
+	// Check sign-in hashes for banned and new accounts.
 	if got, err := store.BansWithoutSignIns(ctx, 10); err != nil || len(got) != 1 || got[0] != "acct_a" {
 		t.Fatalf("without sign-ins %v %v", got, err)
 	}
@@ -194,7 +193,7 @@ func TestSubscriptionBanMatches(t *testing.T) {
 	}
 	allowed("acct_pay", false)
 
-	// A wrong match is lifted for good; the ban itself stays.
+	// A released match stays lifted; the ban itself stays.
 	if _, err := store.ReleaseSubscriptionMatches(ctx, "acct_new", " ", now); !errors.Is(err, ErrPlanInvalidInput) {
 		t.Fatalf("a note is required: %v", err)
 	}
@@ -215,7 +214,7 @@ func TestSubscriptionBanMatches(t *testing.T) {
 		t.Fatalf("status of a matched account %+v %v", st, err)
 	}
 
-	// Closing the account keeps the ban, its cards and its sign-ins.
+	// Closing keeps the ban and its signals.
 	card("acct_a", "fp_3")
 	if _, err := store.CloseAccount(ctx, "acct_a", now); err != nil {
 		t.Fatal(err)
@@ -256,8 +255,7 @@ func TestParseSignInHashes(t *testing.T) {
 	}
 }
 
-// A matched account cannot buy the next period, so it is not reminded to. That
-// ends with the match and with the switch, and so does its missing trial.
+// Matches stop no renewal reminder while off or after release.
 func TestMatchedAccountGetsNoReminder(t *testing.T) {
 	store := newTestStripeBillingStore(t)
 	ctx := context.Background()

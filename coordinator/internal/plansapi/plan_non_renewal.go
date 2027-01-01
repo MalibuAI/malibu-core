@@ -303,10 +303,8 @@ func NewPlanNonRenewalNoticesHandler(deps UnlimitedNudgeDeps) http.Handler {
 // SubscriptionBanSignInsPath mounts NewSubscriptionBanSignInsHandler.
 const SubscriptionBanSignInsPath = "/internal/plans/subscription-bans/sign-ins"
 
-// NewSubscriptionBanSignInsHandler serves the gateway, which alone knows the
-// sign-ins of an account: GET lists banned accounts whose sign-ins are not
-// known yet, and POST takes the hashes of one of them. While matching is off
-// the list is empty and nothing is kept.
+// NewSubscriptionBanSignInsHandler serves GET (bans missing sign-ins) and POST
+// (hashes for one account). While matching is off GET is empty and nothing is kept.
 func NewSubscriptionBanSignInsHandler(deps UnlimitedNudgeDeps) http.Handler {
 	if deps.Now == nil {
 		deps.Now = func() time.Time { return time.Now().UTC() }

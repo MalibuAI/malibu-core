@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,13 +43,21 @@ import (
 //     directory fsynced.
 //   - At start and after a write error every segment is cut back to its last
 //     '\n' (a crash mid-append leaves a partial record).
+//   - Only whole lines that decode as journal records are written.
 //   - Deletions are applied only at the end of a pass in which every listed
 //     segment was copied up to its listed size, and only for segments absent
 //     from that listing. A chunk 404 never deletes: the primary's Prune carries
 //     seals forward, fsyncs, then unlinks, so a listing without a segment was
-//     taken after the carried records were durable in the active segment.
-//   - The mirror never grows past Cap; past it the follower stops writing and
-//     reports last_error=full.
+//     taken after the carried records were durable in the active segment. A
+//     segment about to go that still shows unresolved effects means the
+//     primary lost records: the whole mirror is archived instead.
+//   - The listed segments never grow past Cap; past it the follower stops
+//     writing and reports last_error=full.
+//   - Archiving is rate limited and bounded (rotateLocked).
+//   - The journal follower and the database followers judge the source
+//     separately: a database copy that stopped for an operator (say a
+//     replaced primary database) does not stop the mirror, which archives
+//     and follows the new database. Promotion refuses such a copy anyway.
 //   - source.json names the primary database the mirror follows. See
 //     checkSourceLocked for when the mirror is archived and started afresh. A
 //     mirror directory is renamed, never deleted.
@@ -85,7 +95,18 @@ const (
 	journalTempPrefix = ".tmp-"
 	// journalRefetchChunks bounds one segment re-fetch.
 	journalRefetchChunks = 1024
+	// journalRefetchEvery bounds how often one segment is fetched again.
+	journalRefetchEvery = time.Minute
+	// journalRotateEvery bounds how often the mirror is archived, and
+	// JournalMaxArchives how many archives may exist: past either the
+	// follower stops (rotate_wait, archive_limit) instead of archiving.
+	// Archives are never deleted by the follower.
+	journalRotateEvery = 10 * time.Minute
+	JournalMaxArchives = 8
 )
+
+// journalDatabaseIDRe bounds the database id taken from the manifest.
+var journalDatabaseIDRe = regexp.MustCompile(`^[0-9a-f]{1,64}$`)
 
 // JournalMirrorDir returns the mirror directory for the main database at
 // mainDBPath.
@@ -192,6 +213,9 @@ type JournalFollower struct {
 	VerifyInterval   time.Duration
 	UnsealedInterval time.Duration
 	ManifestInterval time.Duration
+	// RotateEvery bounds how often the mirror is archived (0: ten
+	// minutes).
+	RotateEvery time.Duration
 	// Now overrides the clock (tests).
 	Now func() time.Time
 
@@ -212,6 +236,17 @@ type JournalFollower struct {
 	verifyRound  time.Time
 	writes       uint64
 	scannedAt    uint64
+	// listed is the current pass's listing: the cap counts only these.
+	listed map[string]int64
+	// foreign: the mirror held a file the follower does not write (a later
+	// binary's adoption state): it is archived, never resumed.
+	foreign    bool
+	lastRotate time.Time
+	refetchAt  map[string]time.Time
+	// mismatch holds segments whose prefix check failed and that were not
+	// fetched again yet.
+	mismatch map[string]bool
+	scanning sync.Mutex
 
 	stMu sync.Mutex
 	st   JournalFollowerStatus
@@ -296,14 +331,14 @@ type JournalPassResult struct {
 
 // Pass runs one pass: it reads the primary's identity when due, copies
 // every listed segment up to its listed size, applies deletions, then
-// long-polls the newest segment for up to Wait. Prefix checks and the
-// unsealed scan run when due.
+// long-polls the newest segment for up to Wait. Prefix checks run when due.
+// The unsealed count is ScanUnsealed's, outside the pass.
 func (f *JournalFollower) Pass(ctx context.Context) (JournalPassResult, error) {
 	return f.pass(ctx, true)
 }
 
-// FinalPull is a pass without the long-poll, prefix checks or scan: a
-// promotion's last copy. Bound it with ctx.
+// FinalPull is a pass without the long-poll or prefix checks: a promotion's
+// last copy. Bound it with ctx.
 func (f *JournalFollower) FinalPull(ctx context.Context) (JournalPassResult, error) {
 	return f.pass(ctx, false)
 }
@@ -339,6 +374,7 @@ func (f *JournalFollower) pass(ctx context.Context, full bool) (JournalPassResul
 		return res, err
 	}
 	listed := make(map[string]int64, len(listing))
+	f.listed = listed
 	fresh := false
 	for _, seg := range listing {
 		listed[seg.Name] = seg.Size
@@ -353,24 +389,22 @@ func (f *JournalFollower) pass(ctx context.Context, full bool) (JournalPassResul
 		if err := f.checkManifestLocked(ctx); err != nil {
 			return res, err
 		}
+		checked = true
 	}
 	if err := f.settleGenerationLocked(listed); err != nil {
-		f.pullError("mirror")
 		return res, err
 	}
 
 	// The mirror after this pass is the listing: refuse to start copying
-	// what would not fit.
+	// what would not fit. Segments the listing no longer has are left out:
+	// they are deleted at the end of the pass, so a mirror holding them can
+	// always catch up (the disk then holds at most them plus the cap).
 	var projected int64
-	for name, size := range f.local {
-		if s, ok := listed[name]; ok && s > size {
-			size = s
-		}
-		projected += size
-	}
 	for name, s := range listed {
-		if _, ok := f.local[name]; !ok {
-			projected += s
+		// Bounded per entry, so a hostile size cannot wrap the sum.
+		projected += min(max(s, f.local[name]), f.capBytes()+1)
+		if projected > f.capBytes() {
+			break
 		}
 	}
 	if projected > f.capBytes() {
@@ -431,9 +465,22 @@ func (f *JournalFollower) pass(ctx context.Context, full bool) (JournalPassResul
 			complete = false
 		}
 	}
+	if complete && !checked && f.hasDeletions(listed) {
+		// Deletions only against a primary whose identity was checked in
+		// this pass: a restarted or reseeded primary with an empty listing
+		// must archive the mirror, not empty it.
+		if err := f.checkManifestLocked(ctx); err != nil {
+			return res, err
+		}
+		if err := f.settleGenerationLocked(listed); err != nil {
+			return res, err
+		}
+	}
 	if complete {
 		if err := f.applyDeletionsLocked(listed); err != nil {
-			f.pullError("write")
+			if !errors.Is(err, errJournalRotateWait) && !errors.Is(err, errJournalArchives) {
+				f.pullError("write")
+			}
 			return res, err
 		}
 	}
@@ -447,6 +494,7 @@ func (f *JournalFollower) pass(ctx context.Context, full bool) (JournalPassResul
 			if wait <= 0 || ctx.Err() != nil {
 				break
 			}
+			asked := f.now()
 			r, err := f.pullChunkLocked(ctx, newest, f.local[newest], wait)
 			res.Written += r.written
 			if r.durable > durable[newest] {
@@ -459,6 +507,11 @@ func (f *JournalFollower) pass(ctx context.Context, full bool) (JournalPassResul
 				}
 				break
 			}
+			if r.written == 0 && f.now().Sub(asked) < wait/2 {
+				// An empty answer well before the wait: the primary does not
+				// long-poll. Do not spin.
+				break
+			}
 		}
 		lag = f.setLag(listing, durable)
 	}
@@ -467,9 +520,8 @@ func (f *JournalFollower) pass(ctx context.Context, full bool) (JournalPassResul
 		now := f.now()
 		f.setStatus(func(st *JournalFollowerStatus) { st.CaughtUpAt = now })
 	}
-	if full {
+	if full && ctx.Err() == nil {
 		f.verifyLocked(ctx, listed)
-		f.scanLocked()
 	}
 	if err := ctx.Err(); err != nil {
 		return res, err
@@ -480,13 +532,26 @@ func (f *JournalFollower) pass(ctx context.Context, full bool) (JournalPassResul
 		}
 		return res, firstErr
 	}
+	mismatch := len(f.mismatch) > 0
 	f.setStatus(func(st *JournalFollowerStatus) {
-		if st.LastError != "verify_mismatch" {
-			st.LastError = ""
+		st.LastError = ""
+		if mismatch {
+			st.LastError = "verify_mismatch"
 		}
 		st.Unreachable = false
 	})
 	return res, nil
+}
+
+// hasDeletions reports whether the mirror holds a segment the listing does
+// not.
+func (f *JournalFollower) hasDeletions(listed map[string]int64) bool {
+	for name := range f.local {
+		if _, ok := listed[name]; !ok {
+			return true
+		}
+	}
+	return false
 }
 
 func cmpOr(a, b error) error {
@@ -499,7 +564,7 @@ func cmpOr(a, b error) error {
 // isFatalPass reports errors that end the pass (the rest would fail too, or
 // the pass was cancelled).
 func isFatalPass(err error) bool {
-	return errors.Is(err, ErrJournalMirrorFull) || errors.Is(err, errJournalWrite) ||
+	return errors.Is(err, ErrJournalMirrorFull) || errors.Is(err, errJournalWrite) || errors.Is(err, errJournalRotateWait) || errors.Is(err, errJournalArchives) ||
 		errors.Is(err, errJournalUnreachable) || errors.Is(err, ErrJournalUnsupported) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
@@ -531,6 +596,9 @@ var (
 	errJournalBadResponse = errors.New("replica: bad journal response")
 	errJournalGone        = errors.New("replica: journal segment gone on the primary")
 	errJournalBusy        = errors.New("replica: journal primary busy")
+	errJournalRotateWait  = errors.New("replica: journal mirror archived too recently; not archiving again yet")
+	errJournalArchives    = errors.New("replica: too many journal mirror archives; an operator must remove old ones")
+	errJournalRefetchWait = errors.New("replica: journal segment fetched again too recently")
 )
 
 // openLocked prepares the mirror directory: a real directory 0700, the
@@ -554,17 +622,21 @@ func (f *JournalFollower) openLocked() error {
 		_ = lock.Unlock()
 		return err
 	}
-	local, err := readMirrorSegments(f.Dir)
+	local, foreign, err := readMirrorDir(f.Dir)
 	if err != nil {
 		_ = lock.Unlock()
 		return err
 	}
-	f.lock, f.src, f.haveSrc, f.local = lock, src, ok, local
+	f.lock, f.src, f.haveSrc, f.local, f.foreign = lock, src, ok, local, foreign
 	f.verifiedSize, f.verifiedAt = map[string]int64{}, map[string]time.Time{}
-	f.opened = true
+	f.refetchAt, f.mismatch = map[string]time.Time{}, map[string]bool{}
 	if err := f.trimAllLocked(); err != nil {
+		// Not opened: the next pass takes the lock and cuts again.
+		_ = lock.Unlock()
+		f.lock = nil
 		return err
 	}
+	f.opened = true
 	f.setStatus(func(st *JournalFollowerStatus) {
 		st.SourceDatabase = src.DatabaseID
 		st.Segments = len(local)
@@ -572,40 +644,50 @@ func (f *JournalFollower) openLocked() error {
 	return nil
 }
 
-// readMirrorSegments lists dir's segments and removes stale temp files.
-// A segment name that is not a regular file stops the follower.
-func readMirrorSegments(dir string) (map[string]int64, error) {
+// journalMirrorLockFile is instance.TryLock's lock file.
+const journalMirrorLockFile = ".instance.lock"
+
+// readMirrorDir lists dir's segments and removes the follower's stale temp
+// files. foreign reports any other file (say a later binary's adoption
+// marker): such a mirror is archived, never resumed. A segment name that is
+// not a regular file stops the follower.
+func readMirrorDir(dir string) (local map[string]int64, foreign bool, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	local := make(map[string]int64, len(entries))
+	local = make(map[string]int64, len(entries))
 	for _, e := range entries {
 		name := e.Name()
-		if strings.HasPrefix(name, journalTempPrefix) {
+		if strings.HasPrefix(name, journalTempPrefix) || strings.HasPrefix(name, JournalMirrorSourceFile+".tmp-") {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return nil, err
+				return nil, false, err
 			}
 			continue
 		}
+		if name == JournalMirrorSourceFile || name == journalMirrorLockFile {
+			continue
+		}
 		if !journal.ValidSegmentName(name) {
+			foreign = true
 			continue
 		}
 		fi, err := os.Lstat(filepath.Join(dir, name))
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !fi.Mode().IsRegular() {
-			return nil, fmt.Errorf("replica: journal mirror segment %s is not a regular file", name)
+			return nil, false, fmt.Errorf("replica: journal mirror segment %s is not a regular file", name)
 		}
 		local[name] = fi.Size()
 	}
-	return local, nil
+	return local, foreign, nil
 }
 
 // trimAllLocked cuts every segment back to its last '\n'.
 func (f *JournalFollower) trimAllLocked() error {
-	local, err := readMirrorSegments(f.Dir)
+	f.needTrim = true
+	local, _, err := readMirrorDir(f.Dir)
 	if err != nil {
 		return err
 	}
@@ -686,6 +768,9 @@ func (f *JournalFollower) checkManifestLocked(ctx context.Context) error {
 		return ErrJournalUnsupported
 	}
 	id, gen, err := ParseGeneration(strings.TrimSpace(m.Generations[f.Database]))
+	if err == nil && !journalDatabaseIDRe.MatchString(id) {
+		err = errors.New("malformed database id")
+	}
 	if err != nil {
 		f.pullError("no_source_identity")
 		return fmt.Errorf("%w: no identity for %q in the manifest", errJournalBadResponse, f.Database)
@@ -731,6 +816,11 @@ func (f *JournalFollower) markUnsupported() {
 // make it equal to the listing, exactly as for a primary restart.
 func (f *JournalFollower) checkSourceLocked(id string, gen uint64) error {
 	switch {
+	case f.foreign:
+		if err := f.rotateLocked("the mirror holds files the follower does not write"); err != nil {
+			return err
+		}
+		return f.startSourceLocked(id, gen)
 	case !f.haveSrc:
 		if len(f.local) > 0 {
 			if err := f.rotateLocked("the mirror has no source record"); err != nil {
@@ -767,9 +857,14 @@ func (f *JournalFollower) settleGenerationLocked(listed map[string]int64) error 
 			break
 		}
 	}
-	if len(f.local) > 0 && !overlap {
+	if len(f.local) > 0 && !overlap && !f.settledLocked() {
+		// Another journal (the other gateway after a switch) while the
+		// mirror still shows unsealed or quarantined effects: keep it aside.
+		// A mirror with none is left to the pass-end deletions, as after
+		// the primary pruned those segments.
 		id := f.src.DatabaseID
 		if err := f.rotateLocked("the primary's generation changed and it serves none of the mirror's segments"); err != nil {
+			f.pendingGen = gen
 			return err
 		}
 		return f.startSourceLocked(id, gen)
@@ -781,6 +876,14 @@ func (f *JournalFollower) settleGenerationLocked(listed map[string]int64) error 
 	}
 	f.src = src
 	return nil
+}
+
+// settledLocked reports whether the mirror has no unsealed and no
+// quarantined effect (a read-only scan). An unreadable mirror is not
+// settled.
+func (f *JournalFollower) settledLocked() bool {
+	res, err := journal.ScanDir(f.Dir)
+	return err == nil && len(res.Unsealed) == 0 && res.Quarantined == 0 && res.Malformed == 0
 }
 
 func encodeJournalSource(s JournalMirrorSource) []byte {
@@ -803,7 +906,27 @@ func (f *JournalFollower) startSourceLocked(id string, gen uint64) error {
 
 // rotateLocked renames the mirror directory to <dir>.<unix-ts> and starts
 // an empty one, locked before the old lock is released.
+//
+// A mirror with no segment and no foreign file is not archived: it is
+// reused. Archiving is rate limited (journalRotateEvery) and stops at
+// JournalMaxArchives; the follower then writes nothing until an operator
+// looks (rotate_wait, archive_limit). On a failure after the rename the
+// follower is no longer opened: the next pass opens the new directory.
 func (f *JournalFollower) rotateLocked(reason string) error {
+	if len(f.local) == 0 && !f.foreign {
+		f.haveSrc, f.src = false, JournalMirrorSource{}
+		return nil
+	}
+	if !f.lastRotate.IsZero() && f.now().Sub(f.lastRotate) < durOr(f.RotateEvery, journalRotateEvery) {
+		f.pullError("rotate_wait")
+		return fmt.Errorf("%w (%s)", errJournalRotateWait, reason)
+	}
+	if old, err := filepath.Glob(f.Dir + ".*"); err != nil {
+		return err
+	} else if len(old) >= JournalMaxArchives {
+		f.pullError("archive_limit")
+		return fmt.Errorf("%w (%d; %s)", errJournalArchives, len(old), reason)
+	}
 	base := f.Dir + "." + strconv.FormatInt(f.now().Unix(), 10)
 	archive := base
 	for i := 1; ; i++ {
@@ -818,17 +941,29 @@ func (f *JournalFollower) rotateLocked(reason string) error {
 		archive = fmt.Sprintf("%s-%d", base, i)
 	}
 	if err := os.Rename(f.Dir, archive); err != nil {
-		return fmt.Errorf("replica: archive journal mirror: %w", err)
+		f.pullError("write")
+		return fmt.Errorf("%w: archive journal mirror: %w", errJournalWrite, err)
+	}
+	f.lastRotate = f.now()
+	fail := func(err error) error {
+		// The lock now locks the archive: drop it and open afresh.
+		if f.lock != nil {
+			_ = f.lock.Unlock()
+			f.lock = nil
+		}
+		f.opened = false
+		f.pullError("write")
+		return fmt.Errorf("%w: %w", errJournalWrite, err)
 	}
 	if err := syncDirNoFollow(filepath.Dir(f.Dir)); err != nil {
-		return err
+		return fail(err)
 	}
 	if err := mkdirAllSecure(f.Dir); err != nil {
-		return err
+		return fail(err)
 	}
 	lock, err := instance.TryLock(f.Dir)
 	if err != nil {
-		return fmt.Errorf("replica: journal mirror lock: %w", err)
+		return fail(fmt.Errorf("journal mirror lock: %w", err))
 	}
 	if f.lock != nil {
 		_ = f.lock.Unlock()
@@ -837,7 +972,8 @@ func (f *JournalFollower) rotateLocked(reason string) error {
 	f.lock = lock
 	f.local = map[string]int64{}
 	f.verifiedSize, f.verifiedAt = map[string]int64{}, map[string]time.Time{}
-	f.haveSrc, f.src = false, JournalMirrorSource{}
+	f.refetchAt, f.mismatch = map[string]time.Time{}, map[string]bool{}
+	f.haveSrc, f.src, f.foreign = false, JournalMirrorSource{}, false
 	f.writes++
 	f.setStatus(func(st *JournalFollowerStatus) {
 		st.SourceDatabase = ""
@@ -935,8 +1071,10 @@ func (f *JournalFollower) pullChunkLocked(ctx context.Context, name string, from
 	if len(data) == 0 {
 		return res, nil
 	}
-	if i := bytes.LastIndexByte(data, '\n'); i >= 0 {
-		data = data[:i+1]
+	data, err = wholeRecords(data)
+	if err != nil {
+		f.pullError("bad_record")
+		return res, err
 	}
 	if f.totalLocked()+int64(len(data)) > f.capBytes() {
 		f.pullError("full")
@@ -1005,12 +1143,39 @@ func (f *JournalFollower) fetchChunk(ctx context.Context, name string, q url.Val
 	return data, durable, nil
 }
 
+// totalLocked is the size of the mirror segments the current listing has
+// (see the projection in pass).
 func (f *JournalFollower) totalLocked() int64 {
 	var n int64
-	for _, s := range f.local {
-		n += s
+	for name, s := range f.local {
+		if _, ok := f.listed[name]; ok || f.listed == nil {
+			n += s
+		}
 	}
 	return n
+}
+
+// wholeRecords returns data up to its last '\n', after checking that each
+// line is a journal record of a known version and kind. A chunk without a
+// whole record (a record longer than JournalMaxChunk, which the journal
+// never writes) is refused. Nothing the follower writes can make a later
+// scan of the mirror log a malformed line.
+func wholeRecords(data []byte) ([]byte, error) {
+	i := bytes.LastIndexByte(data, '\n')
+	if i < 0 {
+		return nil, fmt.Errorf("%w: chunk holds no whole record", errJournalBadResponse)
+	}
+	data = data[:i+1]
+	for rest := data; len(rest) > 0; {
+		j := bytes.IndexByte(rest, '\n')
+		var rec journal.Record
+		if err := json.Unmarshal(rest[:j], &rec); err != nil || rec.Version != journal.RecordVersion ||
+			(rec.Kind != journal.KindEffect && rec.Kind != journal.KindSeal && rec.Kind != journal.KindQuarantine) {
+			return nil, fmt.Errorf("%w: chunk holds a line that is not a journal record", errJournalBadResponse)
+		}
+		rest = rest[j+1:]
+	}
+	return data, nil
 }
 
 // appendLocked writes data at offset off of segment name, which must be
@@ -1066,12 +1231,17 @@ func (f *JournalFollower) appendLocked(name string, off int64, data []byte) erro
 // refetchLocked fetches segment name again from offset 0 into a temp file
 // and renames it over the mirror's copy.
 func (f *JournalFollower) refetchLocked(ctx context.Context, name string) error {
+	if t, ok := f.refetchAt[name]; ok && f.now().Sub(t) < journalRefetchEvery {
+		f.pullError("refetch_wait")
+		return errJournalRefetchWait
+	}
+	f.refetchAt[name] = f.now()
 	tmp := filepath.Join(f.Dir, journalTempPrefix+name)
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
 		f.needTrim = true
 		return fmt.Errorf("%w: %w", errJournalWrite, err)
 	}
-	fd, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	fd, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		f.pullError("write")
 		return fmt.Errorf("%w: %w", errJournalWrite, err)
@@ -1097,6 +1267,13 @@ func (f *JournalFollower) refetchLocked(ctx context.Context, name string) error 
 		if err != nil {
 			return err
 		}
+		if len(data) == 0 {
+			break
+		}
+		if data, err = wholeRecords(data); err != nil {
+			f.pullError("bad_record")
+			return err
+		}
 		if base+off+int64(len(data)) > f.capBytes() {
 			f.pullError("full")
 			return ErrJournalMirrorFull
@@ -1106,18 +1283,12 @@ func (f *JournalFollower) refetchLocked(ctx context.Context, name string) error 
 			return fmt.Errorf("%w: %w", errJournalWrite, err)
 		}
 		off += int64(len(data))
-		if len(data) == 0 || off >= durable {
+		if off >= durable {
 			break
 		}
 	}
-	if _, err := trimFileToLastNewline(fd, off); err != nil {
-		f.pullError("write")
-		return fmt.Errorf("%w: %w", errJournalWrite, err)
-	}
-	size, err := fd.Seek(0, io.SeekEnd)
-	if err == nil {
-		err = fd.Sync()
-	}
+	size := off
+	err = fd.Sync()
 	if cerr := fd.Close(); err == nil {
 		err = cerr
 	}
@@ -1136,22 +1307,10 @@ func (f *JournalFollower) refetchLocked(ctx context.Context, name string) error 
 	f.local[name] = size
 	delete(f.verifiedSize, name)
 	delete(f.verifiedAt, name)
+	delete(f.mismatch, name)
 	f.writes++
 	slog.Warn("replication standby: journal mirror segment fetched again", "segment", name, "bytes", size)
 	return nil
-}
-
-func trimFileToLastNewline(fd *os.File, size int64) (int64, error) {
-	end, err := lastNewlineEnd(fd, size)
-	if err != nil {
-		return 0, err
-	}
-	if end != size {
-		if err := fd.Truncate(end); err != nil {
-			return 0, err
-		}
-	}
-	return end, nil
 }
 
 // applyDeletionsLocked removes the mirror segments the listing does not
@@ -1165,6 +1324,28 @@ func (f *JournalFollower) applyDeletionsLocked(listed map[string]int64) error {
 	}
 	if len(gone) == 0 {
 		return nil
+	}
+	// The primary prunes only segments whose effects are all resolved, and
+	// carries their resolutions forward before it unlinks them. After the
+	// pass caught up, a segment about to go must therefore show nothing
+	// unsealed or quarantined in the mirror. One that does means the
+	// primary lost records (its journal replaced or emptied): keep the
+	// whole mirror aside instead of deleting.
+	scan, err := journal.ScanDir(f.Dir)
+	if err != nil {
+		return err
+	}
+	for _, seg := range scan.Segments {
+		if slices.Contains(gone, seg.Name) && (seg.Unsealed > 0 || seg.Quarantined > 0) {
+			id, gen := f.src.DatabaseID, f.src.LastGeneration
+			if err := f.rotateLocked("the primary no longer lists a mirror segment with unresolved effects"); err != nil {
+				return err
+			}
+			if id == "" {
+				return nil
+			}
+			return f.startSourceLocked(id, gen)
+		}
 	}
 	sort.Strings(gone)
 	for _, name := range gone {
@@ -1222,19 +1403,22 @@ func (f *JournalFollower) verifyLocked(ctx context.Context, listed map[string]in
 			continue
 		}
 		allOK = false
+		f.mismatch[name] = true
 		f.setStatus(func(st *JournalFollowerStatus) {
 			st.VerifyFailures++
 			st.Verified = false
 			st.LastError = "verify_mismatch"
 		})
 		slog.Error("replication standby: journal mirror segment differs from the primary; fetching it again", "segment", name, "bytes", size)
-		_ = f.refetchLocked(ctx, name)
+		if err := f.refetchLocked(ctx, name); err != nil {
+			slog.Warn("replication standby: journal mirror segment could not be fetched again", "segment", name, "error", err)
+		}
 	}
 	if ctx.Err() != nil {
 		return
 	}
 	f.verifyRound = now
-	if allOK {
+	if allOK && len(f.mismatch) == 0 {
 		f.setStatus(func(st *JournalFollowerStatus) {
 			st.Verified = true
 			st.VerifiedAt = now
@@ -1296,23 +1480,36 @@ func prefixSHA256(path string, n int64) ([32]byte, error) {
 	return out, nil
 }
 
-// scanLocked counts the mirror's unsealed effects when due and something
-// changed: a read-only journal.ScanDir, never journal.Open.
-func (f *JournalFollower) scanLocked() {
+// ScanUnsealed counts the mirror's unsealed effects when due and something
+// changed: a read-only journal.ScanDir, never journal.Open. It does not hold
+// the pass lock while it reads, so a promote never waits for it; a pass
+// running meanwhile only makes the count a little old.
+func (f *JournalFollower) ScanUnsealed() {
+	f.scanning.Lock()
+	defer f.scanning.Unlock()
+	f.mu.Lock()
+	if f.closed || !f.opened {
+		f.mu.Unlock()
+		return
+	}
+	dir, writes, scanned := f.Dir, f.writes, f.scannedAt
+	f.mu.Unlock()
 	st := f.Status()
-	if !st.UnsealedAt.IsZero() && f.writes == f.scannedAt && f.now().Sub(st.UnsealedAt) < journalReverifyAfter {
+	if !st.UnsealedAt.IsZero() && writes == scanned && f.now().Sub(st.UnsealedAt) < journalReverifyAfter {
 		return
 	}
 	if !st.UnsealedAt.IsZero() && f.now().Sub(st.UnsealedAt) < durOr(f.UnsealedInterval, journalUnsealedInterval) {
 		return
 	}
-	res, err := journal.ScanDir(f.Dir)
+	res, err := journal.ScanDir(dir)
 	if err != nil {
 		slog.Warn("replication standby: journal mirror scan failed", "error", err)
 		return
 	}
 	now := f.now()
-	f.scannedAt = f.writes
+	f.mu.Lock()
+	f.scannedAt = writes
+	f.mu.Unlock()
 	f.setStatus(func(st *JournalFollowerStatus) {
 		st.Unsealed = len(res.Unsealed)
 		st.UnsealedAt = now

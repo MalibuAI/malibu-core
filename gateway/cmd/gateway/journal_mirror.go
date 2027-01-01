@@ -179,6 +179,9 @@ func (c *standbyController) runJournalMirror(ctx context.Context) {
 		if cancelled {
 			continue // paused, halted or shutting down
 		}
+		// The unsealed count, outside the pass: a promote never waits for
+		// this read of the mirror.
+		j.f.ScanUnsealed()
 		if err != nil {
 			if code := j.f.Status().LastError; code != lastErr {
 				slog.Warn("replication standby: journal mirror pass failed", "code", code, "error", err)
@@ -215,6 +218,9 @@ func (c *standbyController) pauseJournal(ctx context.Context) error {
 	c.journal.cancelActive()
 	select {
 	case <-c.journal.sem:
+		return nil
+	case <-c.journal.done:
+		// The loop has ended: no pass can run.
 		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("journal mirror pass did not stop: %w", ctx.Err())

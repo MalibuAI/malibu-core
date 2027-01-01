@@ -354,10 +354,15 @@ func (c *standbyController) cancelActivePass() {
 	}
 }
 
+// signalUnpause wakes the database loop and the journal mirror loop after
+// pauseReq was cleared.
 func (c *standbyController) signalUnpause() {
 	select {
 	case c.unpauseCh <- struct{}{}:
 	default:
+	}
+	if c.journal != nil {
+		c.journal.signalUnpause()
 	}
 }
 
@@ -471,7 +476,9 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	// hold exclusive access without racing an automatic background pass.
 	c.pauseReq.Store(true)
 	c.cancelActivePass()
-	waitCtx, waitCancel := context.WithTimeout(r.Context(), standbyPauseTimeout)
+	// One pause budget for the database passes and the journal mirror.
+	pauseDeadline := time.Now().Add(standbyPauseTimeout)
+	waitCtx, waitCancel := context.WithDeadline(r.Context(), pauseDeadline)
 	err := c.acquirePass(waitCtx)
 	waitCancel()
 	if err != nil {
@@ -483,7 +490,7 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		return
 	}
 	// The journal mirror pauses with the database passes.
-	jWaitCtx, jWaitCancel := context.WithTimeout(r.Context(), standbyPauseTimeout)
+	jWaitCtx, jWaitCancel := context.WithDeadline(r.Context(), pauseDeadline)
 	err = c.pauseJournal(jWaitCtx)
 	jWaitCancel()
 	if err != nil {
@@ -492,7 +499,7 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 			c.signalUnpause()
 		}
 		c.releasePass()
-		writeControlError(w, http.StatusConflict, "follower_pause_timeout", "Timed out waiting for active standby sync pass to pause")
+		writeControlError(w, http.StatusConflict, "journal_pause_timeout", "Timed out waiting for the settlement journal mirror pass to pause")
 		return
 	}
 	keepHalted := c.halted.Load()

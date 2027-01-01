@@ -683,7 +683,7 @@ SELECT COALESCE(a.github_created_at_utc, '') FROM account_github_links l
 		{name: "promo credit after the buyer gift", class: "periodic", src: "code", sql: laterPromoCreditSQL,
 			want: []string{"idx_pce_account", "idx_promo_credit_clawbacks_acct"}, allowScan: []string{"gift"}},
 		{name: "buyer gift pass cards", class: "periodic", src: "affiliate_buyer_gifts.go",
-			sql: `SELECT card_fingerprint FROM pass_card_fingerprints WHERE account_id = ?`, want: []string{"idx_pass_card_fp_account"}},
+			sql: `SELECT DISTINCT card_fingerprint FROM pass_subscription_invoices WHERE account_id = ? AND card_fingerprint <> ''`, want: []string{"idx_pass_sub_invoices_account"}},
 		{name: "buyer gifts of a shared payer", class: "periodic", src: "affiliate_buyer_gifts.go",
 			sql: `
 SELECT COUNT(*) FROM affiliate_buyer_gifts g JOIN affiliate_attributions aa ON aa.referred_account_id = g.account_id

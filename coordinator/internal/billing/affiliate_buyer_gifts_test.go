@@ -398,7 +398,7 @@ func TestBuyerGiftOnePersonOneGift(t *testing.T) {
 		"card of a Malibu Pass": func(s *Store, ctx context.Context, a string, at time.Time) error {
 			if a == "u2" {
 				return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-					if _, err := conn.ExecContext(ctx, `INSERT INTO pass_card_fingerprints (card_fingerprint, account_id, stripe_subscription_id, state, updated_at_utc) VALUES ('fp_both', ?, 'sub', 'active', 'x')`, a); err != nil {
+					if _, err := conn.ExecContext(ctx, `INSERT INTO pass_subscription_invoices (stripe_invoice_id, stripe_subscription_id, account_id, tier, payment_intent_id, card_fingerprint, amount_cents, granted, created_at_utc) VALUES ('in', 'sub', ?, 'pass', 'pi_pass', 'fp_both', 499, 1, 'x')`, a); err != nil {
 						return err
 					}
 					return reclaimDuplicateBuyerGiftsTx(ctx, conn, a)
@@ -496,6 +496,29 @@ func TestBuyerGiftReclaimKeepsOtherPromoCredit(t *testing.T) {
 		if g := bgSummary(t, s, "u2", uMn(now, 6)).Gift; g == nil || g.TakenCredits != tc.taken || g.UsedCredits != tc.spent {
 			t.Fatalf("spent %d: gift %+v", tc.spent, g)
 		}
+	}
+}
+
+// A sync that changes nothing does not check all referrals again.
+func TestSyncUnchangedGitHubLinkSkipsReconcile(t *testing.T) {
+	s, ctx, now := bgSetup(t)
+	blocked := func() (r string) {
+		ok(t, s.db.QueryRowContext(ctx, `SELECT blocked_reason FROM affiliate_attributions WHERE referred_account_id = 'u1'`).Scan(&r))
+		return r
+	}
+	sync := func(a string, id int64) {
+		ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error { return syncAccountGitHubTx(ctx, conn, a, id, now) }))
+	}
+	sync("ref", 5)
+	mx(t, s, `UPDATE account_github_links SET github_user_id = 5 WHERE account_id = 'u1'`)
+	sync("ref", 5)
+	if r := blocked(); r != "" {
+		t.Fatalf("unchanged link was checked: %q", r)
+	}
+	sync("u1", 6)
+	sync("u1", 5)
+	if r := blocked(); r != "shared_github_identity" {
+		t.Fatalf("changed link not checked: %q", r)
 	}
 }
 

@@ -245,7 +245,7 @@ const buyerGiftPayerOthersCTE = `
     others(account_id) AS (
         SELECT f.account_id FROM mine CROSS JOIN account_card_fingerprints f ON f.card_fingerprint = mine.k
         UNION SELECT f.account_id FROM mine CROSS JOIN unlimited_trial_fingerprints f ON f.card_fingerprint = mine.k AND f.card_fingerprint <> ''
-        UNION SELECT f.account_id FROM mine CROSS JOIN pass_card_fingerprints f ON f.card_fingerprint = mine.k
+        UNION SELECT f.account_id FROM mine CROSS JOIN pass_subscription_invoices f ON f.card_fingerprint = mine.k AND f.card_fingerprint <> ''
         UNION SELECT w.account_id FROM mine CROSS JOIN account_payer_wallets w ON w.wallet_key = mine.k
         UNION SELECT w.account_id FROM mine CROSS JOIN account_payout_wallets w ON lower(w.wallet_address) = mine.k
         UNION SELECT w.account_id FROM mine CROSS JOIN account_wallet_links w ON lower(w.wallet_key) = mine.k
@@ -291,7 +291,7 @@ SELECT lower(payer) FROM prepaid_payments
  ORDER BY SUM(amount_credits) DESC, lower(payer)`
 
 func passCardFingerprintsQ(ctx context.Context, q allowanceDB, accountID string) ([]string, error) {
-	rows, err := q.QueryContext(ctx, `SELECT card_fingerprint FROM pass_card_fingerprints WHERE account_id = ?`, accountID)
+	rows, err := q.QueryContext(ctx, `SELECT DISTINCT card_fingerprint FROM pass_subscription_invoices WHERE account_id = ? AND card_fingerprint <> ''`, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("buyer gift: pass cards: %w", err)
 	}
@@ -316,7 +316,8 @@ func buyerGiftPayerKeysQ(ctx context.Context, q allowanceDB, accountID string) (
 	if err != nil {
 		return "", false, err
 	}
-	// The card of a Malibu Pass is kept apart and pays for no top-up.
+	// The card of a Malibu Pass is kept apart and pays for no top-up. The invoices
+	// keep every account a card paid for.
 	passCards, err := passCardFingerprintsQ(ctx, q, accountID)
 	if err != nil {
 		return "", false, err

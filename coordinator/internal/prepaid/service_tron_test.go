@@ -728,3 +728,111 @@ func TestTronDeposits_TickBudgetPreventsStall(t *testing.T) {
 		t.Fatalf("tick() stalled for %v despite 150ms tronTickBudget", elapsed)
 	}
 }
+
+func tronPendingFromBalance(t *testing.T, svc *Service, accountID string) map[string]any {
+	t.Helper()
+	rec := doTronReq(svc, http.MethodGet, "balance", accountID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("balance status %d: %s", rec.Code, rec.Body)
+	}
+	var body struct {
+		Tron struct {
+			Pending map[string]any `json:"pending_deposit"`
+		} `json:"tron_trc20"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode balance: %v", err)
+	}
+	return body.Tron.Pending
+}
+
+func TestTronDeposits_BalanceShowsConfirmingDeposit(t *testing.T) {
+	s1 := &mockTronRPCState{headBlock: 68_000_108, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	s2 := &mockTronRPCState{headBlock: 68_000_108, txs: map[string]*tronTransaction{}, infos: map[string]*tronTransactionInfo{}, recentByAddr: map[string][]string{}}
+	svc, store, _, _ := newTestTronService(t, s1, s2)
+	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+
+	rec := doTronReq(svc, http.MethodPost, "deposit-intent", "acct_pending", map[string]any{"rail": "tron_trc20"})
+	var resp struct {
+		DepositAddress string `json:"deposit_address"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	hex20, _ := TronAddressToHex20(resp.DepositAddress)
+	txid := "7" + strings.Repeat("6", 63)
+	tx, info := makeTronTransferFixture(txid, testTronUSDTContractHex20, testTronSenderHex20, hex20, big.NewInt(25_000_000), 68_000_100, "SUCCESS", "SUCCESS", true)
+	for _, st := range []*mockTronRPCState{s1, s2} {
+		st.mu.Lock()
+		st.txs[txid], st.infos[txid] = tx, info
+		st.recentByAddr[resp.DepositAddress] = []string{txid}
+		st.mu.Unlock()
+	}
+
+	svc.tick(context.Background())
+	p := tronPendingFromBalance(t, svc, "acct_pending")
+	if p["tx_hash"] != txid || p["confirmations"] != float64(8) || !strings.HasPrefix(p["amount_usdt"].(string), "25") {
+		t.Fatalf("pending_deposit = %v, want 25 USDT with 8 confirmations", p)
+	}
+	if other := tronPendingFromBalance(t, svc, "acct_other"); other != nil {
+		t.Fatalf("another account sees pending_deposit %v", other)
+	}
+	if bal, _ := store.PrepaidBalanceFor(context.Background(), "acct_pending"); bal.PaidCredits != 0 {
+		t.Fatalf("confirming deposit changed the balance: %d", bal.PaidCredits)
+	}
+
+	now = now.Add(tronPendingTTL + time.Second)
+	if p := tronPendingFromBalance(t, svc, "acct_pending"); p != nil {
+		t.Fatalf("stale pending_deposit still shown: %v", p)
+	}
+
+	svc.tick(context.Background())
+	for _, st := range []*mockTronRPCState{s1, s2} {
+		st.mu.Lock()
+		st.headBlock = 68_000_200
+		st.mu.Unlock()
+	}
+	svc.tick(context.Background())
+	if p := tronPendingFromBalance(t, svc, "acct_pending"); p != nil {
+		t.Fatalf("credited deposit still pending: %v", p)
+	}
+	if bal, _ := store.PrepaidBalanceFor(context.Background(), "acct_pending"); bal.PaidCredits != 25_000_000 {
+		t.Fatalf("PaidCredits = %d, want 25000000", bal.PaidCredits)
+	}
+}
+
+func TestTronDeposits_WatchWindowSlowsThenEnds(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	viewed := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	derive := func(uint32) (string, string, error) { return "TTest", "41aa", nil }
+	if _, err := store.GetOrCreateTronDepositAddress(ctx, "acct_watch", derive, viewed); err != nil {
+		t.Fatal(err)
+	}
+	due := func(now time.Time) bool {
+		t.Helper()
+		got, err := store.RecentlyViewedTronDepositAddresses(ctx, now.Add(-tronWatchWindow), now.Add(-tronActiveWindow), now.Add(-tronIdleCheckInterval), tronWatchPerTick)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(got) == 1
+	}
+	for _, tc := range []struct {
+		name         string
+		age, checked time.Duration
+		want         bool
+	}{
+		{"active, just checked", time.Hour, 20 * time.Second, true},
+		{"idle, just checked", 3 * time.Hour, 20 * time.Second, false},
+		{"idle, checked 11 minutes ago", 3 * time.Hour, 11 * time.Minute, true},
+		{"six days old", 6 * 24 * time.Hour, 11 * time.Minute, true},
+		{"over seven days old", 7*24*time.Hour + time.Minute, time.Hour, false},
+	} {
+		now := viewed.Add(tc.age)
+		if err := store.TouchTronDepositWatchCheck(ctx, "acct_watch", now.Add(-tc.checked)); err != nil {
+			t.Fatal(err)
+		}
+		if got := due(now); got != tc.want {
+			t.Errorf("%s: due = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

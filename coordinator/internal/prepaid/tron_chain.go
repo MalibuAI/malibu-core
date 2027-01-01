@@ -199,12 +199,13 @@ func (c *httpTronRPCClient) GetTransactionInfoByID(ctx context.Context, txid str
 // ListRecentTRC20To queries TronGrid's v1 TRC-20 transfer listing for candidate
 // txid discovery. Results are NEVER trusted for crediting; every returned txid
 // MUST pass full dual-RPC verification across all configured endpoints.
+// ListRecentTRC20To includes transfers that are still confirming, so the buyer
+// can see them. verifyTronTRC20Tx decides when one is final.
 func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, usdtContract string, limit int) ([]string, error) {
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
 	q := url.Values{}
-	q.Set("only_confirmed", "true")
 	q.Set("only_to", "true")
 	q.Set("contract_address", usdtContract)
 	q.Set("limit", fmt.Sprintf("%d", limit))
@@ -314,7 +315,12 @@ func verifyTronTRC20Tx(
 		}
 		confs := head - info.BlockNumber
 		if confs < uint64(minConfirmations) {
-			return tronTransferVerification{blockNumber: info.BlockNumber, confirmations: confs, final: false, retryable: true}
+			pending := tronTransferVerification{blockNumber: info.BlockNumber, confirmations: confs, final: false, retryable: true}
+			// For display only: nothing is credited from a result that is not final.
+			if _, amt, ok := parseTronTRC20Transfer(tx, info, usdtHex20, targetHex20); ok {
+				pending.amountCredits = amt
+			}
+			return pending
 		}
 		senderHex20, amt, ok := parseTronTRC20Transfer(tx, info, usdtHex20, targetHex20)
 		if i == 0 {

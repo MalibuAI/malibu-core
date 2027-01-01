@@ -244,7 +244,10 @@ USDT on Tron (6 decimals; `1 USDT base unit = 1 credit = $0.000001`):
     reflecting enabled rails) and, when `tron_trc20` is enabled, a `tron_trc20`
     object with `enabled`, `chain` (`"tron"`), `asset` (`"USDT"`),
     `usdt_contract`, `min_confirmations`, `min_deposit_usdt`, and
-    `min_deposit_units`.
+    `min_deposit_units`. While a transfer of at least the minimum is still
+    confirming, it also has `pending_deposit` with `amount_usdt`,
+    `confirmations`, and `tx_hash` (v0.3.7). It is for display only, is kept in
+    memory for at most 5 minutes, and never changes a balance.
   - `POST /v1/balance/deposit-intent` and `POST /v1/balance/deposit-tx` accept
     optional `rail` (`""` or `"base_usdc"` defaults to Base USDC;
     `"tron_trc20"` dispatches to the Tron TRC-20 handler; any other value fails
@@ -296,7 +299,9 @@ USDT on Tron (6 decimals; `1 USDT base unit = 1 credit = $0.000001`):
     candidates while permanent rejections (`not_creditable`, `invalid_tx`)
     remain skipped. Reconciliation enforces per-address, per-tick, and
     wall-clock verification budgets so Tron polling cannot stall
-    `ChargePrepaidHolds`, x402 reconciliation, or Base deposit scanning.
+    `ChargePrepaidHolds`, x402 reconciliation, or Base deposit scanning. It
+    checks an address every tick for 2 hours after the buyer last opened it,
+    then every 10 minutes for 7 days (v0.3.7).
 
 ### SPEC-053-R007 - Watch-only Base USDC per-account HD deposits (`prepaid.base_hd`)
 

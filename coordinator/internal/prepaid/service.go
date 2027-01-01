@@ -69,9 +69,14 @@ const (
 	baseHDHeadVerifyPerTick = 6
 	// baseHDCatchUpScansPerTick bounds the extra lookups that bring returning
 	// addresses up to date.
-	baseHDCatchUpScansPerTick   = 6
-	tronWatchPerTick            = 20
-	tronWatchWindow             = 2 * time.Hour
+	baseHDCatchUpScansPerTick = 6
+	tronWatchPerTick          = 20
+	// Tron addresses are checked every tick for 2 hours after the buyer viewed
+	// them, then every 10 minutes for 7 days.
+	tronActiveWindow            = 2 * time.Hour
+	tronWatchWindow             = 7 * 24 * time.Hour
+	tronIdleCheckInterval       = 10 * time.Minute
+	tronPendingTTL              = 5 * time.Minute
 	tronVerifyPerTick           = 10
 	tronVerifyPerAddressPerTick = 4
 	tronReconcileTickBudget     = 8 * time.Second
@@ -112,7 +117,7 @@ type AffiliateMaturationStore interface {
 type TronDepositStore interface {
 	GetOrCreateTronDepositAddress(ctx context.Context, accountID string, derive func(index uint32) (string, string, error), now time.Time) (billing.TronDepositAddress, error)
 	GetTronDepositAddress(ctx context.Context, accountID string) (billing.TronDepositAddress, error)
-	RecentlyViewedTronDepositAddresses(ctx context.Context, since time.Time, limit int) ([]billing.TronDepositAddress, error)
+	RecentlyViewedTronDepositAddresses(ctx context.Context, since, activeSince, idleCheckedBefore time.Time, limit int) ([]billing.TronDepositAddress, error)
 	TouchTronDepositWatchCheck(ctx context.Context, accountID string, now time.Time) error
 	IsTronDepositCreditedToAccount(ctx context.Context, accountID, txidLower string) (bool, error)
 	CreditedTronDepositTxIDs(ctx context.Context, txids []string) (map[string]bool, error)
@@ -189,15 +194,18 @@ type Service struct {
 	// Failed lookups in a row per account, for the newest and the older blocks.
 	// Only the reconcile worker's own goroutine reads or writes them: the
 	// parallel lookups never do, so they need no lock.
-	baseHDHeadStrikes          map[string]int
-	baseHDCatchUpStrikes       map[string]int
-	tronHD                     *TronHDKey
-	tronRPCs                   []tronChain
-	tronContract               string
-	tronContractHex20          string
-	tronMinConfirmations       int
-	tronMinDepositCredits      int64
-	tronTickBudget             time.Duration
+	baseHDHeadStrikes     map[string]int
+	baseHDCatchUpStrikes  map[string]int
+	tronHD                *TronHDKey
+	tronRPCs              []tronChain
+	tronContract          string
+	tronContractHex20     string
+	tronMinConfirmations  int
+	tronMinDepositCredits int64
+	tronTickBudget        time.Duration
+	// tronPending holds one transfer per account that is still
+	// confirming: account id -> tronPendingDeposit. Display only.
+	tronPending                sync.Map
 	stripeClient               *stripeAPIClient
 	stripeLiveMode             bool
 	stripeMinTopUpCredits      int64
@@ -652,7 +660,7 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 		body["base_hd"] = baseHDMeta
 	}
 	if s.tronOpen() {
-		body["tron_trc20"] = map[string]any{
+		tronMeta := map[string]any{
 			"enabled":           true,
 			"chain":             "tron",
 			"asset":             "USDT",
@@ -661,6 +669,14 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 			"min_deposit_usdt":  formatUSDC(s.tronMinDepositCredits),
 			"min_deposit_units": fmt.Sprintf("%d", s.tronMinDepositCredits),
 		}
+		if p, ok := s.pendingTronDeposit(accountID); ok {
+			tronMeta["pending_deposit"] = map[string]any{
+				"amount_usdt":   formatUSDC(p.credits),
+				"confirmations": p.confirmations,
+				"tx_hash":       p.txID,
+			}
+		}
+		body["tron_trc20"] = tronMeta
 	}
 	if cardOpen {
 		body["stripe_card"] = map[string]any{
@@ -1429,7 +1445,7 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 	defer cancel()
 
 	now := s.now().UTC()
-	addrs, err := ts.RecentlyViewedTronDepositAddresses(tronCtx, now.Add(-tronWatchWindow), tronWatchPerTick)
+	addrs, err := ts.RecentlyViewedTronDepositAddresses(tronCtx, now.Add(-tronWatchWindow), now.Add(-tronActiveWindow), now.Add(-tronIdleCheckInterval), tronWatchPerTick)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.cfg.Logger.Warn().Err(err).Msg("tron watched addresses lookup failed")
@@ -1442,6 +1458,7 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 			return
 		}
 		candidates := s.discoverRecentTronTxIDs(tronCtx, addr.TronAddress)
+		settled := map[string]bool{}
 		if tronCtx.Err() != nil {
 			return
 		}
@@ -1463,6 +1480,7 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 			verifiedForAddr := 0
 			for _, txid := range candidates {
 				if alreadyCredited[txid] || alreadyRejected[txid] {
+					settled[txid] = true
 					continue
 				}
 				if tronCtx.Err() != nil || verifiedThisTick >= tronVerifyPerTick || verifiedForAddr >= tronVerifyPerAddressPerTick {
@@ -1485,6 +1503,9 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 					continue
 				}
 				if !v.final {
+					if v.amountCredits >= s.tronMinDepositCredits {
+						s.tronPending.Store(addr.AccountID, tronPendingDeposit{txID: txid, credits: v.amountCredits, confirmations: v.confirmations, seenAt: s.now()})
+					}
 					continue
 				}
 				bonus, crErr := ts.CreditTronDeposit(tronCtx, addr.AccountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, v.blockTimestampMs, s.now().UTC())
@@ -1494,11 +1515,36 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 					}
 					continue
 				}
+				settled[txid] = true
 				s.cfg.Logger.Info().Str("account_id", addr.AccountID).Int64("credits", v.amountCredits).Int64("bonus", bonus).Str("txid", txid).Msg("Tron TRC-20 USDT deposit credited")
 			}
 		}
+		if p, ok := s.pendingTronDeposit(addr.AccountID); ok && settled[p.txID] {
+			s.tronPending.Delete(addr.AccountID)
+		}
 		_ = ts.TouchTronDepositWatchCheck(ctx, addr.AccountID, s.now().UTC())
 	}
+}
+
+// tronPendingDeposit is a transfer seen on Tron that is not final yet.
+type tronPendingDeposit struct {
+	txID          string
+	credits       int64
+	confirmations uint64
+	seenAt        time.Time
+}
+
+func (s *Service) pendingTronDeposit(accountID string) (tronPendingDeposit, bool) {
+	v, ok := s.tronPending.Load(accountID)
+	if !ok {
+		return tronPendingDeposit{}, false
+	}
+	p := v.(tronPendingDeposit)
+	if s.now().Sub(p.seenAt) > tronPendingTTL {
+		s.tronPending.CompareAndDelete(accountID, p)
+		return tronPendingDeposit{}, false
+	}
+	return p, true
 }
 
 func (s *Service) discoverRecentTronTxIDs(ctx context.Context, tronAddress string) []string {
@@ -1595,6 +1641,9 @@ func (s *Service) submitTronDepositTx(w http.ResponseWriter, r *http.Request, ac
 		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Str("txid", txid).Msg("credit tron deposit failed")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "deposit_credit_failed", "Could not credit deposit")
 		return
+	}
+	if p, ok := s.pendingTronDeposit(accountID); ok && p.txID == txid {
+		s.tronPending.Delete(accountID)
 	}
 	b, _ := s.store.PrepaidBalanceFor(r.Context(), accountID)
 	writeJSON(w, http.StatusOK, map[string]any{

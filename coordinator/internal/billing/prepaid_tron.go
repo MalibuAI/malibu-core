@@ -147,8 +147,10 @@ SELECT account_id, derivation_index, tron_address, tron_hex_address, created_at_
 }
 
 // RecentlyViewedTronDepositAddresses returns up to limit recently viewed Tron
-// deposit addresses in least-recently-checked order for bounded background polling.
-func (s *Store) RecentlyViewedTronDepositAddresses(ctx context.Context, since time.Time, limit int) ([]TronDepositAddress, error) {
+// deposit addresses in least-recently-checked order for bounded background
+// polling. Addresses viewed since activeSince are always due. Older ones, back
+// to since, are due only when their last check is before idleCheckedBefore.
+func (s *Store) RecentlyViewedTronDepositAddresses(ctx context.Context, since, activeSince, idleCheckedBefore time.Time, limit int) ([]TronDepositAddress, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
@@ -157,8 +159,10 @@ SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.c
   FROM prepaid_tron_watch w
   JOIN prepaid_tron_deposit_addresses a ON a.account_id = w.account_id
  WHERE w.viewed_at_utc >= ?
+   AND (w.viewed_at_utc >= ? OR w.checked_at_utc < ?)
  ORDER BY w.checked_at_utc ASC, w.viewed_at_utc DESC
- LIMIT ?`, since.UTC().Format(time.RFC3339Nano), limit)
+ LIMIT ?`, since.UTC().Format(time.RFC3339Nano), activeSince.UTC().Format(time.RFC3339Nano),
+		idleCheckedBefore.UTC().Format(time.RFC3339Nano), limit)
 	if err != nil {
 		return nil, fmt.Errorf("prepaid: list tron watched addresses: %w", err)
 	}

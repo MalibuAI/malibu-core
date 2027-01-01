@@ -198,15 +198,17 @@ func (c *httpTronRPCClient) GetTransactionInfoByID(ctx context.Context, txid str
 
 // ListRecentTRC20To queries TronGrid's v1 TRC-20 transfer listing for candidate
 // txid discovery. Results are NEVER trusted for crediting; every returned txid
-// MUST pass full dual-RPC verification across all configured endpoints.
+// MUST pass full dual-RPC verification across all configured endpoints. The list
+// is newest first and includes transfers that are still confirming, so the buyer
+// can see them. verifyTronTRC20Tx decides when one is final.
 func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, usdtContract string, limit int) ([]string, error) {
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
 	q := url.Values{}
-	q.Set("only_confirmed", "true")
 	q.Set("only_to", "true")
 	q.Set("contract_address", usdtContract)
+	q.Set("order_by", "block_timestamp,desc")
 	q.Set("limit", fmt.Sprintf("%d", limit))
 	path := fmt.Sprintf("/v1/accounts/%s/transactions/trc20?%s", url.PathEscape(tronAddress), q.Encode())
 	var resp struct {
@@ -222,7 +224,7 @@ func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, 
 		return nil, errors.New("tron rpc trc20 list returned success=false")
 	}
 	seen := make(map[string]struct{}, len(resp.Data))
-	out := make([]string, 0, len(resp.Data))
+	out := make([]string, 0, min(len(resp.Data), limit))
 	for _, item := range resp.Data {
 		txid := strings.ToLower(strings.TrimSpace(item.TransactionID))
 		if !tronTxIDPattern.MatchString(txid) {
@@ -233,6 +235,9 @@ func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, 
 		}
 		seen[txid] = struct{}{}
 		out = append(out, txid)
+		if len(out) >= limit {
+			break
+		}
 	}
 	return out, nil
 }
@@ -288,6 +293,7 @@ func verifyTronTRC20Tx(
 		blockNumber      uint64
 		blockTimestampMs int64
 		minConfs         uint64
+		unconfirmed      bool
 	)
 
 	for i, rpc := range rpcs {
@@ -309,12 +315,12 @@ func verifyTronTRC20Tx(
 		if !strings.EqualFold(tx.TxID, txid) || !strings.EqualFold(info.ID, txid) {
 			return tronTransferVerification{retryable: true, err: errors.New("Tron RPC returned mismatched txid")}
 		}
-		if head < info.BlockNumber {
-			return tronTransferVerification{blockNumber: info.BlockNumber, confirmations: 0, final: false, retryable: true}
+		confs := uint64(0)
+		if head >= info.BlockNumber {
+			confs = head - info.BlockNumber
 		}
-		confs := head - info.BlockNumber
 		if confs < uint64(minConfirmations) {
-			return tronTransferVerification{blockNumber: info.BlockNumber, confirmations: confs, final: false, retryable: true}
+			unconfirmed = true
 		}
 		senderHex20, amt, ok := parseTronTRC20Transfer(tx, info, usdtHex20, targetHex20)
 		if i == 0 {
@@ -332,6 +338,20 @@ func verifyTronTRC20Tx(
 				err:         errTronRPCDisagreement,
 			}
 		}
+	}
+
+	if unconfirmed {
+		// All configured RPCs agreed on this transfer; still display-only until final.
+		pending := tronTransferVerification{
+			blockNumber:   blockNumber,
+			confirmations: minConfs,
+			final:         false,
+			retryable:     true,
+		}
+		if firstOK {
+			pending.amountCredits = amountCredits
+		}
+		return pending
 	}
 
 	if !firstOK {

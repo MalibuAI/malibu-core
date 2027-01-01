@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.15.0
+**Version:** 0.15.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -107,7 +107,8 @@ credit.
 optional `base_hd` watch-only BIP-44 Base USDC address metadata
 (`SPEC-053-R007`), and when the Tron TRC-20 USDT rail is enabled, the
 `tron_trc20` rail descriptor (`enabled`, `chain`, `asset`, `usdt_contract`,
-`min_confirmations`, `min_deposit_usdt`, `min_deposit_units`) as specified in
+`min_confirmations`, `min_deposit_usdt`, `min_deposit_units`, and
+`pending_deposit` while a transfer is confirming) as specified in
 **SPEC-053-R006**.
 `POST /v1/balance/account` issues an API key without a sign-in. It counts toward
 the SPEC-006 signup limit and closes with signup. Its body is optional, but one
@@ -557,6 +558,8 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.15.1 - SPEC-052-R005: `tron_trc20` on `GET /v1/balance` has an optional,
+  display-only `pending_deposit` (SPEC-053-R006).
 - 0.15.0 - SPEC-052-R008: `POST /v1/balance/stripe/checkout` also takes one
   Alipay or WeChat Pay payment for a 30-day Unlimited period (SPEC-005 I.18). The
   card payment pause does not apply to it.

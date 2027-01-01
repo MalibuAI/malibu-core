@@ -15,6 +15,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/handoff"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
@@ -505,6 +506,20 @@ func TestResellerMetaLookupFailsClosed(t *testing.T) {
 	// syncKeyAllowedModels must fail closed on metadata lookup error when context lacks child flag.
 	if err := s.syncKeyAllowedModels(ctx, &storage.KeyValidation{KeyID: childRec.KeyID, AccountID: acctID}, "req-sync-fc"); err == nil {
 		t.Fatal("expected syncKeyAllowedModels to fail closed when meta lookup errors")
+	}
+	// Handed-over *handoff.Store must fail closed via its own stateRemote guard
+	// even when s.replicationFence.hooks.Answers is nil.
+	ho := handoff.New(store, nil, time.Second, time.Second)
+	s.readOnlyStore = ho.Store(roStore)
+	if meta, err := s.lookupResellerKeyMeta(ctx, childRec.KeyID); err != nil || meta.KeyKind != storage.KeyKindResellerChild {
+		t.Fatalf("local handoff.Store meta: meta=%+v err=%v", meta, err)
+	}
+	ho.HandOver()
+	if _, err := s.lookupResellerKeyMeta(ctx, childRec.KeyID); !errors.Is(err, handoff.ErrHandedOver) {
+		t.Fatalf("handed-over handoff.Store lookupResellerKeyMeta: got %v want ErrHandedOver", err)
+	}
+	if err := s.syncKeyAllowedModels(ctx, &storage.KeyValidation{KeyID: childRec.KeyID, AccountID: acctID}, "req-sync-ho"); !errors.Is(err, handoff.ErrHandedOver) {
+		t.Fatalf("handed-over handoff.Store syncKeyAllowedModels: got %v want ErrHandedOver", err)
 	}
 	s.readOnlyStore = orig
 	// Handed-over gateway must fail closed with 503 before validating via remote RPC.

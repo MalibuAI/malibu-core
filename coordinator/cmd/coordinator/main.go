@@ -574,7 +574,7 @@ func runCoordinator() (exitCode int) {
 	billingStore.SetHardwareClassProviderShares(cfg.Billing.HardwareClassProviderShares)
 	billingStore.SetLongContextPrefillTiers(cfg.Billing.LongContextPrefillTiers)
 	billingStore.SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
-	billingStore.SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))
+	billingStore.SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays, cfg.Payout.Security.HotWalletAddress))
 	billingStore.SetRequestLogRetention(time.Duration(cfg.Storage.RequestLogRetentionDays) * 24 * time.Hour)
 	billingStore.SetOutputBytesPerTokenCeiling(cfg.Tier2.OutputBytesPerTokenCeiling)
 	if err := billingStore.SetCeilingRestatementEnabled(context.Background(), cfg.Billing.CeilingRestatementEnabled, "startup"); err != nil {
@@ -1997,6 +1997,18 @@ func runCoordinator() (exitCode int) {
 			Int("rolled_requests", report.RolledRequests).
 			Int64("rolled_credits", report.RolledCredits).
 			Int("kept_requests", report.KeptRequests).
+			Interface("kept_reasons", report.KeptReasons).
+			Int("skipped_ready_payouts", report.SkippedReadyPayouts).
+			Int64("skipped_ready_credits", report.SkippedReadyCredits).
+			Int("skipped_too_recent_payouts", report.SkippedTooRecentPayouts).
+			Int64("skipped_too_recent_credits", report.SkippedTooRecentCredits).
+			Int("skipped_voided_payouts", report.SkippedVoidedPayouts).
+			Int64("skipped_voided_credits", report.SkippedVoidedCredits).
+			Str("abandoned_policy", report.AbandonedPolicy).
+			Int("abandoned_payouts", report.AbandonedPayouts).
+			Int("abandoned_deferred_payouts", report.AbandonedDeferredPayouts).
+			Int("abandoned_rolled_requests", report.AbandonedRolledRequests).
+			Int("abandoned_marked_payouts", report.AbandonedMarkedPayouts).
 			Int("batches", report.Batches).
 			Int64("longest_write_hold_ms", report.LongestWriteHoldMS).
 			Int("contended_batches", report.ContendedBatches).
@@ -5457,7 +5469,8 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		if job := routedRetentionJob.Load(); job != nil {
 			job.SetOptions(billing.RoutedRetentionOptionsFromConfig(cfg.Billing.RoutedRetention))
 		}
-		billingStores[0].SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))
+		// The payout hot wallet is kept from startup (SetLedgerRollupOptions).
+		billingStores[0].SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays, cfg.Payout.Security.HotWalletAddress))
 		if err := billingStores[0].SetCeilingRestatementEnabled(context.Background(), cfg.Billing.CeilingRestatementEnabled, "sighup"); err != nil {
 			logger.Error().Err(err).Msg("billing ceiling-restatement flag reload rejected")
 		}

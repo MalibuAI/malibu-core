@@ -1,4 +1,5 @@
 {
+  "abandoned_payout_rollup_note": "Abandoned-payout ledger rollup (SPEC-022 v0.4.27 R-15.11a, SPEC-016 v0.1.31 §4.6a): a ready payout whose provider has had no payout address the runner can select for at least after_days (default 180) after its window may have its source credits rolled up (off by default). The row stays ready with its totals; revalidation counts the rolled-up credits as its sources, so once an address is registered the runner sends it and ClaimPayoutReady accepts the full amount; the operator void and the step 5a auto-release refuse it (sources_rolled_up), as for any rolled-up row. A payout with any live or broadcast attempt or a source check is never taken. No payout transition is added or removed, so every reachable state is one already modeled.",
   "id": "provider-payouts",
   "name": "Provider Payout Attempt & Ledger Claim Lifecycle",
   "spec_version": "1.2.0",

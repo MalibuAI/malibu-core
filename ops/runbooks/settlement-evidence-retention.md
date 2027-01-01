@@ -464,7 +464,8 @@ These run without an operator step once the release is deployed.
 
 - **Ledger rollup.** After each nightly retention run, the rollup walks
   payouts from a persisted cursor. A request rolls up when its evidence is
-  archived and every credit settled into a `ready` or `consumed` payout whose
+  archived and every credit settled into a `consumed` payout (or an abandoned
+  `ready` one, section 8a) whose
   window is `billing.ledger_rollup.min_settlement_cycles` (default 5)
   completed windows old and older than the `request_log` window. Its credits,
   operator credits, provider identity snapshots, and tombstones go to a
@@ -500,6 +501,71 @@ These run without an operator step once the release is deployed.
   drain the backlog over several hours, which is why a large backlog does
   not delay startup. The admin reconcile refuses a range that starts before
   the window, because its buyer side is gone.
+
+## 8a. Abandoned-payout rollup (SPEC-022 R-15.11a, off by default)
+
+A `ready` payout that is never sent keeps its credits hot without a limit
+and pins the rollup cursor. This is the usual case when the provider never
+registered a payout address. The run report shows it:
+`skipped_ready_payouts` and `skipped_ready_credits` on the
+`nightly ledger rollup finished` line, with `rollup_cursor` not moving.
+
+The rule rolls such credits up without moving any money:
+
+- **Condition.** The payout's window ended at least
+  `billing.ledger_rollup.abandoned_payouts.after_days` ago (default 180, at
+  least 120). Its provider has no payout address the runner can send to
+  (`base-mainnet`, `payout_allowed = 1`, registered against the current hot
+  wallet). There is no live or broadcast attempt, no `payout_source_checks`
+  row, no held compute-integrity hold of the provider from before the window
+  end, no card-funded source credit (released or not), and the payout's
+  sources pass the runner's source check. The delete transaction checks this
+  again.
+- **Who it catches.** It matches addresses as the runner does, so a
+  provider whose only address is blocked (`payout_allowed = 0`) counts as
+  having none. After a hot-wallet change, every address registered against
+  the old wallet counts as none, so 180 days later those payouts can roll
+  up too. `max_payouts_per_run` bounds each run, and each payout stays
+  payable once its provider registers again.
+- **Stuck rows.** If a credit still hot in a partly rolled-up payout later
+  stops being payable or goes on hold, the runner records a failed source
+  check and pages. The row cannot be voided, and no tool releases part of
+  it. Treat it like a ready row rolled up before v0.4.25.
+- **Effect.** The payout stays `ready` with its totals and is listed in
+  `ledger_rollup_abandoned_payouts`, the unclaimed-liability record. When the
+  provider registers an address, the runner sends the payout in full. It can
+  no longer be voided (`sources_rolled_up`). There is no forfeit tool.
+- **Compat.** The first such rollup records billing contract 22. From then
+  on a release from before this one refuses to start: roll forward only.
+  Until then the switch can be turned on and off and the release rolled back
+  freely.
+- **Before enabling.** Build `idx_lrc_settlement_request` in a quiet window
+  with `coordinator migrate-indexes --ledger-indexes`. The build holds the
+  writer lock for one read of `ledger_request_credits`. Without the index the
+  rule refuses to run (`abandoned_policy: refused_no_settlement_index`),
+  because its payout-wide check runs under the writer lock.
+- **Enable.** Set `billing.ledger_rollup.abandoned_payouts.enabled: true` and
+  send SIGHUP. `max_payouts_per_run` (default 200) bounds one run (a payout
+  walked and admitted counts once even if its requests are kept; the cursor
+  passes it, so later runs reach the next payouts), and the
+  retention batch size, pause, run budget and disk floor apply. Turning it
+  off with SIGHUP stops it at the next batch.
+- **Report fields.** `abandoned_policy` is `on`, `off`,
+  `refused_no_hot_wallet`, `refused_no_payout_schema` or
+  `refused_no_settlement_index`. The other fields are
+  `abandoned_payouts`, `abandoned_deferred_payouts`,
+  `abandoned_rolled_requests`, `abandoned_marked_payouts`, and
+  `kept_reasons` (for example `abandoned_payout_address_usable` or
+  `evidence_not_archived:retention_hold:<reason>`).
+
+Read-only check of the unclaimed liability still owed:
+
+```sql
+SELECT COUNT(*), COALESCE(SUM(p.provider_credits), 0)
+  FROM ledger_rollup_abandoned_payouts a
+  JOIN ledger_payout_ready p ON p.id = a.payout_id
+ WHERE p.status = 'ready';
+```
 
 ## Done criteria
 

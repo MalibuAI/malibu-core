@@ -273,6 +273,24 @@ DELETE FROM settlement_route_snapshot_journal
 		{name: "ledger rollup request walk", class: "periodic", src: "ledger_rollup.go",
 			sql:  `SELECT DISTINCT request_id FROM ledger_request_credits WHERE provider_id = ? AND ts_utc < ? AND settlement_id = ? AND request_id > ? ORDER BY request_id LIMIT ?`,
 			want: []string{"(provider_id=?"}},
+		{name: "ledger rollup payout walk", class: "periodic", src: "ledger_rollup.go",
+			sql:  `SELECT id, provider_id, window_end_utc, status, idempotency_key, source_credit_count, gross_credits, provider_credits, operator_credits FROM ledger_payout_ready WHERE id > ? ORDER BY id LIMIT ?`,
+			want: []string{"INTEGER PRIMARY KEY"}},
+		// SPEC-022 R-15.11a abandoned rule: keyed reads, also inside the
+		// roll-up transaction.
+		{name: "ledger rollup abandoned payout check", class: "periodic", src: "code", sql: ledgerRollupAbandonedPayoutSQL,
+			want: []string{"(provider_id=? AND chain=?)", "payout_attempts_1 (payout_id=?)", "psc USING INTEGER PRIMARY KEY", "idx_cieh_provider_model (provider_id=?)"}},
+		{name: "ledger rollup abandoned card-funded payout", class: "periodic", src: "code", sql: ledgerRollupAbandonedCardSQL,
+			want: []string{"lrc USING INDEX", "cf EXISTS USING INTEGER PRIMARY KEY"}},
+		{name: "ledger rollup evidence wait reason", class: "periodic", src: "ledger_rollup.go",
+			srcText: "` SELECT COALESCE((SELECT reason FROM settlement_evidence_retention_holds WHERE request_id = ?), ''), EXISTS (SELECT 1 FROM settlement_evidence_archived_credits a JOIN settlement_evidence_archives sea ON sea.id = a.archive_id WHERE a.request_credit_id IN (`+ph+`) AND sea.status = 'failed'), EXISTS (SELECT 1 FROM settlement_evidence_archived_credits WHERE request_credit_id IN (`+ph+`)), ? > COALESCE((SELECT archived_low_watermark_credit_id FROM settlement_evidence_retention_state WHERE id = 1), 0)`",
+			sql:     `SELECT COALESCE((SELECT reason FROM settlement_evidence_retention_holds WHERE request_id = ?), ''), EXISTS (SELECT 1 FROM settlement_evidence_archived_credits a JOIN settlement_evidence_archives sea ON sea.id = a.archive_id WHERE a.request_credit_id IN (?, ?) AND sea.status = 'failed'), EXISTS (SELECT 1 FROM settlement_evidence_archived_credits WHERE request_credit_id IN (?, ?)), ? > COALESCE((SELECT archived_low_watermark_credit_id FROM settlement_evidence_retention_state WHERE id = 1), 0)`,
+			want:    []string{"settlement_evidence_retention_holds USING INDEX sqlite_autoindex_settlement_evidence_retention_holds_1 (request_id=?)", "a USING INTEGER PRIMARY KEY"}},
+		{name: "ledger rollup abandoned payout span", class: "periodic", src: "code", sql: ledgerRollupAbandonedSpanSQL, want: []string{"USING INDEX idx_lrc_"}},
+		{name: "ledger rollup abandoned record", class: "periodic", src: "code", sql: ledgerRollupAbandonedMarkSQL, want: []string{"INTEGER PRIMARY KEY"}},
+		{name: "ledger rollup abandoned card-funded request", class: "periodic", src: "ledger_rollup_abandoned.go",
+			srcText: "`SELECT COUNT(*) FROM card_funded_request_credits WHERE request_credit_id IN (`+ph+`)`",
+			sql:     `SELECT COUNT(*) FROM card_funded_request_credits WHERE request_credit_id IN (?, ?)`, want: []string{"INTEGER PRIMARY KEY"}},
 		{name: "routed charge rollup walk", class: "periodic", src: "routed_charge_rollup.go",
 			sql:  `SELECT charge_id, substr(charged_at, 1, 13), substr(charged_at, 1, 10), account_id, COALESCE(NULLIF(normalized_model, ''), model), funding, unlimited_applied, prompt_tokens, cached_prompt_tokens, completion_tokens, gross_credits FROM routed_billing_charges WHERE charge_id > ? AND charge_id <= ? ORDER BY charge_id LIMIT ?`,
 			want: []string{"INTEGER PRIMARY KEY"}},
@@ -409,6 +427,8 @@ func openPlanInventoryDBs(t *testing.T) map[string]*sql.DB {
 	if err := EnsureGenesisCreditCacheTriggers(ctx, store.db); err != nil {
 		t.Fatal(err)
 	}
+	// The payout pipeline tables the ledger rollup's abandoned rule reads.
+	createAbandonedRuleTables(t, store.db)
 	return map[string]*sql.DB{"": store.db, "journal": journalDB}
 }
 
@@ -606,7 +626,9 @@ UPDATE ledger_request_credits
        )
    )
    AND settled = 0`,
-		"payout source credits": `SELECT lrc.id FROM ledger_request_credits lrc WHERE lrc.provider_id = ? AND lrc.settled = 1 AND lrc.settlement_id = ?`,
+		"payout source credits":                      `SELECT lrc.id FROM ledger_request_credits lrc WHERE lrc.provider_id = ? AND lrc.settled = 1 AND lrc.settlement_id = ?`,
+		"ledger rollup abandoned card-funded payout": ledgerRollupAbandonedCardSQL,
+		"ledger rollup abandoned payout span":        ledgerRollupAbandonedSpanSQL,
 	} {
 		plan := strings.Join(planDetails(t, db, q, planArgs(q)...), "\n")
 		if !strings.Contains(plan, "idx_lrc_settlement_request (settlement_id=?") {

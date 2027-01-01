@@ -1,9 +1,12 @@
 # SPEC-016 — Provider payout pipeline (USDC on Base)
 
-**Version:** 0.1.30 (2026-12-23, draft — §4.6a void names its row and
+**Version:** 0.1.31 (2027-01-01, draft — §4.6a: a `ready` row whose source
+credits the ledger rollup took under SPEC-022 R-15.11a, because its provider
+had no usable payout address long after its window, answers
+`sources_rolled_up` for good and is sent in full once an address is
+registered. Prior: 0.1.30 (2026-12-23, §4.6a void names its row and
 releases the source credits; §4.3 rows that cannot be sent do not use the run
-limit; step 5a payment holds and the release of rows that wait for them.
-Prior: 0.1.28 (2026-12-22, §3.3 rotation fallback rule).)
+limit; step 5a payment holds and the release of rows that wait for them).)
 **Status:** Draft (IMPL merged via PR #164, default-off — `payout.enabled=false`
 everywhere until the operator funds the hot wallet and discharges the eight
 §9 prerequisites; flipping the flag is an operator decision gated on §9.
@@ -2294,7 +2297,7 @@ and is refused, as is a reason with control characters.
 | 409 | `row_mismatch` | `provider_id` or `provider_credits` is not the row's |
 | 409 | `attempt_exists` | any `payout_attempts` row exists for it, abandoned and cancel attempts included |
 | 409 | `not_ready` | already consumed or voided |
-| 409 | `sources_rolled_up` | the source credits are kept only as aggregates (SPEC-005 §7.10) |
+| 409 | `sources_rolled_up` | the source credits are kept only as aggregates (SPEC-005 §7.10), including a row the rollup found abandoned (SPEC-022 R-15.11a) |
 | 409 | `compensation_row` | a §9.5b.1 compensation row; it has no source credits to release |
 | 409 | `idempotency_key_reused` | the key belongs to a request with other content |
 
@@ -2314,6 +2317,15 @@ stay out of settlement for as long as that lasts. This
 is the repair for a row that step 5a refuses. Every void of this endpoint emits
 `payout_ready_voided` at severity=PAGE; the reason is in `payout_ready_voids`
 only.
+
+A row whose source credits were rolled up cannot be voided, here or by the
+step 5a auto-release. The ledger rollup takes the credits of a `ready` row
+only when SPEC-022 R-15.11a finds it abandoned: no address the §4.3 step 1
+selection would join, the window long past, no attempt and no source check
+recorded. Such a row stays `ready` with its totals and is listed in
+`ledger_rollup_abandoned_payouts`. Once its provider registers an address,
+the runner sends it like any row. Revalidation counts the rolled-up credits
+as its sources, and the claim is accepted for the full amount.
 
 ### 4.7 Reorg handling (record-only, NO consumed-row revert)
 

@@ -127,7 +127,19 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // instead. A contract-20 binary would admit a deleted hold's request_id
 // again, answer a repeated close with 404 and move member spend out of the
 // member bucket. Recorded in the transaction that deletes the first hold.
-const billingCompatContract = billingCompatContractRoutedHoldRetention
+// 22 = Epic #355 P1.5 retention stages, one shared contract. First: SPEC-022
+// R-15.11a abandoned-payout rollup. The credits of a ready payout that can
+// never be sent leave the hot store while the payout stays ready, and the
+// payout is recorded in the append-only ledger_rollup_abandoned_payouts. A
+// contract-21 binary does not maintain that record, and its operators'
+// tools and specs assume a ready payout's credits are hot until it is paid.
+// Recorded in the transaction that rolls up the first such request; the
+// later P1.5 stages record the same contract on their first delete.
+const billingCompatContract = billingCompatContractP15Retention
+
+// billingCompatContractP15Retention is contract 22 (Epic #355 P1.5
+// retention stages; SPEC-022 R-15.11a first).
+const billingCompatContractP15Retention = 22
 
 // billingCompatContractRoutedHoldRetention is contract 21 (SPEC-005 §2.1d).
 const billingCompatContractRoutedHoldRetention = 21

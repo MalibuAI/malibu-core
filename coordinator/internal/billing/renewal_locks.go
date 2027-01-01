@@ -694,7 +694,8 @@ SELECT id, account_id, tier, CASE WHEN ended THEN 'now' ELSE 'period_end' END, C
             WHERE e.account_id = l.account_id AND e.plan = l.plan AND e.released_at_utc = '' AND ` + lockCountsSQL + `
               AND ((l.mode = 'period_end' AND e.mode = 'now')
                 OR (e.mode = l.mode AND e.id < l.id
-                    AND (e.stripe_subscription_id = l.stripe_subscription_id
+                    AND ((e.stripe_subscription_id = l.stripe_subscription_id
+                          AND (l.plan <> 'pass' OR l.matched_ban_id + l.matched_lock_id = 0 OR COALESCE(p.stripe_subscription_id, '') = l.stripe_subscription_id))
                          OR (e.matched_ban_id + e.matched_lock_id > 0 AND l.matched_ban_id + l.matched_lock_id > 0)
                          OR (e.source = 'operator' AND l.source = 'operator' AND (e.stripe_subscription_id = '' OR l.stripe_subscription_id = ''))
                          OR (l.plan = 'unlimited' AND e.source = 'operator' AND l.source = 'operator')

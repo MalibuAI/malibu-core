@@ -585,7 +585,6 @@ func (s *Service) recheckNewSubscription(ctx context.Context, ss StripeStore, ac
 
 type renewalLockReader interface {
 	PlanStopped(ctx context.Context, accountID, plan, subID string) (bool, error)
-	PlanStoppedDirect(ctx context.Context, accountID, plan, subID string) (bool, error)
 }
 
 // reapplyRenewalLock stops a locked subscription again when Stripe reports it

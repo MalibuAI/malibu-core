@@ -571,6 +571,31 @@ func TestMatchedPlanNoticesDedupResolvedSub(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("got %d notices for m, want 1: %+v", count, list)
 	}
+
+	// An older automatic lock on sub_1 must not suppress a matched lock whose
+	// resolved Pass subscription rotated to sub_2.
+	f = newLockMatchFixture(t, true)
+	f.pass("m", "pass") // sub_p_m
+	if _, err := f.s.LockPlanRenewal(f.ctx, "m", "pass", "automatic", "period_end", "sub_p_m", "deep", f.now); err != nil {
+		t.Fatal(err)
+	}
+	f.lock("a", "pass") // matched lock on "m" stores stripe_subscription_id = 'sub_p_m'
+	f.matching(false)
+	mustExecTest(t, f.s, `UPDATE pass_subscriptions SET status = 'canceled' WHERE stripe_subscription_id = 'sub_p_m'`)
+	mustExecTest(t, f.s, `INSERT INTO pass_subscriptions (account_id, tier, stripe_subscription_id, status, cancel_at_period_end, current_period_start_ms, current_period_end_ms, created_at_utc, updated_at_utc) VALUES ('m', 'pass', 'sub_p_m2', 'active', 1, ?, ?, '', '')`,
+		f.now.UnixMilli(), f.now.Add(PlanDuration).UnixMilli())
+	f.matching(true)
+	list, err = f.s.ListPlanNonRenewalNotices(f.ctx, 0, 100, f.now.Add(time.Hour))
+	f.must(err)
+	count = 0
+	for _, n := range list {
+		if n.AccountID == "m" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("rotated sub: got %d notices for m, want 1: %+v", count, list)
+	}
 }
 
 // A Pass stopped under a matched lock with an empty or stale stored

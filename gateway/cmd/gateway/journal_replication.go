@@ -9,9 +9,9 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 )
 
-// envJournalReplication turns on serving the settlement journal's durable
-// bytes to the standby over the peer channel: "off" (the default) or "on".
-// Only a primary serves; a standby that follows them comes later.
+// envJournalReplication turns on settlement journal replication over the
+// peer channel: "off" (the default) or "on". A primary serves its journal's
+// durable bytes; a standby mirrors them (journal_mirror.go).
 const envJournalReplication = "MACPROVIDER_GATEWAY_JOURNAL_REPLICATION"
 
 // parseJournalReplication reads envJournalReplication. Empty is off; any value

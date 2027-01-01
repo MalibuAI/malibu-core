@@ -233,7 +233,10 @@ type standbyController struct {
 	passSem chan struct{}
 	// followers are the standby loop's, by database. Set before the control
 	// listener starts; used only while holding passSem.
-	followers  map[string]*replica.Follower
+	followers map[string]*replica.Follower
+	// journal is the settlement journal mirror, nil when
+	// envJournalReplication is off. Set before the control listener starts.
+	journal    *standbyJournal
 	cancelMu   sync.Mutex
 	passCancel context.CancelFunc
 
@@ -351,10 +354,15 @@ func (c *standbyController) cancelActivePass() {
 	}
 }
 
+// signalUnpause wakes the database loop and the journal mirror loop after
+// pauseReq was cleared.
 func (c *standbyController) signalUnpause() {
 	select {
 	case c.unpauseCh <- struct{}{}:
 	default:
+	}
+	if c.journal != nil {
+		c.journal.signalUnpause()
 	}
 }
 
@@ -468,7 +476,9 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	// hold exclusive access without racing an automatic background pass.
 	c.pauseReq.Store(true)
 	c.cancelActivePass()
-	waitCtx, waitCancel := context.WithTimeout(r.Context(), standbyPauseTimeout)
+	// One pause budget for the database passes and the journal mirror.
+	pauseDeadline := time.Now().Add(standbyPauseTimeout)
+	waitCtx, waitCancel := context.WithDeadline(r.Context(), pauseDeadline)
 	err := c.acquirePass(waitCtx)
 	waitCancel()
 	if err != nil {
@@ -479,12 +489,29 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		writeControlError(w, http.StatusConflict, "follower_pause_timeout", "Timed out waiting for active standby sync pass to pause")
 		return
 	}
+	// The journal mirror pauses with the database passes.
+	jWaitCtx, jWaitCancel := context.WithDeadline(r.Context(), pauseDeadline)
+	err = c.pauseJournal(jWaitCtx)
+	jWaitCancel()
+	if err != nil {
+		if !c.halted.Load() {
+			c.pauseReq.Store(false)
+			c.signalUnpause()
+		}
+		c.releasePass()
+		writeControlError(w, http.StatusConflict, "journal_pause_timeout", "Timed out waiting for the settlement journal mirror pass to pause")
+		return
+	}
 	keepHalted := c.halted.Load()
 	defer func() {
 		if !keepHalted {
 			c.pauseReq.Store(false)
 			c.signalUnpause()
+		} else {
+			// Halted for good: the journal mirror never writes again.
+			c.stopJournal()
 		}
+		c.resumeJournal()
 		c.releasePass()
 	}()
 
@@ -568,6 +595,14 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	for name, prev := range alreadyDone {
 		promSummary.Databases[name] = prev
 	}
+	if !req.DryRun && !keepHalted {
+		// One last best-effort copy of the primary's journal (bounded; no
+		// adoption here).
+		c.finalJournalPull(r.Context())
+	}
+	if !req.DryRun && !syncFinal {
+		c.clearJournalPlannedPromote()
+	}
 	if !req.DryRun && !keepHalted && c.repl.Auto {
 		if err := recordPromotion(promoteCtx, c.repl, c.dbs[mainDatabase], syncFinal); err != nil {
 			slog.Error("standby HTTP promote: the owner record could not be prepared", "error", err)
@@ -625,6 +660,9 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 		Databases: promSummary.Databases,
 	}
 	if !req.DryRun {
+		if syncFinal {
+			c.markJournalPlannedPromote()
+		}
 		c.promoted.Store(true)
 		c.halt()
 		keepHalted = true

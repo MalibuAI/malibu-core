@@ -237,8 +237,9 @@ func (j *Journal) DurableChanged() <-chan struct{} {
 // snapshot's served end of the segment holding them already covers them. A
 // segment still in the snapshot is read through the descriptor opened
 // before, which stays readable if it is unlinked meanwhile. A segment that
-// appears in the snapshot without an open descriptor (a rotation in between)
-// restarts the listing.
+// appears in the snapshot without an open descriptor because it was created
+// in between (a rotation) restarts the listing; one that was known but could
+// not be opened is gone and is left out.
 func (j *Journal) ReplicationListing() ([]SegmentDurable, error) {
 	for attempt := 0; attempt < listingAttempts; attempt++ {
 		out, retry, err := j.replicationListingOnce()
@@ -254,10 +255,6 @@ const listingAttempts = 5
 
 // ErrListingBusy: segments kept appearing while the listing was taken; retry.
 var ErrListingBusy = errors.New("settlement journal: listing busy")
-
-// listingHook, when set (tests), runs between opening the segments and
-// taking the offsets.
-var listingHook func()
 
 func (j *Journal) replicationListingOnce() ([]SegmentDurable, bool, error) {
 	type opened struct{ f *os.File }
@@ -283,8 +280,8 @@ func (j *Journal) replicationListingOnce() ([]SegmentDurable, bool, error) {
 		}
 		files[name] = opened{f: f}
 	}
-	if listingHook != nil {
-		listingHook()
+	if j.listingHook != nil {
+		j.listingHook()
 	}
 	type snap struct {
 		name  string
@@ -299,11 +296,24 @@ func (j *Journal) replicationListingOnce() ([]SegmentDurable, bool, error) {
 		snaps = append(snaps, snap{name: name, limit: d.served()})
 	}
 	j.mu.Unlock()
-	for _, s := range snaps {
-		if _, ok := files[s.name]; !ok {
-			return nil, true, nil
-		}
+	listed := make(map[string]bool, len(names))
+	for _, name := range names {
+		listed[name] = true
 	}
+	kept := snaps[:0]
+	for _, s := range snaps {
+		if _, ok := files[s.name]; ok {
+			kept = append(kept, s)
+			continue
+		}
+		if !listed[s.name] {
+			return nil, true, nil // created since the names were taken
+		}
+		// Known before the opens but no longer on disk, and not marked by
+		// Prune (which marks before it unlinks): removed some other way.
+		// Nothing of it can be served.
+	}
+	snaps = kept
 	sort.Slice(snaps, func(a, b int) bool {
 		as, _ := segmentStamp(snaps[a].name)
 		bs, _ := segmentStamp(snaps[b].name)

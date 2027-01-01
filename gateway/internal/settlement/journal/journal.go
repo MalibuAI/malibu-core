@@ -373,6 +373,9 @@ type Journal struct {
 	// durableCh is closed and replaced whenever a durable offset advances, so
 	// a replication long-poll can wait for new durable bytes. Guarded by mu.
 	durableCh chan struct{}
+	// listingHook, when set (tests only, before any listing), runs between
+	// ReplicationListing's opens and its offsets snapshot.
+	listingHook func()
 
 	metrics metrics
 }
@@ -1252,6 +1255,8 @@ func (j *Journal) pruneSegment(name string, before time.Time, modTimes map[strin
 		delete(j.ix.unlinking, name)
 		if stillOnDisk {
 			j.ix.dirty = true
+		} else {
+			delete(j.durable, name)
 		}
 		j.mu.Unlock()
 	}

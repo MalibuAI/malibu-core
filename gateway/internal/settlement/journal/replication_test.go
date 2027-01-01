@@ -629,10 +629,9 @@ func TestReplication_ListingRacingPruneCoversCarriedRecords(t *testing.T) {
 	var once sync.Once
 	var pruned int
 	var pruneErr error
-	listingHook = func() { once.Do(func() { pruned, pruneErr = j.Prune(time.Now().Add(-6 * time.Hour)) }) }
-	t.Cleanup(func() { listingHook = nil })
+	j.listingHook = func() { once.Do(func() { pruned, pruneErr = j.Prune(time.Now().Add(-6 * time.Hour)) }) }
 	listing, err := j.ReplicationListing()
-	listingHook = nil
+	j.listingHook = nil
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -853,5 +852,159 @@ func TestReplication_CloseFsyncFailureDoesNotAdvance(t *testing.T) {
 	data, end, err := j.ReadDurable(name, 0, 0)
 	if err != nil || end != goodEnd || bytes.Contains(data, []byte("bad-2")) {
 		t.Fatalf("after a failed Close fsync: end %d (want %d), err %v, bad-2 served=%v", end, goodEnd, err, bytes.Contains(data, []byte("bad-2")))
+	}
+}
+
+// A tracked segment removed outside Prune is left out of the listing; the
+// listing does not turn busy for good.
+func TestReplication_ListingSkipsSegmentRemovedOutsidePrune(t *testing.T) {
+	j := testJournal(t, func(o *Options) { o.SegmentMaxBytes = 300 })
+	for _, id := range []string{"g-1", "g-2"} {
+		if err := j.WriteEffect(effect(id)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	_, listing := servedAll(t, j)
+	if len(listing) != 2 {
+		t.Fatalf("listing = %+v, want two segments", listing)
+	}
+	if err := os.Remove(filepath.Join(j.Dir(), listing[0].Name)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		got, err := j.ReplicationListing()
+		if err != nil {
+			t.Fatalf("listing after an outside removal = %v", err)
+		}
+		if len(got) != 1 || got[0].Name != listing[1].Name {
+			t.Fatalf("listing = %+v, want only %s", got, listing[1].Name)
+		}
+	}
+}
+
+// stageLateWriterAfterFailedFsync: ok-1 is durable, bad-A's fsync failed
+// (segment capped, rotation forced), and late-B sits in the OLD segment in a
+// pending batch, as a writer that appended while bad-A's fsync ran. White-box
+// so the interleaving is deterministic.
+func stageLateWriterAfterFailedFsync(t *testing.T, j *Journal, fail *atomic.Bool) *syncBatch {
+	t.Helper()
+	if err := j.WriteEffect(effect("ok-1")); err != nil {
+		t.Fatal(err)
+	}
+	fail.Store(true)
+	if err := j.WriteEffect(effect("bad-A")); !errors.Is(err, errInjectedSync) {
+		t.Fatalf("WriteEffect bad-A = %v", err)
+	}
+	fail.Store(false)
+	late := effect("late-B")
+	late.Kind, late.Effect = KindEffect, EffectSettle
+	j.mu.Lock()
+	j.forceRotate = false // append to the old segment, as during bad-A's fsync
+	j.mu.Unlock()
+	if err := j.appendRecord(late, false, true); err != nil {
+		t.Fatal(err)
+	}
+	j.mu.Lock()
+	pending := &syncBatch{file: j.file, name: j.segmentName, done: make(chan struct{})}
+	j.pendingSync = pending
+	j.forceRotate = true
+	j.mu.Unlock()
+	return pending
+}
+
+func servedIDs(t *testing.T, j *Journal) string {
+	t.Helper()
+	served, listing := servedAll(t, j)
+	var all []string
+	for _, seg := range listing {
+		all = append(all, requestIDs(t, served[seg.Name])...)
+	}
+	return strings.Join(all, ",")
+}
+
+// T-1g. The fsync before a rotation succeeds on a segment a failed fsync
+// capped: the pending writer gets ErrSegmentCapped (not nil), the rotating
+// writer's record lands in the new segment, and late-B is never served.
+func TestReplication_RotationAfterFailedFsyncDoesNotAckPending(t *testing.T) {
+	j := testJournal(t, nil)
+	var fail atomic.Bool
+	j.wrapFile = func(f fileHandle) fileHandle { return failSyncFile{inner: f, fail: &fail} }
+	pending := stageLateWriterAfterFailedFsync(t, j, &fail)
+	if err := j.WriteEffect(effect("ok-C")); err != nil {
+		t.Fatalf("WriteEffect ok-C = %v", err)
+	}
+	<-pending.done
+	if !errors.Is(pending.err, ErrSegmentCapped) {
+		t.Fatalf("pending late-B error = %v, want ErrSegmentCapped", pending.err)
+	}
+	if got := servedIDs(t, j); got != "effect:ok-1,effect:ok-C" {
+		t.Fatalf("served records = %s, want exactly ok-1, ok-C", got)
+	}
+}
+
+// T-1h. Close's fsync succeeds on a segment a failed fsync capped: Close and
+// the pending writer report ErrSegmentCapped, and late-B is never served.
+func TestReplication_CloseAfterFailedFsyncDoesNotAckPending(t *testing.T) {
+	j := testJournal(t, nil)
+	var fail atomic.Bool
+	j.wrapFile = func(f fileHandle) fileHandle { return failSyncFile{inner: f, fail: &fail} }
+	pending := stageLateWriterAfterFailedFsync(t, j, &fail)
+	if err := j.Close(); !errors.Is(err, ErrSegmentCapped) {
+		t.Fatalf("Close = %v, want ErrSegmentCapped", err)
+	}
+	<-pending.done
+	if !errors.Is(pending.err, ErrSegmentCapped) {
+		t.Fatalf("pending late-B error = %v, want ErrSegmentCapped", pending.err)
+	}
+	if got := servedIDs(t, j); got != "effect:ok-1" {
+		t.Fatalf("served records = %s, want only ok-1", got)
+	}
+}
+
+// T-3e. Like T-3c, but no segment is active before Prune: the carry creates
+// a new segment between the listing's opens and its snapshot. The listing
+// must restart and list it, or the carried seal would be listed nowhere once
+// its source is gone.
+func TestReplication_ListingRacingPruneListsNewCarrySegment(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "settlement-journal")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-10 * time.Hour)
+	eff := func(id string) Record { r := effect(id); r.Kind, r.Effect = KindEffect, EffectSettle; return r }
+	seal := func(r Record) Record {
+		return Record{Kind: KindSeal, AccountID: r.AccountID, RequestID: r.RequestID, Effect: r.Effect, Result: SealSettled}
+	}
+	e1, e2, e3 := eff("e1"), eff("e2"), eff("e3")
+	writeSegmentFile(t, dir, 1000, old, e1, e2)
+	b := writeSegmentFile(t, dir, 2000, old, seal(e1), e3, seal(e3))
+	j := testJournal(t, func(o *Options) { o.Dir = dir })
+	if j.activeSegment() != "" {
+		t.Fatal("precondition: no active segment before Prune")
+	}
+	var once sync.Once
+	var pruneErr error
+	j.listingHook = func() { once.Do(func() { _, pruneErr = j.Prune(time.Now().Add(-6 * time.Hour)) }) }
+	listing, err := j.ReplicationListing()
+	j.listingHook = nil
+	if err != nil || pruneErr != nil {
+		t.Fatalf("listing = %v, prune = %v", err, pruneErr)
+	}
+	var sawSeal bool
+	for _, seg := range listing {
+		if seg.Name == b {
+			t.Fatalf("listing includes %s after it was unlinked", b)
+		}
+		data, _, err := j.ReadDurable(seg.Name, 0, seg.Size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range requestIDs(t, data[:seg.Size]) {
+			sawSeal = sawSeal || id == "seal:e1"
+		}
+	}
+	if !sawSeal {
+		t.Fatalf("listing %+v: the seal carried out of %s is in no listed segment", listing, b)
 	}
 }

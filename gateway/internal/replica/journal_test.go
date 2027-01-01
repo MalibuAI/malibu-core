@@ -22,6 +22,10 @@ type fakeJournal struct {
 	segs    map[string][]byte
 	changed chan struct{}
 	reads   int
+	hashes  int
+	// afterRead, when set, runs once right after a ReadDurable, outside the
+	// lock (bytes becoming durable between a read and the wait).
+	afterRead func()
 }
 
 func newFakeJournal() *fakeJournal {
@@ -48,6 +52,13 @@ func (f *fakeJournal) Segments() ([]JournalSegment, error) {
 
 func (f *fakeJournal) ReadDurable(name string, from, max int64) ([]byte, int64, error) {
 	f.mu.Lock()
+	hook := f.afterRead
+	f.afterRead = nil
+	f.mu.Unlock()
+	if hook != nil {
+		defer hook()
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads++
 	b, ok := f.segs[name]
@@ -65,6 +76,7 @@ func (f *fakeJournal) ReadDurable(name string, from, max int64) ([]byte, int64, 
 func (f *fakeJournal) DurablePrefixSHA256(name string, n int64) ([32]byte, int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.hashes++
 	b, ok := f.segs[name]
 	if !ok {
 		return [32]byte{}, 0, ErrJournalNotFound
@@ -308,24 +320,52 @@ func TestJournalRejectsTraversalNames(t *testing.T) {
 		"effects-1-1.jsonl%2F..%2F..%2Fsecret", "gateway.db", ".writable-1", "effects-1-1.json",
 		"effects-1-1.jsonl.bak", "effects-a-1.jsonl", "%2E%2E", "effects-1-1.jsonl%5C..%5Csecret",
 	} {
-		fj.mu.Lock()
-		before := fj.reads
-		fj.mu.Unlock()
-		resp, _ := get(t, c, srv.URL+JournalSegmentsPath+"/"+name)
-		if resp.StatusCode == http.StatusOK {
-			t.Fatalf("GET segment %q = 200", name)
-		}
-		fj.mu.Lock()
-		after := fj.reads
-		fj.mu.Unlock()
-		if after != before {
-			t.Fatalf("GET segment %q reached the journal source", name)
+		for _, q := range []string{"", "?from=0", "?verify_to=0"} {
+			fj.mu.Lock()
+			before := fj.reads + fj.hashes
+			fj.mu.Unlock()
+			resp, _ := get(t, c, srv.URL+JournalSegmentsPath+"/"+name+q)
+			if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("GET segment %q%s = %d, want 400 or 404", name, q, resp.StatusCode)
+			}
+			fj.mu.Lock()
+			after := fj.reads + fj.hashes
+			fj.mu.Unlock()
+			if after != before {
+				t.Fatalf("GET segment %q%s reached the journal source", name, q)
+			}
 		}
 	}
-	// A raw "../" path is cleaned by the mux into another route, never
-	// into a segment read.
+	// A raw "../" path is cleaned by the mux (a redirect, never followed by
+	// the peer client) and never reaches the source.
+	fj.mu.Lock()
+	before := fj.reads + fj.hashes
+	fj.mu.Unlock()
 	resp, _ := get(t, c, srv.URL+JournalSegmentsPath+"/../../databases/x")
-	if resp.StatusCode == http.StatusOK && resp.Header.Get(JournalSHA256Header) != "" {
-		t.Fatal("a ../ path was served as a journal chunk")
+	if resp.StatusCode == http.StatusOK || resp.Header.Get(JournalSHA256Header) != "" {
+		t.Fatalf("a ../ path answered %d with journal headers", resp.StatusCode)
+	}
+	fj.mu.Lock()
+	after := fj.reads + fj.hashes
+	fj.mu.Unlock()
+	if after != before {
+		t.Fatal("a ../ path reached the journal source")
+	}
+}
+
+// T-5. Bytes that become durable right after the handler's read (before it
+// starts waiting) still wake the long-poll at once: the handler takes the
+// change channel before reading.
+func TestJournalLongPollNoMissedWakeup(t *testing.T) {
+	fj := newFakeJournal()
+	fj.appendDurable(testSeg, []byte("a\n"))
+	srv, c := journalTestServer(t, HandlerOptions{Journal: fj})
+	fj.mu.Lock()
+	fj.afterRead = func() { fj.appendDurable(testSeg, []byte("raced\n")) }
+	fj.mu.Unlock()
+	began := time.Now()
+	resp, body := get(t, c, fmt.Sprintf("%s%s/%s?from=2&wait=1000", srv.URL, JournalSegmentsPath, testSeg))
+	if el := time.Since(began); resp.StatusCode != 200 || string(body) != "raced\n" || el > 500*time.Millisecond {
+		t.Fatalf("long-poll = %d %q after %v; want \"raced\\n\" at once (a missed wakeup waits the full second)", resp.StatusCode, body, el)
 	}
 }

@@ -14,9 +14,16 @@ package journal
 //     makes the next append start a new segment. The bytes the failed Sync()
 //     should have covered include an effect whose WriteEffect returned an
 //     error (its caller treats it as not journaled), so they must never reach
-//     a peer, even if a later Sync() of the same file succeeds.
+//     a peer, even if a later Sync() of the same file succeeds. Such a later
+//     success proves nothing for bytes written before it either: writers
+//     whose batch it covered past the cap get ErrSegmentCapped instead of
+//     nil, and so does a Prune carry (which then keeps its source segment).
 //   - A torn write the journal could not cut off caps the segment where that
-//     write began.
+//     write began (defense in depth: the newline rule below already stops a
+//     half line, and the forced rotation stops later appends to it).
+//   - Caps live in memory for the life of the process. A restarted journal
+//     serves every segment it finds up to its last newline, exactly what its
+//     own recovery scan reads from the same files.
 //   - The served end is min(durable offset, cap), moved back to just after
 //     the last '\n' at or below it, so a torn tail is never served.
 //
@@ -77,6 +84,10 @@ type durableSeg struct {
 	// limit is where a failed Sync() or an uncut torn write capped the
 	// segment; -1 when it is not capped.
 	limit int64
+	// syncFailed: a Sync() of this segment failed. A later Sync() of the
+	// same file that succeeds proves nothing about bytes written before it
+	// (the kernel may have dropped them with the failed writeback).
+	syncFailed bool
 }
 
 func (d *durableSeg) served() int64 {
@@ -92,6 +103,12 @@ func (j *Journal) initDurable(files []segmentFile) {
 	j.durable = make(map[string]*durableSeg, len(files))
 	j.durableCh = make(chan struct{})
 	for _, f := range files {
+		if !ValidSegmentName(f.name) {
+			// Never served: a peer could not ask for it by name.
+			slog.Warn("gateway settlement journal segment has a name outside the segment pattern; not served to the peer",
+				"segment", f.name)
+			continue
+		}
 		d := &durableSeg{limit: -1}
 		end, err := lastNewlineEndAt(filepath.Join(j.dir, f.name), f.size)
 		if err != nil {
@@ -123,18 +140,27 @@ func (j *Journal) trackSegmentLocked(name string, reopened bool) {
 	j.durable[name] = d
 }
 
+// ErrSegmentCapped: the fsync covering a record succeeded, but an earlier
+// fsync of the same segment failed first. That success does not prove the
+// record is on disk, so its writer is told it was not journaled.
+var ErrSegmentCapped = errors.New("settlement journal: an earlier fsync of this segment failed; record not durable")
+
 // syncDoneLocked applies the result of a Sync() of the named segment that
 // started once its first covered bytes were in the file. covered < 0 means
-// the covered length is unknown (nothing advances). Caller holds j.mu.
-func (j *Journal) syncDoneLocked(name string, covered int64, err error) {
+// the covered length is unknown (nothing advances). For a Sync() that
+// succeeded it returns ErrSegmentCapped when it covered bytes past the cap an
+// earlier failed Sync() left: the waiters of that batch must get an error,
+// exactly as their bytes are never served. Caller holds j.mu.
+func (j *Journal) syncDoneLocked(name string, covered int64, err error) error {
 	if j.durable == nil || name == "" {
-		return
+		return nil
 	}
 	d := j.durable[name]
 	if d == nil {
-		return
+		return nil
 	}
 	if err != nil {
+		d.syncFailed = true
 		// What this Sync() should have made durable may be lost, and it
 		// includes records whose writers got an error: cap the segment
 		// where the last good Sync() ended, and put later records in a new
@@ -143,13 +169,17 @@ func (j *Journal) syncDoneLocked(name string, covered int64, err error) {
 		if name == j.segmentName && j.file != nil {
 			j.forceRotate = true
 		}
-		return
+		return nil
 	}
 	if covered > d.end {
 		d.end = covered
 		close(j.durableCh)
 		j.durableCh = make(chan struct{})
 	}
+	if d.syncFailed && d.limit >= 0 && covered > d.limit {
+		return fmt.Errorf("%w (segment %s)", ErrSegmentCapped, name)
+	}
+	return nil
 }
 
 // capDurableLocked caps the named segment's served end at off. Caller holds
@@ -198,10 +228,64 @@ func (j *Journal) DurableChanged() <-chan struct{} {
 }
 
 // ReplicationListing lists the segments a peer may copy, oldest first, with
-// their served ends. The set is taken under j.mu and leaves out segments
-// Prune is unlinking, so a listing without a pruned segment was taken after
-// the records Prune carried out of it were durable in a listed segment.
+// their served ends, leaving out segments Prune is unlinking.
+//
+// Prune carries a segment's records forward, fsyncs them, marks the segment
+// unlinking (under j.mu) and only then unlinks it. So the listing opens the
+// files FIRST and takes the offsets under j.mu AFTER: a segment missing from
+// that snapshot was marked after its carried records were durable, and the
+// snapshot's served end of the segment holding them already covers them. A
+// segment still in the snapshot is read through the descriptor opened
+// before, which stays readable if it is unlinked meanwhile. A segment that
+// appears in the snapshot without an open descriptor (a rotation in between)
+// restarts the listing.
 func (j *Journal) ReplicationListing() ([]SegmentDurable, error) {
+	for attempt := 0; attempt < listingAttempts; attempt++ {
+		out, retry, err := j.replicationListingOnce()
+		if err != nil || !retry {
+			return out, err
+		}
+	}
+	return nil, fmt.Errorf("%w: the journal kept changing during the listing", ErrListingBusy)
+}
+
+// listingAttempts bounds ReplicationListing's restarts.
+const listingAttempts = 5
+
+// ErrListingBusy: segments kept appearing while the listing was taken; retry.
+var ErrListingBusy = errors.New("settlement journal: listing busy")
+
+// listingHook, when set (tests), runs between opening the segments and
+// taking the offsets.
+var listingHook func()
+
+func (j *Journal) replicationListingOnce() ([]SegmentDurable, bool, error) {
+	type opened struct{ f *os.File }
+	j.mu.Lock()
+	names := make([]string, 0, len(j.durable))
+	for name := range j.durable {
+		names = append(names, name)
+	}
+	j.mu.Unlock()
+	files := make(map[string]opened, len(names))
+	defer func() {
+		for _, o := range files {
+			_ = o.f.Close()
+		}
+	}()
+	for _, name := range names {
+		f, _, err := j.openSegmentRead(name)
+		if errors.Is(err, ErrSegmentNotServed) {
+			continue // gone: decided by the snapshot below
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		files[name] = opened{f: f}
+	}
+	if listingHook != nil {
+		listingHook()
+	}
 	type snap struct {
 		name  string
 		limit int64
@@ -215,6 +299,11 @@ func (j *Journal) ReplicationListing() ([]SegmentDurable, error) {
 		snaps = append(snaps, snap{name: name, limit: d.served()})
 	}
 	j.mu.Unlock()
+	for _, s := range snaps {
+		if _, ok := files[s.name]; !ok {
+			return nil, true, nil
+		}
+	}
 	sort.Slice(snaps, func(a, b int) bool {
 		as, _ := segmentStamp(snaps[a].name)
 		bs, _ := segmentStamp(snaps[b].name)
@@ -222,21 +311,20 @@ func (j *Journal) ReplicationListing() ([]SegmentDurable, error) {
 	})
 	out := make([]SegmentDurable, 0, len(snaps))
 	for _, s := range snaps {
-		f, info, err := j.openSegmentRead(s.name)
-		if errors.Is(err, ErrSegmentNotServed) {
-			continue // pruned since the snapshot
-		}
+		o := files[s.name]
+		// Stat again: the file may have grown since it was opened, and the
+		// snapshot's limit can cover bytes appended since.
+		info, err := o.f.Stat()
 		if err != nil {
-			return nil, err
+			return nil, false, fmt.Errorf("settlement journal: stat segment %s: %w", s.name, err)
 		}
-		end, err := servedEnd(f, info.Size(), s.limit)
-		_ = f.Close()
+		end, err := servedEnd(o.f, info.Size(), s.limit)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		out = append(out, SegmentDurable{Name: s.name, Size: end, ModTime: info.ModTime()})
 	}
-	return out, nil
+	return out, false, nil
 }
 
 // ReadDurable returns up to max bytes of the named segment from offset from,

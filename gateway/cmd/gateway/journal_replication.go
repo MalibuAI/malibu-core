@@ -15,7 +15,8 @@ import (
 const envJournalReplication = "MACPROVIDER_GATEWAY_JOURNAL_REPLICATION"
 
 // parseJournalReplication reads envJournalReplication. Empty is off; any value
-// but off or on is refused at startup.
+// but off or on is refused at startup. on without a replication role is
+// refused by resolveReplicationOptions.
 func parseJournalReplication(raw string) (bool, error) {
 	switch strings.TrimSpace(raw) {
 	case "", "off":
@@ -43,7 +44,7 @@ type journalReplicationSource struct{ j *journal.Journal }
 func (s journalReplicationSource) Segments() ([]replica.JournalSegment, error) {
 	segs, err := s.j.ReplicationListing()
 	if err != nil {
-		return nil, err
+		return nil, mapJournalReplicationErr(err)
 	}
 	out := make([]replica.JournalSegment, 0, len(segs))
 	for _, seg := range segs {
@@ -74,6 +75,8 @@ func mapJournalReplicationErr(err error) error {
 		return fmt.Errorf("%w: %w", replica.ErrJournalNotFound, err)
 	case errors.Is(err, journal.ErrOffsetRange):
 		return fmt.Errorf("%w: %w", replica.ErrJournalRange, err)
+	case errors.Is(err, journal.ErrListingBusy):
+		return fmt.Errorf("%w: %w", replica.ErrJournalBusy, err)
 	}
 	return err
 }

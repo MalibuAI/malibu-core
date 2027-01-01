@@ -35,6 +35,10 @@ const (
 	JournalVerifyToHeader = "X-Journal-Verify-To"
 )
 
+// JournalSegmentGone is the StatusHeader value of a 404 for a segment the
+// journal does not serve (absent, or being pruned).
+const JournalSegmentGone = "segment-gone"
+
 // Journal serving limits.
 const (
 	// JournalMaxChunk bounds one chunk.
@@ -48,6 +52,7 @@ var (
 	ErrJournalName     = errors.New("replica: invalid journal segment name")         // 400
 	ErrJournalNotFound = errors.New("replica: journal segment not served")           // 404
 	ErrJournalRange    = errors.New("replica: offset past the journal's served end") // 416
+	ErrJournalBusy     = errors.New("replica: journal busy, retry")                  // 503
 )
 
 // JournalSegment is one entry of the segment listing.
@@ -93,7 +98,13 @@ func journalError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrJournalName):
 		http.Error(w, ErrJournalName.Error(), http.StatusBadRequest)
 	case errors.Is(err, ErrJournalNotFound):
+		// Tells a missing segment apart from a primary without the routes
+		// (plain 404). A follower deletes only from a listing, never on this.
+		w.Header().Set(StatusHeader, JournalSegmentGone)
 		http.Error(w, ErrJournalNotFound.Error(), http.StatusNotFound)
+	case errors.Is(err, ErrJournalBusy):
+		w.Header().Set(StatusHeader, "busy")
+		http.Error(w, ErrJournalBusy.Error(), http.StatusServiceUnavailable)
 	case errors.Is(err, ErrJournalRange):
 		http.Error(w, ErrJournalRange.Error(), http.StatusRequestedRangeNotSatisfiable)
 	default:

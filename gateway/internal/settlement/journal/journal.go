@@ -562,7 +562,10 @@ func (j *Journal) waitForSyncBatch(batch *syncBatch) error {
 			}
 
 			j.mu.Lock()
-			j.syncDoneLocked(lead.name, covered, err)
+			if cerr := j.syncDoneLocked(lead.name, covered, err); err == nil && cerr != nil {
+				j.metrics.incWriteFailures()
+				err = cerr
+			}
 			lead.err = err
 			close(lead.done)
 			j.syncInFlight = false
@@ -685,7 +688,7 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 		pending := j.pendingSync
 		j.pendingSync = nil
 		err := j.file.Sync()
-		j.syncDoneLocked(j.segmentName, j.segmentBytes, err)
+		cerr := j.syncDoneLocked(j.segmentName, j.segmentBytes, err)
 		if err != nil {
 			wrapped := fmt.Errorf("settlement journal: fsync segment %s: %w", j.segmentName, err)
 			if pending != nil {
@@ -696,6 +699,10 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 			return wrapped
 		}
 		if pending != nil {
+			// After an earlier failed fsync of this segment, a success
+			// proves nothing for the pending writers; the rotation itself
+			// goes on, into a new segment.
+			pending.err = cerr
 			close(pending.done)
 			j.syncCond.Broadcast()
 		}
@@ -845,7 +852,9 @@ func (j *Journal) Close() error {
 	if pending := j.pendingSync; pending != nil {
 		j.pendingSync = nil
 		err := j.file.Sync()
-		j.syncDoneLocked(j.segmentName, j.segmentBytes, err)
+		if cerr := j.syncDoneLocked(j.segmentName, j.segmentBytes, err); err == nil && cerr != nil {
+			err = cerr
+		}
 		if err != nil {
 			j.metrics.incWriteFailures()
 			syncErr = fmt.Errorf("settlement journal: fsync record: %w", err)

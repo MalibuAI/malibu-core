@@ -40,9 +40,15 @@ func TestJournalReplicationEnv(t *testing.T) {
 			t.Errorf("%s=%q accepted", envJournalReplication, bad)
 		}
 	}
-	// Without replication the variable must not be set at all.
+	// Without replication, on is refused; the default value is harmless.
 	if _, err := resolveReplicationOptions(envOf(map[string]string{envJournalReplication: "on"})); err == nil {
 		t.Error("journal replication accepted without a replication role")
+	}
+	if o, err := resolveReplicationOptions(envOf(map[string]string{envJournalReplication: "off"})); err != nil || o.JournalReplication {
+		t.Errorf("explicit off without a replication role = %v, %v", o.JournalReplication, err)
+	}
+	if _, err := resolveReplicationOptions(envOf(map[string]string{envJournalReplication: "bogus"})); err == nil {
+		t.Error("an invalid value was accepted without a replication role")
 	}
 	standby := map[string]string{envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "https://peer.example:9444"}
 	if o, err := resolveReplicationOptions(envOf(withEnv(standby, "on"))); err != nil || !o.JournalReplication {
@@ -146,6 +152,19 @@ func TestJournalReplicationServesExactFileBytes(t *testing.T) {
 	} {
 		if resp, _ := fetch(path); resp.StatusCode != want {
 			t.Errorf("GET %s = %d, want %d", path, resp.StatusCode, want)
+		}
+	}
+	// Every name shape the journal writes passes the handler's check and
+	// reaches the journal (404 segment-gone, not 400): the two name checks
+	// must not drift apart.
+	for _, name := range []string{"effects-1798800000000-4242.jsonl", "effects-1798800000000-4242-r7.jsonl",
+		"effects-1798800000000-4242-adopt.jsonl", "effects-1798800000000-4242-r100-adopt.jsonl"} {
+		if !journal.ValidSegmentName(name) {
+			t.Fatalf("journal.ValidSegmentName(%q) = false", name)
+		}
+		resp, _ := fetch(replica.JournalSegmentsPath + "/" + name)
+		if resp.StatusCode != http.StatusNotFound || resp.Header.Get(replica.StatusHeader) != replica.JournalSegmentGone {
+			t.Errorf("GET segment %q = %d (%s), want 404 %s from the journal", name, resp.StatusCode, resp.Header.Get(replica.StatusHeader), replica.JournalSegmentGone)
 		}
 	}
 }

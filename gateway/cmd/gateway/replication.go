@@ -353,11 +353,13 @@ func resolveReplicationOptions(getenv func(string) string) (replicationOptions, 
 			envPeerListen, envPeerURL, envPeerKeySeed, envPeerKeySeedPrevious,
 			envPeerKeySeedFile, envPeerKeySeedPreviousFile, envReplicationInterval,
 			envStandbyListen, envCaddyDataDir, envRetireDatabases, envRemoveRetired,
-			envJournalReplication,
 		} {
 			if get(k) != "" {
 				return replicationOptions{}, fmt.Errorf("%s is set but %s is not", k, envReplicationRole)
 			}
+		}
+		if o.JournalReplication {
+			return replicationOptions{}, fmt.Errorf("%s=on needs %s", envJournalReplication, envReplicationRole)
 		}
 		return o, nil
 	case rolePrimary, roleStandby:

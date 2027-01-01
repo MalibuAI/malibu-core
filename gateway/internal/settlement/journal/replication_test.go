@@ -231,9 +231,10 @@ func TestReplication_ServedEndWaitsForFsync(t *testing.T) {
 	}
 }
 
-// T-2. A short write the journal cannot cut off is never served: the segment
-// is capped where the torn write began and no partial line is ever returned,
-// although the forced rotation fsyncs the torn bytes.
+// T-2. A short write the journal cannot cut off is never served: the served
+// end stays where the torn write began and no partial line is ever returned,
+// although the forced rotation fsyncs the torn bytes. (The newline rule alone
+// already guarantees this; the cap is defense in depth.)
 func TestReplication_TornWriteIsNeverServed(t *testing.T) {
 	j := testJournal(t, nil)
 	var fail, torn atomic.Bool
@@ -531,5 +532,326 @@ func TestReplication_ConcurrentReadersSeeOnlyCompleteRecords(t *testing.T) {
 	}
 	if count != 4*60 {
 		t.Fatalf("served %d records, want %d", count, 4*60)
+	}
+}
+
+// T-1c. Group commit with two writers: A's fsync is in flight while B
+// appends; A's fsync succeeds, B's batch fsync fails. The served end is
+// exactly the end of A's record: B's bytes, appended during A's fsync, are
+// not covered by it (an implementation that measures the covered length
+// after Sync() returns serves b-2), and B's WriteEffect failed.
+func TestReplication_ConcurrentBatchFailureIsNeverServed(t *testing.T) {
+	j := testJournal(t, nil)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseSync := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseSync)
+	j.wrapFile = func(f fileHandle) fileHandle {
+		return &gatedSyncFile{inner: f, onSync: func(call int32) error {
+			switch call {
+			case 1:
+				close(entered)
+				<-release
+				return f.Sync()
+			case 2:
+				return errInjectedSync
+			}
+			return f.Sync()
+		}}
+	}
+	aDone := make(chan error, 1)
+	go func() { aDone <- j.WriteEffect(effect("a-1")) }()
+	<-entered
+	j.mu.Lock()
+	aEnd := j.segmentBytes
+	j.mu.Unlock()
+
+	bDone := make(chan error, 1)
+	go func() { bDone <- j.WriteEffect(effect("b-2")) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		j.mu.Lock()
+		appended := j.segmentBytes > aEnd
+		j.mu.Unlock()
+		if appended {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("b-2 was not appended while a-1's fsync was in flight")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	releaseSync()
+	if err := <-aDone; err != nil {
+		t.Fatalf("WriteEffect a-1 = %v, want nil", err)
+	}
+	if err := <-bDone; !errors.Is(err, errInjectedSync) {
+		t.Fatalf("WriteEffect b-2 = %v, want the injected fsync error", err)
+	}
+	served, listing := servedAll(t, j)
+	if len(listing) != 1 || listing[0].Size != aEnd {
+		t.Fatalf("listing = %+v, want one segment served exactly to the end of a-1 (%d)", listing, aEnd)
+	}
+	if got := strings.Join(requestIDs(t, served[listing[0].Name]), ","); got != "effect:a-1" {
+		t.Fatalf("served records = %q, want only a-1", got)
+	}
+	if !bytes.Contains(fileBytes(t, j, listing[0].Name), []byte(`"b-2"`)) {
+		t.Fatal("precondition: b-2 must be in the file")
+	}
+}
+
+// T-3c. Prune runs between the listing's opens and its offsets snapshot: a
+// listing that leaves out the pruned segment must cover the records Prune
+// carried out of it (a listing that took the offsets before opening the
+// files would list the active segment at its pre-carry size).
+func TestReplication_ListingRacingPruneCoversCarriedRecords(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "settlement-journal")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-10 * time.Hour)
+	eff := func(id string) Record { r := effect(id); r.Kind, r.Effect = KindEffect, EffectSettle; return r }
+	seal := func(r Record) Record {
+		return Record{Kind: KindSeal, AccountID: r.AccountID, RequestID: r.RequestID, Effect: r.Effect, Result: SealSettled}
+	}
+	e1, e2, e3 := eff("e1"), eff("e2"), eff("e3")
+	writeSegmentFile(t, dir, 1000, old, e1, e2)
+	b := writeSegmentFile(t, dir, 2000, old, seal(e1), e3, seal(e3))
+	j := testJournal(t, func(o *Options) { o.Dir = dir })
+	// An active segment exists before Prune, so the carry lands in a segment
+	// the listing already opened.
+	if err := j.WriteEffect(effect("live")); err != nil {
+		t.Fatal(err)
+	}
+	active := j.activeSegment()
+
+	var once sync.Once
+	var pruned int
+	var pruneErr error
+	listingHook = func() { once.Do(func() { pruned, pruneErr = j.Prune(time.Now().Add(-6 * time.Hour)) }) }
+	t.Cleanup(func() { listingHook = nil })
+	listing, err := j.ReplicationListing()
+	listingHook = nil
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pruneErr != nil || pruned != 1 {
+		t.Fatalf("Prune inside the listing = %d, %v; want 1", pruned, pruneErr)
+	}
+	var activeSize int64 = -1
+	for _, seg := range listing {
+		if seg.Name == b {
+			t.Fatalf("listing includes %s taken after it was unlinked", b)
+		}
+		if seg.Name == active {
+			activeSize = seg.Size
+		}
+	}
+	if activeSize < 0 {
+		t.Fatalf("listing %+v lacks the active segment", listing)
+	}
+	data, _, err := j.ReadDurable(active, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(requestIDs(t, data[:activeSize]), ","); got != "effect:live,seal:e1" {
+		t.Fatalf("active segment within the listed size = %q, want the live effect and the carried seal of e1", got)
+	}
+}
+
+// gateSecondSync makes Sync call 2 block until release and then fail; other
+// calls sync for real.
+func gateSecondSync(entered, release chan struct{}) func(fileHandle) fileHandle {
+	return func(f fileHandle) fileHandle {
+		return &gatedSyncFile{inner: f, onSync: func(call int32) error {
+			if call == 2 {
+				close(entered)
+				<-release
+				return errInjectedSync
+			}
+			return f.Sync()
+		}}
+	}
+}
+
+func waitPendingBatch(t *testing.T, j *Journal) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		j.mu.Lock()
+		p := j.pendingSync != nil
+		j.mu.Unlock()
+		if p {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no writer joined the pending batch")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// T-1d. Batch A's fsync fails while B appends to the same segment; B's own
+// fsync then "succeeds". That success proves nothing about B's bytes, which
+// lie past the cap A's failure left: B's WriteEffect must fail, exactly as B
+// is never served. (Acking B while never serving it would lose an acked
+// effect on failover.)
+func TestReplication_SuccessAfterFailedFsyncIsNotAcked(t *testing.T) {
+	j := testJournal(t, nil)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	j.wrapFile = gateSecondSync(entered, release)
+	if err := j.WriteEffect(effect("ok-0")); err != nil {
+		t.Fatal(err)
+	}
+	aErr := make(chan error, 1)
+	go func() { aErr <- j.WriteEffect(effect("bad-A")) }()
+	<-entered
+	bErr := make(chan error, 1)
+	go func() { bErr <- j.WriteEffect(effect("late-B")) }()
+	waitPendingBatch(t, j)
+	once.Do(func() { close(release) })
+	if err := <-aErr; !errors.Is(err, errInjectedSync) {
+		t.Fatalf("WriteEffect bad-A = %v, want the injected fsync error", err)
+	}
+	if err := <-bErr; !errors.Is(err, ErrSegmentCapped) {
+		t.Fatalf("WriteEffect late-B = %v, want ErrSegmentCapped: its fsync followed a failed one on the same segment", err)
+	}
+	if err := j.WriteEffect(effect("ok-C")); err != nil {
+		t.Fatal(err)
+	}
+	served, listing := servedAll(t, j)
+	var all []string
+	for _, seg := range listing {
+		all = append(all, requestIDs(t, served[seg.Name])...)
+	}
+	if strings.Join(all, ",") != "effect:ok-0,effect:ok-C" {
+		t.Fatalf("served records = %v, want exactly [ok-0 ok-C]", all)
+	}
+}
+
+// T-3d. Prune carries a seal into the active segment while another batch's
+// fsync is failing on it. The carry's own fsync "succeeds" afterwards, but
+// the seal is past the cap: Prune must keep the source segment, so the
+// listing never drops it while the carried seal is unserved.
+func TestReplication_PruneCarryPastCapKeepsSource(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "settlement-journal")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-10 * time.Hour)
+	eff := func(id string) Record { r := effect(id); r.Kind, r.Effect = KindEffect, EffectSettle; return r }
+	seal := func(r Record) Record {
+		return Record{Kind: KindSeal, AccountID: r.AccountID, RequestID: r.RequestID, Effect: r.Effect, Result: SealSettled}
+	}
+	e1, e2 := eff("e1"), eff("e2")
+	writeSegmentFile(t, dir, 1000, old, e1, e2)
+	b := writeSegmentFile(t, dir, 2000, old, seal(e1))
+	j := testJournal(t, func(o *Options) { o.Dir = dir })
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+	j.wrapFile = gateSecondSync(entered, release)
+	if err := j.WriteEffect(effect("ok-0")); err != nil {
+		t.Fatal(err)
+	}
+	aErr := make(chan error, 1)
+	go func() { aErr <- j.WriteEffect(effect("bad-A")) }()
+	<-entered
+	pErr := make(chan error, 1)
+	go func() { _, err := j.Prune(time.Now().Add(-6 * time.Hour)); pErr <- err }()
+	waitPendingBatch(t, j)
+	once.Do(func() { close(release) })
+	<-aErr
+	if err := <-pErr; !errors.Is(err, ErrSegmentCapped) {
+		t.Fatalf("Prune = %v, want ErrSegmentCapped from the carry's fsync", err)
+	}
+	served, listing := servedAll(t, j)
+	var sawB bool
+	var all []string
+	for _, seg := range listing {
+		sawB = sawB || seg.Name == b
+		all = append(all, requestIDs(t, served[seg.Name])...)
+	}
+	if !sawB {
+		t.Fatalf("listing %+v dropped %s while its carried seal is unserved (served %v)", listing, b, all)
+	}
+	if _, err := os.Stat(filepath.Join(dir, b)); err != nil {
+		t.Fatalf("source segment %s removed: %v", b, err)
+	}
+}
+
+// T-1e. The fsync before a rotation fails while a writer waits in the
+// pending batch: that writer gets the error, and its record is never served,
+// even after the retried rotation fsyncs the file successfully.
+func TestReplication_RotationFsyncFailureCaps(t *testing.T) {
+	j := testJournal(t, nil)
+	var fail atomic.Bool
+	j.wrapFile = func(f fileHandle) fileHandle { return failSyncFile{inner: f, fail: &fail} }
+	if err := j.WriteEffect(effect("ok-1")); err != nil {
+		t.Fatal(err)
+	}
+	// Stage a writer in the pending batch (white-box: deterministic).
+	bad := effect("bad-2")
+	bad.Kind, bad.Effect = KindEffect, EffectSettle
+	if err := j.appendRecord(bad, false, true); err != nil {
+		t.Fatal(err)
+	}
+	j.mu.Lock()
+	pending := &syncBatch{file: j.file, name: j.segmentName, done: make(chan struct{})}
+	j.pendingSync = pending
+	j.forceRotate = true
+	j.mu.Unlock()
+	fail.Store(true)
+	if err := j.WriteEffect(effect("x-3")); err == nil {
+		t.Fatal("precondition: the rotation fsync must fail")
+	}
+	<-pending.done
+	if !errors.Is(pending.err, errInjectedSync) {
+		t.Fatalf("pending writer error = %v, want the injected fsync error", pending.err)
+	}
+	fail.Store(false)
+	if err := j.WriteEffect(effect("ok-4")); err != nil {
+		t.Fatal(err)
+	}
+	served, listing := servedAll(t, j)
+	var all []string
+	for _, seg := range listing {
+		all = append(all, requestIDs(t, served[seg.Name])...)
+	}
+	if strings.Join(all, ",") != "effect:ok-1,effect:ok-4" {
+		t.Fatalf("served records = %v, want exactly [ok-1 ok-4]", all)
+	}
+}
+
+// T-1f. Close's fsync of a pending batch fails: nothing past the last good
+// fsync is served afterwards.
+func TestReplication_CloseFsyncFailureDoesNotAdvance(t *testing.T) {
+	j := testJournal(t, nil)
+	var fail atomic.Bool
+	j.wrapFile = func(f fileHandle) fileHandle { return failSyncFile{inner: f, fail: &fail} }
+	if err := j.WriteEffect(effect("ok-1")); err != nil {
+		t.Fatal(err)
+	}
+	_, listing := servedAll(t, j)
+	name, goodEnd := listing[0].Name, listing[0].Size
+	bad := effect("bad-2")
+	bad.Kind, bad.Effect = KindEffect, EffectSettle
+	if err := j.appendRecord(bad, false, true); err != nil {
+		t.Fatal(err)
+	}
+	j.mu.Lock()
+	pending := &syncBatch{file: j.file, name: j.segmentName, done: make(chan struct{})}
+	j.pendingSync = pending
+	j.mu.Unlock()
+	fail.Store(true)
+	if err := j.Close(); !errors.Is(err, errInjectedSync) {
+		t.Fatalf("Close = %v, want the injected fsync error", err)
+	}
+	data, end, err := j.ReadDurable(name, 0, 0)
+	if err != nil || end != goodEnd || bytes.Contains(data, []byte("bad-2")) {
+		t.Fatalf("after a failed Close fsync: end %d (want %d), err %v, bad-2 served=%v", end, goodEnd, err, bytes.Contains(data, []byte("bad-2")))
 	}
 }

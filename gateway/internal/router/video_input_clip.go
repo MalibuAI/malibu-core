@@ -296,8 +296,14 @@ func probeInputClip(chunks [][]byte) (videoprobe.Info, *imageRequestError) {
 		return videoprobe.Info{}, badImageRequest("fragmented MP4 is not supported; re-export input_video as a standard MP4")
 	case errors.Is(err, videoprobe.ErrUnsupportedTiming):
 		return videoprobe.Info{}, badImageRequest("input_video has an edit list the gateway cannot measure; re-export the clip without edits")
+	case errors.Is(err, videoprobe.ErrMetadataBoxName):
+		return videoprobe.Info{}, badImageRequest("input_video's metadata (a title, tag or track name) contains an MP4 box name the gateway cannot tell from a hidden box; remove the metadata or re-export the clip")
 	case errors.Is(err, videoprobe.ErrUnsupportedStructure):
 		return videoprobe.Info{}, badImageRequest("input_video has MP4 boxes outside the standard layout (an extra or hidden track, fragment or compressed header); re-export the clip as a standard MP4")
+	case errors.Is(err, videoprobe.ErrPreRoll):
+		return videoprobe.Info{}, badImageRequest("input_video hides more than 10 s of media before its edit; trim it by re-encoding, or use a clip with less hidden lead-in")
+	case errors.Is(err, videoprobe.ErrUnsupportedCodec):
+		return videoprobe.Info{}, badImageRequest("input_video has a track the gateway cannot measure; use H.264, HEVC, AV1, VP9 or ProRes video with AAC or PCM audio (or no audio)")
 	case errors.Is(err, videoprobe.ErrDurationMismatch):
 		return videoprobe.Info{}, badImageRequest("input_video's media runs longer than the duration it states; re-export the clip")
 	case errors.Is(err, videoprobe.ErrUnknownContainer):

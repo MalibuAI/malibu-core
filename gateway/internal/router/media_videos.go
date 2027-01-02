@@ -719,11 +719,9 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 		// for it: refund. A refused create counts toward the account's
 		// refusal budget, like a refused admit.
 		s.countMediaRefusal(validation.AccountID)
-		// An upstream 4xx refused the buyer's clip or request; a 5xx,
-		// timeout (408) or upstream rate limit (429) is not the buyer's
-		// doing.
-		clipCool = upErr.status < http.StatusInternalServerError &&
-			upErr.status != http.StatusRequestTimeout && upErr.status != http.StatusTooManyRequests
+		// An upstream 400 refused the buyer's clip or request; a 5xx or
+		// an upstream rate limit (429) is not the buyer's doing.
+		clipCool = upErr.status < http.StatusInternalServerError && upErr.status != http.StatusTooManyRequests
 		s.decideVideoClose(ctx, vs, &job, "failed", upErr.code)
 		writeError(w, upErr.status, upErr.typ, upErr.code, upErr.msg)
 		return

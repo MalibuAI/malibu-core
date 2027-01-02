@@ -41,15 +41,23 @@ func testClipMP4(ms uint32, pad int) []byte { return testClipMP4Samples(ms, ms, 
 // testClipMP4Samples states ms in its headers over samples lasting
 // sampleMs.
 func testClipMP4Samples(ms, sampleMs uint32, pad int) []byte {
-	full := func(typ string, body ...[]byte) []byte {
-		return clipBox(typ, append([][]byte{{0, 0, 0, 0}}, body...)...)
-	}
+	return testClipMP4Track(ms, sampleMs, pad, clipBox("avc1", make([]byte, 78)))
+}
+
+func clipFull(typ string, body ...[]byte) []byte {
+	return clipBox(typ, append([][]byte{{0, 0, 0, 0}}, body...)...)
+}
+
+// testClipMP4Track is testClipMP4Samples with the given sample entry,
+// and extra trak children (an edts, a udta) before mdia.
+func testClipMP4Track(ms, sampleMs uint32, pad int, entry []byte, trakExtra ...[]byte) []byte {
+	full := clipFull
 	mvhd := full("mvhd", clipU32(0), clipU32(0), clipU32(1000), clipU32(ms), make([]byte, 80))
 	tkhd := full("tkhd", clipU32(0), clipU32(0), clipU32(1), clipU32(0), clipU32(ms), make([]byte, 60))
 	mdhd := full("mdhd", clipU32(0), clipU32(0), clipU32(1000), clipU32(ms), make([]byte, 4))
-	stbl := clipBox("stbl", full("stts", clipU32(1), clipU32(1), clipU32(sampleMs)), full("stsz", clipU32(0), clipU32(1)),
+	stbl := clipBox("stbl", full("stsd", clipU32(1), entry), full("stts", clipU32(1), clipU32(1), clipU32(sampleMs)), full("stsz", clipU32(0), clipU32(1)),
 		full("stsc", clipU32(1), clipU32(1), clipU32(1), clipU32(1)), full("stco", clipU32(1), clipU32(0)))
-	trak := clipBox("trak", tkhd, clipBox("mdia", mdhd, clipBox("minf", stbl)))
+	trak := clipBox("trak", append(append([][]byte{tkhd}, trakExtra...), clipBox("mdia", mdhd, clipBox("minf", stbl)))...)
 	return bytes.Join([][]byte{
 		clipBox("ftyp", []byte("isom"), clipU32(0x200), []byte("isommp41")),
 		clipBox("moov", mvhd, trak),
@@ -318,6 +326,23 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 		clip := testClipMP4(5000, 0)
 		clip = append(clip, clipBox("trak", clipBox("tkhd", make([]byte, 84)))...)
 		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video has MP4 boxes outside the standard layout", cool)
+	})
+	t.Run("hidden lead-in", func(t *testing.T) {
+		vr := clipRig(t)
+		// A 2 s edit starting 13 s into 15 s of media.
+		edts := clipBox("edts", clipFull("elst", clipU32(1), clipU32(2000), clipU32(13000), clipU32(1<<16)))
+		clip := testClipMP4Track(2000, 15000, 0, clipBox("avc1", make([]byte, 78)), edts)
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video hides more than 10 s of media before its edit", cool)
+	})
+	t.Run("unmeasurable codec", func(t *testing.T) {
+		vr := clipRig(t)
+		clip := testClipMP4Track(2000, 2000, 0, clipBox("ac-3", make([]byte, 28)))
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video has a track the gateway cannot measure", cool)
+	})
+	t.Run("box name in metadata", func(t *testing.T) {
+		vr := clipRig(t)
+		clip := testClipMP4Track(2000, 2000, 0, clipBox("avc1", make([]byte, 78)), clipBox("udta", clipBox("name", []byte("traffic"))))
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video's metadata (a title, tag or track name) contains an MP4 box name", cool)
 	})
 	t.Run("empty", func(t *testing.T) {
 		vr := clipRig(t)

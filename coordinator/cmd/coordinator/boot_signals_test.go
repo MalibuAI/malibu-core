@@ -127,7 +127,7 @@ func TestMainOrdersSIGHUPHandlingBeforeBootWorkAndListeners(t *testing.T) {
 	// termination channel; shutdown halts reloads and never waits unbounded.
 	reloader := strings.Index(s, "reloads := startSIGHUPReloader(signals.hup, func() {")
 	term := strings.Index(s, "case sig := <-signals.term:\n\t\t\treloads.halt()")
-	wait := strings.Index(s, "if !reloads.wait(ctx) {")
+	wait := strings.Index(s, "if !reloads.wait(cleanupCtx) {")
 	if reloader < record || term < reloader || wait < term {
 		t.Fatalf("reload/shutdown wiring broken: reloader=%d term=%d wait=%d", reloader, term, wait)
 	}

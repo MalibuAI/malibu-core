@@ -2344,3 +2344,19 @@ func stripThinkBlocks(s string) string {
 	}
 	return strings.TrimSpace(s)
 }
+
+// keptBytes is what the adapter keeps of the client request for the rest of
+// the request (it echoes them in its answer), costed like decodedJSONBytes;
+// the request body hold charges it (chat_proxy.go). Fields it reads and
+// drops are not charged.
+func (a *responsesAdapter) keptBytes() int64 {
+	n := int64(len(a.model)+len(a.promptCacheKey)) + decodedBlocksBytes(a.tools) +
+		decodedValueBytes(a.toolChoice) + decodedValueBytes(a.textFormat)
+	if a.instructions != nil {
+		n += int64(len(*a.instructions))
+	}
+	for name := range a.customToolNames {
+		n += decodedJSONValueBytes + int64(len(name))
+	}
+	return n
+}

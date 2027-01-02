@@ -1276,6 +1276,10 @@ func (s *Server) serveEHBPTEE(
 		w.Header().Set(malibuTrustHeader, tier)
 	}
 	w.WriteHeader(http.StatusOK)
+	// The answer is committed and this route has no second attempt: give
+	// the request body back now rather than when the stream ends
+	// (body_budget.go, requestBodyRelease).
+	releaseRequestBody(r.Context())
 	var frames ehbpFrameTally
 	bytesRelayed, streamErr := streamEHBPBinaryBodyTally(w, resp.Body, &frames)
 	clientGone := frames.writeFailed || r.Context().Err() != nil
@@ -1378,21 +1382,23 @@ func (s *Server) forwardEHBPToTEEWithTrace(
 		},
 	})
 	upURL := strings.TrimRight(modelCfg.EHBPUpstreamURL, "/") + ehbpFamilyPath(family)
-	var body io.Reader = bytes.NewReader(encBody)
-	if bodyReadEOF != nil {
-		body = &ehbpEOFTrackingReader{r: bytes.NewReader(encBody), eof: bodyReadEOF}
-	}
-	upReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, upURL, body)
+	// The response keeps this request reachable for the whole stream; the
+	// payload lets go of the sealed body once the request body is released
+	// (body_budget.go, upstreamPayload).
+	traceCtx, payload := withUpstreamPayload(traceCtx)
+	upReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, upURL, http.NoBody)
 	if err != nil {
 		return nil, err
 	}
+	var wrap func(*bytes.Reader) io.ReadCloser
 	if bodyReadEOF != nil {
-		upReq.ContentLength = int64(len(encBody))
-		upReq.GetBody = func() (io.ReadCloser, error) {
+		wrap = func(r *bytes.Reader) io.ReadCloser {
+			// Each (re)opened body starts a new read to the end.
 			bodyReadEOF.Store(false)
-			return &ehbpEOFTrackingReader{r: bytes.NewReader(encBody), eof: bodyReadEOF}, nil
+			return &ehbpEOFTrackingReader{r: r, eof: bodyReadEOF}
 		}
 	}
+	payload.set(upReq, encBody, wrap)
 	// Never forward the router backend's upstream provider API key to tee-router;
 	// authenticate hop-to-hop only with the dedicated EHBP inbound token.
 	if token := strings.TrimSpace(modelCfg.EHBPInboundToken); token != "" {

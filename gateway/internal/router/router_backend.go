@@ -4076,10 +4076,16 @@ func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, body
 		reqCtx = httptrace.WithClientTrace(ctx, trace)
 	}
 	upURL := target.baseURL + "/v1/chat/completions"
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, upURL, bytes.NewReader(bodyBytes))
+	// The winning response keeps this request reachable for the whole
+	// stream; the payload lets go of bodyBytes once the request body is
+	// released (body_budget.go, upstreamPayload). gzipRelayRequest may
+	// replace it with a compressed payload.
+	reqCtx, payload := withUpstreamPayload(reqCtx)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, upURL, http.NoBody)
 	if err != nil {
 		return nil, err
 	}
+	payload.set(req, bodyBytes, nil)
 	// Only send Authorization, Content-Type, Accept (plus Accept-Encoding:
 	// identity for SSE streams to avoid upstream gzip buffering), the
 	// gateway-owned traffic class of an Unlimited Plan request, and the
@@ -4471,7 +4477,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 
 	var nativeHints *anthropicNativeHints
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
-		nativeHints = adapter.nativeHints
+		nativeHints = adapter.nativeHints.Load()
 	}
 	primaryUpstreamID := targets[0].upstreamID
 	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
@@ -4503,6 +4509,16 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+		return true
+	}
+	// The upstream payload is a new copy of the body, held until the stream
+	// commits; charge it to the request's hold (body_budget.go).
+	if !requestBodyReleaseFrom(r.Context()).chargeCopy(int64(len(upstreamBody))) {
+		if spillover {
+			return false
+		}
+		demand.markGatewayFailure(http.StatusServiceUnavailable, "gateway_busy")
+		writeGatewayBusy(w)
 		return true
 	}
 	allowLogprobs := modelCfg.EffectiveLogprobs() && routedPayloadRequestsLogprobs(upstreamBody)
@@ -5681,7 +5697,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 					} else {
 						recordTargetOutcome(loser.target, false, http.StatusBadGateway, 0, loser.elapsed, true)
 					}
-				} else if loser.reqErr != nil && !errors.Is(loser.reqErr, context.Canceled) {
+				} else if loser.reqErr != nil && !errors.Is(loser.reqErr, context.Canceled) && !errors.Is(loser.reqErr, errRequestBodyBudget) {
+					// A leg the request-body budget kept from being sent
+					// says nothing about its upstream.
 					recordTargetOutcome(loser.target, false, http.StatusBadGateway, 0, loser.elapsed, true)
 				}
 			}
@@ -5733,6 +5751,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 					// while upCtx stayed live, skip recording a spurious failure or breaker strike.
 					if upCtx.Err() == nil && failed.httpStatus == 0 &&
 						(errors.Is(failed.reqErr, context.Canceled) || errors.Is(failed.probeErr, context.Canceled)) {
+						continue
+					}
+					// A leg the request-body budget kept from being sent was
+					// never tried: no failure or breaker strike for its upstream.
+					if errors.Is(failed.reqErr, errRequestBodyBudget) {
 						continue
 					}
 					if rejectedOutcome != nil {
@@ -5837,6 +5860,17 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				lastErrType = "service_unavailable"
 				lastErrCode = "routed_backend_unavailable"
 				lastErrMsg = "Service temporarily unavailable. Please try again shortly."
+				continue
+			}
+			// This target's own payload is one more copy of the body; a
+			// target whose payload does not fit is not tried (and takes no
+			// breaker strike).
+			if !requestBodyReleaseFrom(r.Context()).chargeCopy(int64(len(rebuilt))) {
+				lastCloseReason = "gateway_busy"
+				lastHTTPStatus = http.StatusServiceUnavailable
+				lastErrType = "server_error"
+				lastErrCode = "gateway_busy"
+				lastErrMsg = "The gateway is holding too many request bodies right now. Retry shortly."
 				continue
 			}
 			attemptBody = rebuilt
@@ -6321,6 +6355,20 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if flusher != nil {
 		flusher.Flush()
 	}
+	// The answer is committed (a 200 is written, so a model fallback writer
+	// is committed too) and the attempts are over: no retry, hedge, seller,
+	// failover or spillover can send the body again (after the loop above
+	// this function only returns true). Give the request body back now
+	// rather than when the stream ends (body_budget.go, requestBodyRelease).
+	if admitResp.PassApplied && s.cfg.RouterBackend.PassAbuseScoring.Enabled {
+		chat.keepToolLoopShape()
+	}
+	chat.forgetPrompt()
+	rawBody, upstreamBody, nativeHints = nil, nil, nil
+	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+		adapter.nativeHints.Store(nil)
+	}
+	releaseRequestBody(r.Context())
 
 	// Emit SSE keepalives (Anthropic `event: ping` on /v1/messages, `: keepalive`
 	// on Chat/Responses) during long thinking or tool-generation pauses (#155).

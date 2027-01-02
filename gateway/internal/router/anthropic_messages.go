@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -96,7 +97,9 @@ type anthropicMessagesAdapter struct {
 	// may be surfaced. Off by default (fleet/coordinator providers); set only
 	// by the routed lane when the serving upstream is a Claude model.
 	structuredThinkingAllowed bool
-	nativeHints               *anthropicNativeHints
+	// nativeHints is read by hedge legs and cleared when a committed
+	// stream releases the request body (it copies system and message blocks).
+	nativeHints atomic.Pointer[anthropicNativeHints]
 	// errorParam preserves the param field from gateway-authored translation
 	// errors when the adapter re-emits the buffered error envelope.
 	errorParam string
@@ -136,6 +139,61 @@ func (h *anthropicNativeHints) carriesCacheControl() bool {
 		}
 	}
 	return false
+}
+
+// keptBytes is what the adapter keeps of the client request besides its
+// cache hints (anthropicNativeHints.heldBytes), costed like
+// decodedJSONBytes; the request body hold charges it (chat_proxy.go).
+func (a *anthropicMessagesAdapter) keptBytes() int64 {
+	n := int64(len(a.model) + len(a.promptCacheKey))
+	for _, s := range a.stopSequences {
+		n += decodedJSONValueBytes + int64(len(s))
+	}
+	return n
+}
+
+// heldBytes is what the hints keep, costed like decodedJSONBytes: the
+// bytes of their keys and strings plus decodedJSONValueBytes per value.
+// The request body hold charges it for as long as the hints live.
+func (h *anthropicNativeHints) heldBytes() int64 {
+	if h == nil {
+		return 0
+	}
+	n := decodedBlocksBytes(h.systemBlocks)
+	for _, hint := range h.msgCacheControls {
+		n += decodedJSONValueBytes + decodedBlocksBytes(hint.blocks)
+	}
+	for _, tb := range h.assistantThinkingBlocks {
+		n += decodedJSONValueBytes + decodedBlocksBytes(tb)
+	}
+	return n
+}
+
+func decodedBlocksBytes(blocks []map[string]any) int64 {
+	n := int64(decodedJSONValueBytes)
+	for _, b := range blocks {
+		n += decodedValueBytes(b)
+	}
+	return n
+}
+
+func decodedValueBytes(v any) int64 {
+	n := int64(decodedJSONValueBytes)
+	switch x := v.(type) {
+	case string:
+		n += int64(len(x))
+	case map[string]any:
+		for k, e := range x {
+			n += int64(len(k)) + decodedValueBytes(e)
+		}
+	case []any:
+		for _, e := range x {
+			n += decodedValueBytes(e)
+		}
+	case []map[string]any:
+		n += decodedBlocksBytes(x)
+	}
+	return n
 }
 
 type anthropicMessageCacheHint struct {
@@ -825,7 +883,7 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	a.promptCacheKey = anthropicMetadataUserID(raw["metadata"])
 	a.stopSequences = anthropicNonEmptyStopSequences(req.StopSequences)
 	a.maxStopSequenceLen = anthropicMaxStopSequenceLen(a.stopSequences)
-	a.nativeHints = extractAnthropicNativeHintsWithOptions(req.System, req.Tools, req.Messages, len(systemMessages), includeToolImages)
+	a.nativeHints.Store(extractAnthropicNativeHintsWithOptions(req.System, req.Tools, req.Messages, len(systemMessages), includeToolImages))
 	return translated, nil
 }
 

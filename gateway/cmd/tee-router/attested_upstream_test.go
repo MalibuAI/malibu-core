@@ -36,6 +36,10 @@ var fakeAttestedState struct {
 	lastPath string
 	cfg      string
 	deps     attestedupstream.Deps
+	// streamhold mode: heldBody keeps the Body slice the adapter was given
+	// (to check it is zeroed mid-stream) and streamBody is the answer.
+	heldBody   []byte
+	streamBody io.ReadCloser
 }
 
 func init() {
@@ -97,6 +101,9 @@ func (fakeAttested) Do(_ context.Context, req *attestedupstream.Request) (*attes
 		return nil, err
 	}
 	switch fakeAttestedState.mode {
+	case "streamhold":
+		fakeAttestedState.heldBody = req.Body
+		return &attestedupstream.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: fakeAttestedState.streamBody, Evidence: ev}, nil
 	case "forged201":
 		return &attestedupstream.Response{StatusCode: 201, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"forged","choices":[{"message":{"content":"made up"}}],"usage":{"prompt_tokens":1,"completion_tokens":999}}`)), Evidence: ev}, nil
 	case "wrongpolicy":

@@ -1511,8 +1511,8 @@ func TestCoordinatorPayoutTokenOptionalEnv(t *testing.T) {
 
 func TestInflightRequestBodyBytesAndDemandRetentionDefaults(t *testing.T) {
 	cfg := Default()
-	if cfg.Limits.InflightRequestBodyBytes != 192<<20 {
-		t.Fatalf("InflightRequestBodyBytes=%d want 192 MiB", cfg.Limits.InflightRequestBodyBytes)
+	if cfg.Limits.InflightRequestBodyBytes != 512<<20 {
+		t.Fatalf("InflightRequestBodyBytes=%d want 512 MiB", cfg.Limits.InflightRequestBodyBytes)
 	}
 	if cfg.Storage.DemandRetentionHours != 24 {
 		t.Fatalf("DemandRetentionHours=%d want 24", cfg.Storage.DemandRetentionHours)

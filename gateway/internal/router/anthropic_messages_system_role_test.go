@@ -136,12 +136,12 @@ func TestAnthropicNativeHintsAlignAfterSystemMessages(t *testing.T) {
 	if tail < 0 {
 		t.Fatalf("no trailing user message: %v", chatRoles(t, chat))
 	}
-	if adapter.nativeHints == nil {
+	if adapter.nativeHints.Load() == nil {
 		t.Fatal("no native hints")
 	}
-	hint, ok := adapter.nativeHints.msgCacheControls[tail]
+	hint, ok := adapter.nativeHints.Load().msgCacheControls[tail]
 	if !ok || len(hint.blocks) != 2 || hint.blocks[0]["text"] != "note\n\n" || hint.blocks[1]["text"] != "cached tail" || hint.blocks[1]["cache_control"] == nil {
-		t.Fatalf("cache hint not at chat index %d: %+v", tail, adapter.nativeHints.msgCacheControls)
+		t.Fatalf("cache hint not at chat index %d: %+v", tail, adapter.nativeHints.Load().msgCacheControls)
 	}
 }
 

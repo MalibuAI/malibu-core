@@ -668,15 +668,24 @@ func TestGzipPreDecodeRateLimitAndConcurrencyCap(t *testing.T) {
 		srv.gzipDecodeInFlight = 0
 		srv.gzipDecodeByAccount = map[string]int{}
 		srv.gzipDecodeMu.Unlock()
-		rel1, ok1 := srv.acquireGzipDecodeSlot("acct_a")
-		rel2, ok2 := srv.acquireGzipDecodeSlot("acct_a")
-		_, ok3 := srv.acquireGzipDecodeSlot("acct_a")
-		relOther, okOther := srv.acquireGzipDecodeSlot("acct_b")
-		if !ok1 || !ok2 || ok3 || !okOther {
-			t.Fatalf("per-account cap mismatch: ok1=%v ok2=%v ok3=%v okOther=%v", ok1, ok2, ok3, okOther)
+		var rels []func()
+		for i := range maxPerAccountGzipDecodes {
+			rel, ok := srv.acquireGzipDecodeSlot("acct_a")
+			if !ok {
+				t.Fatalf("per-account cap mismatch: slot %d of %d refused", i+1, maxPerAccountGzipDecodes)
+			}
+			rels = append(rels, rel)
 		}
-		rel1()
-		rel2()
+		if _, over := srv.acquireGzipDecodeSlot("acct_a"); over {
+			t.Fatalf("per-account cap mismatch: slot %d admitted", maxPerAccountGzipDecodes+1)
+		}
+		relOther, okOther := srv.acquireGzipDecodeSlot("acct_b")
+		if !okOther {
+			t.Fatal("per-account cap mismatch: another account refused")
+		}
+		for _, rel := range rels {
+			rel()
+		}
 		relOther()
 	})
 

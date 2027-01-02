@@ -15,8 +15,11 @@ import (
 const (
 	defaultRequestBodyLimitBytes int64 = 32 << 20
 	gzipDecodeChunkBytes               = 32 << 10
-	maxConcurrentGzipDecodes           = 4
-	maxPerAccountGzipDecodes           = 2
+	// Gzip request bodies decoded at once, in all and per account. Decoding
+	// is charged chunk by chunk to the request-body budget, which bounds the
+	// memory; these bound the CPU of many small compressed prompts at once.
+	maxConcurrentGzipDecodes = 32
+	maxPerAccountGzipDecodes = 8
 
 	requestBodyTimeoutMessage = "Timed out reading request body; retry the request"
 

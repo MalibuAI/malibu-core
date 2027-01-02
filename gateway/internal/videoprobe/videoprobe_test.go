@@ -54,9 +54,43 @@ func trak(parts ...[]byte) []byte { return mp4Box("trak", parts...) }
 
 func mdat(n int) []byte { return mp4Box("mdat", make([]byte, n)) }
 
-// mp4File is ftyp + moov(mvhd 1000 ticks/s) + mdat.
+// stts is a time-to-sample table of (count, delta) pairs.
+func stts(pairs ...uint32) []byte {
+	body := [][]byte{{0, 0, 0, 0}, u32(uint32(len(pairs) / 2))}
+	for _, v := range pairs {
+		body = append(body, u32(v))
+	}
+	return mp4Box("stts", body...)
+}
+
+func stsz(count uint32) []byte { return mp4Box("stsz", []byte{0, 0, 0, 0}, u32(0), u32(count)) }
+
+// stbl is a sample table whose stts holds (count, delta) pairs and whose
+// stsz sizes exactly those samples.
+func stbl(pairs ...uint32) []byte {
+	var n uint32
+	for i := 0; i+1 < len(pairs); i += 2 {
+		n += pairs[i]
+	}
+	return mp4Box("stbl", stts(pairs...), stsz(n))
+}
+
+// mdia is a media box: mdhd at timescale ts, then a sample table.
+func mdia(ts, dur uint32, table []byte) []byte {
+	return mp4Box("mdia", mdhd0(ts, dur), mp4Box("minf", table))
+}
+
+// track is a complete trak of ms milliseconds: tkhd, mdhd at 1000 ticks
+// per second and one sample of ms ticks.
+func track(ms uint32) []byte { return trak(tkhd0(ms), mdia(1000, ms, stbl(1, ms))) }
+
+// moov is a moov box with mvhd (1000 ticks per second) and one track of
+// the same length.
+func moov(ms uint32) []byte { return mp4Box("moov", mvhd0(1000, ms), track(ms)) }
+
+// mp4File is ftyp + moov + mdat.
 func mp4File(ms uint32) []byte {
-	return bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, ms)), mdat(64)}, nil)
+	return bytes.Join([][]byte{ftyp("isom"), moov(ms), mdat(64)}, nil)
 }
 
 // ---- WebM builders ----------------------------------------------------------
@@ -97,8 +131,28 @@ func webmHeader(docType string) []byte {
 func f64(v float64) []byte { return u64(math.Float64bits(v)) }
 func f32(v float32) []byte { return u32(math.Float32bits(v)) }
 
+// simpleBlock is a SimpleBlock on track 1 at rel ticks after its Cluster.
+func simpleBlock(rel int16) []byte {
+	return ebml(ebmlIDSimpleBlock, []byte{0x81, byte(uint16(rel) >> 8), byte(rel), 0x80}, make([]byte, 8))
+}
+
+// cluster is a Cluster at tc ticks holding blocks at the rel times.
+func cluster(tc uint32, rels ...int16) []byte {
+	parts := [][]byte{ebml(ebmlIDTimecode, u32(tc))}
+	for _, r := range rels {
+		parts = append(parts, simpleBlock(r))
+	}
+	return ebml(ebmlIDCluster, parts...)
+}
+
+// webmFile is a WebM with the given Info and one Cluster at 0 ms.
 func webmFile(info []byte) []byte {
-	return bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, ebml(0x114D9B74), info, ebml(0x1F43B675, make([]byte, 32)))}, nil)
+	return bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, ebml(0x114D9B74), info, cluster(0, 0, 40))}, nil)
+}
+
+// webmClusters is a WebM with the given Info and Clusters.
+func webmClusters(info []byte, clusters ...[]byte) []byte {
+	return bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, append([][]byte{info}, clusters...)...)}, nil)
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -112,27 +166,41 @@ func TestProbeMP4(t *testing.T) {
 		want Info
 	}{
 		{"moov first", mp4File(5200), Info{ContainerMP4, ContentTypeMP4, 5200 * time.Millisecond}},
-		{"moov at end", bytes.Join([][]byte{ftyp("isom"), mdat(256), mp4Box("moov", mvhd0(1000, 7000))}, nil),
+		{"moov at end", bytes.Join([][]byte{ftyp("isom"), mdat(256), moov(7000)}, nil),
 			Info{ContainerMP4, ContentTypeMP4, 7 * time.Second}},
-		{"mvhd v1", bytes.Join([][]byte{ftyp("mp42"), mp4Box("moov", mvhd1(90000, 90000*15/2)), mdat(8)}, nil),
+		{"mvhd v1", bytes.Join([][]byte{ftyp("mp42"), mp4Box("moov", mvhd1(90000, 90000*15/2), track(7500)), mdat(8)}, nil),
 			Info{ContainerMP4, ContentTypeMP4, 7500 * time.Millisecond}},
-		{"quicktime brand", bytes.Join([][]byte{ftyp("qt  "), mp4Box("moov", mvhd0(600, 1800)), mdat(8)}, nil),
+		{"quicktime brand", bytes.Join([][]byte{ftyp("qt  "), mp4Box("moov", mvhd0(600, 1800), trak(tkhd0(1800), mdia(1000, 3000, stbl(1, 3000)))), mdat(8)}, nil),
 			Info{ContainerMOV, ContentTypeQuickTime, 3 * time.Second}},
-		{"64-bit mdat", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000)), mp4LargeBox("mdat", make([]byte, 40))}, nil),
+		{"64-bit mdat", bytes.Join([][]byte{ftyp("isom"), moov(2000), mp4LargeBox("mdat", make([]byte, 40))}, nil),
 			Info{ContainerMP4, ContentTypeMP4, 2 * time.Second}},
-		{"size-0 last box", append(bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 3000))}, nil),
+		{"size-0 last box", append(bytes.Join([][]byte{ftyp("isom"), moov(3000)}, nil),
 			append([]byte{0, 0, 0, 0, 'm', 'd', 'a', 't'}, make([]byte, 20)...)...),
 			Info{ContainerMP4, ContentTypeMP4, 3 * time.Second}},
-		{"track longer than movie", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), trak(tkhd0(45000))), mdat(8)}, nil),
+		{"track longer than movie", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), track(45000)), mdat(8)}, nil),
 			Info{ContainerMP4, ContentTypeMP4, 45 * time.Second}},
-		{"media longer than movie", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), trak(tkhd0(2000), mp4Box("mdia", mdhd0(48000, 48000*30)))), mdat(8)}, nil),
+		{"media longer than movie", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000),
+			trak(tkhd0(2000), mdia(48000, 48000*30, stbl(1, 48000*30)))), mdat(8)}, nil),
 			Info{ContainerMP4, ContentTypeMP4, 30 * time.Second}},
-		{"fragmented with mehd", bytes.Join([][]byte{ftyp("iso6"), mp4Box("moov", mvhd0(1000, 0), mp4Box("mvex", mp4Box("mehd", []byte{0, 0, 0, 0}, u32(9500)))), mp4Box("moof", make([]byte, 8)), mdat(8)}, nil),
-			Info{ContainerMP4, ContentTypeMP4, 9500 * time.Millisecond}},
+		// 30 fps video and 48 kHz audio whose samples
+		// run 0.3 s past the headers: within DurationTolerance, so the
+		// stated 5 s is reported.
+		{"samples within tolerance", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000),
+			trak(tkhd0(5000), mdia(30000, 150000, stbl(150, 1000))),
+			trak(tkhd0(5000), mdia(48000, 240000, stbl(248, 1024, 1, 448)))), mdat(8)}, nil),
+			Info{ContainerMP4, ContentTypeMP4, 5 * time.Second}},
+		{"samples but no header durations", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 0), trak(tkhd0(0), mdia(1000, 0, stbl(4, 1000)))), mdat(8)}, nil),
+			Info{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := probe(tc.file)
+			if tc.want == (Info{}) {
+				if !errors.Is(err, ErrNoDuration) {
+					t.Fatalf("Probe = %+v, %v; want ErrNoDuration", got, err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("Probe: %v", err)
 			}
@@ -143,34 +211,98 @@ func TestProbeMP4(t *testing.T) {
 	}
 }
 
+// Headers are the uploader's word; the media's own timing must agree.
+func TestProbeMP4MediaLongerThanStated(t *testing.T) {
+	// Headers say 2 s; the sample table holds 45 s (1350 frames of 1/30 s).
+	long := bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000),
+		trak(tkhd0(2000), mdia(30000, 60000, stbl(1350, 1000)))), mdat(1024)}, nil)
+	if got, err := probe(long); !errors.Is(err, ErrDurationMismatch) {
+		t.Fatalf("stts 45 s under a 2 s header = %+v, %v; want ErrDurationMismatch", got, err)
+	}
+	// A short video track cannot hide a long audio track.
+	audio := bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), track(2000),
+		trak(tkhd0(2000), mdia(48000, 96000, stbl(700, 1024)))), mdat(1024)}, nil)
+	if _, err := probe(audio); !errors.Is(err, ErrDurationMismatch) {
+		t.Fatalf("15 s audio samples under 2 s headers: %v, want ErrDurationMismatch", err)
+	}
+	// Just past the tolerance is refused; at it is accepted.
+	at := func(ms uint32) []byte {
+		return bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), trak(tkhd0(2000), mdia(1000, 2000, stbl(1, ms)))), mdat(8)}, nil)
+	}
+	if got, err := probe(at(2500)); err != nil || got.Duration != 2*time.Second {
+		t.Fatalf("samples 0.5 s past = %+v, %v; want 2 s", got, err)
+	}
+	if _, err := probe(at(2501)); !errors.Is(err, ErrDurationMismatch) {
+		t.Fatalf("samples 0.501 s past: %v, want ErrDurationMismatch", err)
+	}
+}
+
+func TestProbeMP4Fragmented(t *testing.T) {
+	mehd := mp4Box("mvex", mp4Box("mehd", []byte{0, 0, 0, 0}, u32(45000)))
+	moof := mp4Box("moof", mp4Box("mfhd", make([]byte, 8)))
+	for name, file := range map[string][]byte{
+		"mvhd 2 s, mehd 45 s, fragments": bytes.Join([][]byte{ftyp("iso6"), mp4Box("moov", mvhd0(1000, 2000), track(2000), mehd), moof, mdat(1024)}, nil),
+		"mvhd 0, mehd":                   bytes.Join([][]byte{ftyp("iso6"), mp4Box("moov", mvhd0(1000, 0), track(0), mehd), moof, mdat(8)}, nil),
+		"fragments without mvex":         bytes.Join([][]byte{ftyp("iso6"), moov(2000), moof, mdat(1024), moof, mdat(1024)}, nil),
+		"mvex without fragments":         bytes.Join([][]byte{ftyp("iso6"), mp4Box("moov", mvhd0(1000, 2000), track(2000), mehd), mdat(8)}, nil),
+		"mfra":                           bytes.Join([][]byte{ftyp("iso6"), moov(2000), mdat(8), mp4Box("mfra", make([]byte, 8))}, nil),
+	} {
+		if got, err := probe(file); !errors.Is(err, ErrFragmented) {
+			t.Fatalf("%s = %+v, %v; want ErrFragmented", name, got, err)
+		}
+	}
+}
+
 func TestProbeMP4Refusals(t *testing.T) {
 	good := mp4File(5000)
+	withTrak := func(tr []byte) []byte {
+		return bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000), tr), mdat(8)}, nil)
+	}
 	cases := []struct {
 		name string
 		file []byte
 		want error
 	}{
-		{"fragmented without mehd", bytes.Join([][]byte{ftyp("iso6"), mp4Box("moov", mvhd0(1000, 0)), mdat(8)}, nil), ErrNoDuration},
-		{"unknown mvhd duration", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, math.MaxUint32)), mdat(8)}, nil), ErrNoDuration},
-		{"timescale 0", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(0, 5000)), mdat(8)}, nil), ErrMalformed},
-		{"mdhd timescale 0", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000), trak(mp4Box("mdia", mdhd0(0, 5)))), mdat(8)}, nil), ErrMalformed},
-		{"longer than a day", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd1(1, 90000)), mdat(8)}, nil), ErrMalformed},
+		{"no durations", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 0), trak(tkhd0(0), mdia(1000, 0, stbl()))), mdat(8)}, nil), ErrNoDuration},
+		{"unknown mvhd duration", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, math.MaxUint32), trak(tkhd0(0), mdia(1000, 0, stbl()))), mdat(8)}, nil), ErrNoDuration},
+		{"timescale 0", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(0, 5000), track(5000)), mdat(8)}, nil), ErrMalformed},
+		{"mdhd timescale 0", withTrak(trak(tkhd0(5000), mdia(0, 5, stbl(1, 5)))), ErrMalformed},
+		{"longer than a day", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd1(1, 90000), track(5000)), mdat(8)}, nil), ErrMalformed},
+		// 2^64/1e9 rounded up: secs*1e9 would wrap to about 0.29 s.
+		{"duration that wraps", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd1(1, 18446744074), trak(tkhd0(0), mdia(1000, 0, stbl()))), mdat(8)}, nil), ErrMalformed},
+		{"no tracks", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000)), mdat(8)}, nil), ErrMalformed},
+		{"track without stts", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", stsz(0))))), ErrMalformed},
+		{"track without stsz", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", stts(1, 5000))))), ErrMalformed},
+		{"track without mdhd", withTrak(trak(tkhd0(5000), mp4Box("mdia", mp4Box("minf", stbl(1, 5000))))), ErrMalformed},
+		{"stts covers fewer samples than stsz", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", stts(1, 5000), stsz(500))))), ErrMalformed},
+		{"stts entry count past the box", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", mp4Box("stts", []byte{0, 0, 0, 0}, u32(9), u32(1), u32(5000)), stsz(1))))), ErrMalformed},
+		{"stts entries past its count", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", mp4Box("stts", []byte{0, 0, 0, 0}, u32(0), u32(1), u32(5000)), stsz(0))))), ErrMalformed},
+		{"two stts", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", stts(1, 5000), stts(1, 1), stsz(1))))), ErrMalformed},
+		{"two mdhd", withTrak(trak(tkhd0(5000), mp4Box("mdia", mdhd0(1000, 5000), mdhd0(1000, 5000), mp4Box("minf", stbl(1, 5000))))), ErrMalformed},
+		{"two mdia", withTrak(trak(tkhd0(5000), mdia(1000, 5000, stbl(1, 5000)), mdia(1000, 5000, stbl(1, 5000)))), ErrMalformed},
+		{"too many tracks", func() []byte {
+			parts := [][]byte{mvhd0(1000, 5000)}
+			for i := 0; i <= maxTracks; i++ {
+				parts = append(parts, track(5000))
+			}
+			return bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", parts...), mdat(8)}, nil)
+		}(), ErrMalformed},
 		{"trailing bytes", append(append([]byte{}, good...), 'x', 'y', 'z'), ErrMalformed},
 		{"no moov", bytes.Join([][]byte{ftyp("isom"), mdat(8)}, nil), ErrMalformed},
-		{"two moov", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000)), mp4Box("moov", mvhd0(1000, 5000)), mdat(8)}, nil), ErrMalformed},
-		{"no mdat", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000))}, nil), ErrMalformed},
-		{"empty mdat", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000)), mp4Box("mdat")}, nil), ErrMalformed},
-		{"no mvhd", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", trak(tkhd0(5000))), mdat(8)}, nil), ErrMalformed},
-		{"two mvhd", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000), mvhd0(1000, 1000)), mdat(8)}, nil), ErrMalformed},
-		{"second ftyp", bytes.Join([][]byte{ftyp("isom"), ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000)), mdat(8)}, nil), ErrMalformed},
-		{"box past the end", append(bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000))}, nil), u32(1 << 20)[0], u32(1 << 20)[1], u32(1 << 20)[2], u32(1 << 20)[3], 'm', 'd', 'a', 't'), ErrMalformed},
-		{"box smaller than header", append(bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000))}, nil), 0, 0, 0, 4, 'm', 'd', 'a', 't'), ErrMalformed},
-		{"binary box type", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000)), mp4Box("\x00\x01\x02\x03", make([]byte, 4))}, nil), ErrMalformed},
+		{"two moov", bytes.Join([][]byte{ftyp("isom"), moov(5000), moov(5000), mdat(8)}, nil), ErrMalformed},
+		{"no mdat", bytes.Join([][]byte{ftyp("isom"), moov(5000)}, nil), ErrMalformed},
+		{"empty mdat", bytes.Join([][]byte{ftyp("isom"), moov(5000), mp4Box("mdat")}, nil), ErrMalformed},
+		{"no mvhd", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", track(5000)), mdat(8)}, nil), ErrMalformed},
+		{"two mvhd", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000), mvhd0(1000, 1000), track(5000)), mdat(8)}, nil), ErrMalformed},
+		{"second ftyp", bytes.Join([][]byte{ftyp("isom"), ftyp("isom"), moov(5000), mdat(8)}, nil), ErrMalformed},
+		{"box past the end", append(bytes.Join([][]byte{ftyp("isom"), moov(5000)}, nil), u32(1 << 20)[0], u32(1 << 20)[1], u32(1 << 20)[2], u32(1 << 20)[3], 'm', 'd', 'a', 't'), ErrMalformed},
+		{"box smaller than header", append(bytes.Join([][]byte{ftyp("isom"), moov(5000)}, nil), 0, 0, 0, 4, 'm', 'd', 'a', 't'), ErrMalformed},
+		{"binary box type", bytes.Join([][]byte{ftyp("isom"), moov(5000), mp4Box("\x00\x01\x02\x03", make([]byte, 4))}, nil), ErrMalformed},
 		{"png", append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 64)...), ErrUnknownContainer},
 		{"empty", nil, ErrUnknownContainer},
 		{"tiny", []byte("ftyp"), ErrUnknownContainer},
 		{"too many boxes", func() []byte {
-			parts := [][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000)), mdat(8)}
+			parts := [][]byte{ftyp("isom"), moov(5000), mdat(8)}
 			for i := 0; i < maxTopLevelBoxes; i++ {
 				parts = append(parts, mp4Box("free"))
 			}
@@ -190,8 +322,8 @@ func TestProbeMP4Refusals(t *testing.T) {
 func TestProbeTruncatedNeverPasses(t *testing.T) {
 	for _, file := range [][]byte{
 		mp4File(5000),
-		bytes.Join([][]byte{ftyp("isom"), mdat(64), mp4Box("moov", mvhd1(90000, 450000), trak(tkhd0(5000)))}, nil),
-		webmFile(ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, u32(1000000)), ebml(ebmlIDDuration, f64(5000)))),
+		bytes.Join([][]byte{ftyp("isom"), mdat(64), mp4Box("moov", mvhd1(90000, 450000), track(5000))}, nil),
+		webmClusters(ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, u32(1000000)), ebml(ebmlIDDuration, f64(5000))), cluster(0, 0, 40), cluster(4000, 0, 900)),
 	} {
 		for n := 0; n < len(file); n++ {
 			if info, err := probe(file[:n]); err == nil {
@@ -210,8 +342,12 @@ func TestProbeWebM(t *testing.T) {
 		{"float64 duration", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, u32(1000000)), ebml(ebmlIDDuration, f64(4200)))), 4200 * time.Millisecond},
 		{"float32 duration", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDDuration, f32(12500)))), 12500 * time.Millisecond},
 		{"custom timecode scale", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, []byte{0x03, 0xE8}), ebml(ebmlIDDuration, f64(6_500_000)))), 6500 * time.Millisecond},
-		{"unknown-size segment", bytes.Join([][]byte{webmHeader("webm"), ebmlUnknown(ebmlIDSegment, ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(3000))), ebmlUnknown(0x1F43B675, make([]byte, 16)))}, nil), 3 * time.Second},
-		{"void before segment", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDVoid, make([]byte, 4)), ebml(ebmlIDSegment, ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(2000))))}, nil), 2 * time.Second},
+		{"unknown-size segment", bytes.Join([][]byte{webmHeader("webm"), ebmlUnknown(ebmlIDSegment, ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(3000))), cluster(0, 0))}, nil), 3 * time.Second},
+		{"void before segment", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDVoid, make([]byte, 4)), ebml(ebmlIDSegment, ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(2000))), cluster(0, 0))}, nil), 2 * time.Second},
+		{"clusters up to the duration", webmClusters(ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(9000))), cluster(0, 0, 40), cluster(5000, 0, 3960)), 9 * time.Second},
+		{"block group within tolerance", webmClusters(ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(2000))),
+			ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(1000)), ebml(ebmlIDBlockGroup, ebml(ebmlIDBlock, []byte{0x81, 0x05, 0xDC, 0x80}, make([]byte, 4))))), 2 * time.Second},
+		{"info after clusters", webmClusters(cluster(0, 0, 900), ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(1000)))), time.Second},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -227,6 +363,40 @@ func TestProbeWebM(t *testing.T) {
 	}
 }
 
+// A WebM's Duration is the uploader's word; its Clusters must agree.
+func TestProbeWebMClustersLongerThanStated(t *testing.T) {
+	info := ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(2000)))
+	var clusters [][]byte
+	for tc := uint32(0); tc <= 45000; tc += 1000 {
+		clusters = append(clusters, cluster(tc, 0))
+	}
+	if got, err := probe(webmClusters(info, clusters...)); !errors.Is(err, ErrDurationMismatch) {
+		t.Fatalf("clusters to 45 s under a 2 s Duration = %+v, %v; want ErrDurationMismatch", got, err)
+	}
+	// The block timecodes count too, and a custom scale applies to them.
+	if _, err := probe(webmClusters(info, cluster(0, 0, 30000))); !errors.Is(err, ErrDurationMismatch) {
+		t.Fatalf("a block at 30 s under a 2 s Duration: %v", err)
+	}
+	blockGroup := ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0)), ebml(ebmlIDBlockGroup, ebml(ebmlIDBlock, []byte{0x81, 0x75, 0x30, 0x80})))
+	if _, err := probe(webmClusters(info, blockGroup)); !errors.Is(err, ErrDurationMismatch) {
+		t.Fatalf("a BlockGroup block at 30 s under a 2 s Duration: %v", err)
+	}
+	scaled := ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, []byte{0x03, 0xE8}), ebml(ebmlIDDuration, f64(2_000_000)))
+	if _, err := probe(webmClusters(scaled, cluster(2_600_000, 0))); !errors.Is(err, ErrDurationMismatch) {
+		t.Fatalf("a cluster at 2.6 s (scale 1 us) under 2 s: %v", err)
+	}
+	coarse := ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, u32(10_000_000)), ebml(ebmlIDDuration, f64(200)))
+	if _, err := probe(webmClusters(coarse, cluster(300, 0))); !errors.Is(err, ErrDurationMismatch) {
+		t.Fatalf("a cluster at 3 s (scale 10 ms) under 2 s: %v", err)
+	}
+	if got, err := probe(webmClusters(info, cluster(2500, 0))); err != nil || got.Duration != 2*time.Second {
+		t.Fatalf("a cluster 0.5 s past = %+v, %v; want 2 s", got, err)
+	}
+	if _, err := probe(webmClusters(info, cluster(2501, 0))); !errors.Is(err, ErrDurationMismatch) {
+		t.Fatalf("a cluster 0.501 s past: %v", err)
+	}
+}
+
 func TestProbeWebMRefusals(t *testing.T) {
 	info := ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(5000)))
 	cases := []struct {
@@ -236,7 +406,13 @@ func TestProbeWebMRefusals(t *testing.T) {
 	}{
 		{"no duration", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, u32(1000000)))), ErrNoDuration},
 		{"no info", webmFile(nil), ErrNoDuration},
-		{"cluster of unknown size before info", bytes.Join([][]byte{webmHeader("webm"), ebmlUnknown(ebmlIDSegment, ebmlUnknown(0x1F43B675, make([]byte, 8)))}, nil), ErrNoDuration},
+		{"cluster of unknown size", bytes.Join([][]byte{webmHeader("webm"), ebmlUnknown(ebmlIDSegment, info, ebmlUnknown(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0))))}, nil), ErrNoDuration},
+		{"no cluster", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, info)}, nil), ErrMalformed},
+		{"cluster without timecode", webmClusters(info, ebml(ebmlIDCluster, simpleBlock(0))), ErrMalformed},
+		{"cluster with two timecodes", webmClusters(info, ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0)), ebml(ebmlIDTimecode, u32(1)))), ErrMalformed},
+		{"short block", webmClusters(info, ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0)), ebml(ebmlIDSimpleBlock, []byte{0x81, 0x00}))), ErrMalformed},
+		{"garbage in a cluster", webmClusters(info, ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0)), []byte{0, 0, 0})), ErrMalformed},
+		{"two infos", webmClusters(info, ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(45000))), cluster(0, 0)), ErrMalformed},
 		{"matroska doctype", bytes.Join([][]byte{webmHeader("matroska"), ebml(ebmlIDSegment, info)}, nil), ErrUnknownContainer},
 		{"nan duration", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(math.NaN())))), ErrMalformed},
 		{"negative duration", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(-5)))), ErrMalformed},
@@ -244,8 +420,8 @@ func TestProbeWebMRefusals(t *testing.T) {
 		{"timecode scale 0", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, []byte{0}), ebml(ebmlIDDuration, f64(5)))), ErrMalformed},
 		{"odd duration width", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDDuration, []byte{1, 2}))), ErrMalformed},
 		{"trailing bytes", append(webmFile(info), 0x42), ErrMalformed},
-		{"two segments", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, info), ebml(ebmlIDSegment, info)}, nil), ErrMalformed},
-		{"other top-level element", bytes.Join([][]byte{webmHeader("webm"), ebml(0x1F43B675), ebml(ebmlIDSegment, info)}, nil), ErrMalformed},
+		{"two segments", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, info, cluster(0, 0)), ebml(ebmlIDSegment, info, cluster(0, 0))}, nil), ErrMalformed},
+		{"other top-level element", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDCluster), ebml(ebmlIDSegment, info, cluster(0, 0))}, nil), ErrMalformed},
 		{"no segment", webmHeader("webm"), ErrMalformed},
 	}
 	for _, tc := range cases {
@@ -271,13 +447,33 @@ func TestProbeRefusesPolyglotTail(t *testing.T) {
 	}
 }
 
+// The structure caps keep a crafted 50 MiB file cheap to probe.
+func TestProbeWorstCaseIsBounded(t *testing.T) {
+	var tracks [][]byte
+	for i := 0; i < maxTracks; i++ {
+		pairs := make([]uint32, 0, 2*4096)
+		for e := 0; e < 4096; e++ {
+			pairs = append(pairs, 1, 1)
+		}
+		tracks = append(tracks, trak(tkhd0(5000), mdia(1000, 5000, stbl(pairs...))))
+	}
+	f := bytes.Join([][]byte{ftyp("isom"), mdat(8 << 20), mp4Box("moov", append([][]byte{mvhd0(1000, 5000)}, tracks...)...)}, nil)
+	start := time.Now()
+	if _, err := probe(f); err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("probe took %v", d)
+	}
+}
+
 func FuzzProbe(f *testing.F) {
 	seeds := [][]byte{
 		mp4File(5000),
-		bytes.Join([][]byte{ftyp("isom"), mdat(32), mp4Box("moov", mvhd1(90000, 450000), trak(tkhd0(5000), mp4Box("mdia", mdhd0(48000, 240000))))}, nil),
-		bytes.Join([][]byte{ftyp("iso6"), mp4Box("moov", mvhd0(1000, 0), mp4Box("mvex", mp4Box("mehd", []byte{0, 0, 0, 0}, u32(9500))))}, nil),
+		bytes.Join([][]byte{ftyp("isom"), mdat(32), mp4Box("moov", mvhd1(90000, 450000), trak(tkhd0(5000), mdia(48000, 240000, stbl(234, 1024, 1, 384))))}, nil),
+		bytes.Join([][]byte{ftyp("iso6"), mp4Box("moov", mvhd0(1000, 0), track(0), mp4Box("mvex", mp4Box("mehd", []byte{0, 0, 0, 0}, u32(9500)))), mp4Box("moof", make([]byte, 8)), mdat(8)}, nil),
 		webmFile(ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, u32(1000000)), ebml(ebmlIDDuration, f64(5000)))),
-		bytes.Join([][]byte{webmHeader("webm"), ebmlUnknown(ebmlIDSegment, ebml(ebmlIDInfo, ebml(ebmlIDDuration, f32(3000))))}, nil),
+		webmClusters(ebml(ebmlIDInfo, ebml(ebmlIDDuration, f32(3000))), cluster(0, 0, 40), ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(1000)), ebml(ebmlIDBlockGroup, ebml(ebmlIDBlock, []byte{0x81, 0x01, 0x00, 0x80})))),
 	}
 	for _, s := range seeds {
 		f.Add(s)
@@ -285,10 +481,12 @@ func FuzzProbe(f *testing.F) {
 	f.Fuzz(func(t *testing.T, b []byte) {
 		info, err := probe(b)
 		if err != nil {
-			if !errors.Is(err, ErrUnknownContainer) && !errors.Is(err, ErrMalformed) && !errors.Is(err, ErrNoDuration) {
-				t.Fatalf("unexpected error type: %v", err)
+			for _, want := range []error{ErrUnknownContainer, ErrMalformed, ErrNoDuration, ErrFragmented, ErrDurationMismatch} {
+				if errors.Is(err, want) {
+					return
+				}
 			}
-			return
+			t.Fatalf("unexpected error type: %v", err)
 		}
 		if info.Duration <= 0 || info.Duration > MaxDuration {
 			t.Fatalf("accepted duration out of range: %v", info.Duration)

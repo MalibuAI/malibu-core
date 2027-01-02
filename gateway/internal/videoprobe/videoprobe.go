@@ -7,14 +7,24 @@
 //
 //   - MP4 and QuickTime MOV: an ftyp box at offset 0, a box chain that
 //     covers the file exactly, one moov box and a non-empty mdat box
-//     (a header without media data is not a clip). The duration is the
-//     longest of the movie header (mvhd), every track header (tkhd) and
-//     every media header (mdhd), so a clip cannot state a short movie
-//     duration over long tracks. A fragmented file whose mvhd duration is
-//     0 uses mvex/mehd; without one it is refused (ErrNoDuration).
-//   - WebM: an EBML header with DocType "webm", then one Segment whose
-//     Info carries Duration (scaled by TimecodeScale). A Segment without
-//     a Duration is refused (ErrNoDuration).
+//     (a header without media data is not a clip). The stated duration is
+//     the longest of the movie header (mvhd), every track header (tkhd)
+//     and every media header (mdhd). Every track must carry a sample
+//     table whose time-to-sample entries (stts) cover as many samples as
+//     its size table (stsz/stz2). A fragmented file (a moof or mfra box,
+//     or moov/mvex) is refused (ErrFragmented): its length lives in the
+//     fragments, not in a header.
+//   - WebM: an EBML header with DocType "webm", then one Segment with one
+//     Info carrying Duration (scaled by TimecodeScale) and at least one
+//     Cluster, all of known size. A Segment without a Duration, or with an
+//     unknown-size child (a live recording), is refused (ErrNoDuration).
+//
+// Headers are written by the uploader, so the stated duration is checked
+// against the media's own timing: the sum of each MP4 track's stts sample
+// durations, and the latest WebM Cluster and Block timecode. A clip whose
+// media runs longer than it states by more than DurationTolerance is
+// refused (ErrDurationMismatch), so the reported duration is never more
+// than DurationTolerance short of the media.
 //
 // Anything else, including trailing bytes after the last box or element,
 // is refused, so a file cannot pass as a video while also being another
@@ -26,6 +36,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"math/bits"
 	"time"
 )
 
@@ -47,6 +58,11 @@ const (
 // duration is treated as malformed.
 const MaxDuration = 24 * time.Hour
 
+// DurationTolerance is how far the media's own timing may run past the
+// stated duration (rounding, a last frame's length, audio priming) before
+// the clip is refused with ErrDurationMismatch.
+const DurationTolerance = 500 * time.Millisecond
+
 var (
 	// ErrUnknownContainer: the bytes are not an MP4, MOV or WebM file.
 	ErrUnknownContainer = errors.New("videoprobe: not an MP4, MOV or WebM file")
@@ -56,6 +72,12 @@ var (
 	// ErrNoDuration: the container states no usable duration (for example
 	// a fragmented MP4 without mehd, or a WebM without Info/Duration).
 	ErrNoDuration = errors.New("videoprobe: video container states no duration")
+	// ErrFragmented: a fragmented MP4, whose length is only in its
+	// fragments.
+	ErrFragmented = errors.New("videoprobe: fragmented MP4 is not supported")
+	// ErrDurationMismatch: the media's own timing runs past the stated
+	// duration by more than DurationTolerance.
+	ErrDurationMismatch = errors.New("videoprobe: media runs longer than the stated duration")
 )
 
 // Info describes an accepted clip.
@@ -70,6 +92,14 @@ const (
 	maxChildBoxes    = 256
 	maxTracks        = 16
 	maxEBMLElements  = 256
+	// maxSttsEntries bounds one track's time-to-sample table (8 bytes an
+	// entry); a variable-frame-rate 15 s clip needs a few thousand.
+	maxSttsEntries = 1 << 18
+	// maxSegmentChildren and maxClusterChildren bound the WebM walk;
+	// maxWebMElements bounds every element it reads in a Segment.
+	maxSegmentChildren = 8192
+	maxClusterChildren = 8192
+	maxWebMElements    = 1 << 17
 )
 
 // Probe identifies the clip in r (size bytes) and returns its container
@@ -202,6 +232,9 @@ func probeMP4(r io.ReaderAt, size int64) (Info, error) {
 		} else if b.typ == "ftyp" {
 			return Info{}, ErrMalformed
 		}
+		if b.typ == "moof" || b.typ == "mfra" {
+			return Info{}, ErrFragmented
+		}
 		if b.typ == "mdat" && b.end > b.bodyStart {
 			haveMdat = true
 		}
@@ -313,27 +346,126 @@ func tkhdDuration(r io.ReaderAt, size int64, b box) (duration uint64, unknown bo
 	return 0, false, ErrMalformed
 }
 
-// mehdDuration reads a movie extends header's fragment duration.
-func mehdDuration(r io.ReaderAt, size int64, b box) (uint64, error) {
-	var vf [4]byte
-	if err := readAt(r, size, b.bodyStart, vf[:]); err != nil {
+// sttsTicks sums a time-to-sample table: the samples it covers and their
+// total duration in the media timescale.
+func sttsTicks(r io.ReaderAt, size int64, b box) (samples, ticks uint64, err error) {
+	var h [8]byte // version/flags, entry_count
+	if b.end-b.bodyStart < 8 {
+		return 0, 0, ErrMalformed
+	}
+	if err := readAt(r, size, b.bodyStart, h[:]); err != nil {
+		return 0, 0, err
+	}
+	n := int64(binary.BigEndian.Uint32(h[4:8]))
+	if h[0] != 0 || n > maxSttsEntries || b.end-b.bodyStart-8 != n*8 {
+		return 0, 0, ErrMalformed
+	}
+	var buf [8 * 512]byte
+	off := b.bodyStart + 8
+	for n > 0 {
+		k := min(n, int64(len(buf)/8))
+		if err := readAt(r, size, off, buf[:k*8]); err != nil {
+			return 0, 0, err
+		}
+		for e := int64(0); e < k; e++ {
+			count := uint64(binary.BigEndian.Uint32(buf[e*8:]))
+			delta := uint64(binary.BigEndian.Uint32(buf[e*8+4:]))
+			p := count * delta // both < 2^32, so no overflow
+			if ticks > math.MaxUint64-p {
+				return 0, 0, ErrMalformed
+			}
+			samples += count
+			ticks += p
+		}
+		off += k * 8
+		n -= k
+	}
+	return samples, ticks, nil
+}
+
+// stszCount reads the sample count of a sample size box (stsz or stz2).
+func stszCount(r io.ReaderAt, size int64, b box) (uint64, error) {
+	var h [12]byte // version/flags, sample_size or field_size, sample_count
+	if b.end-b.bodyStart < 12 {
+		return 0, ErrMalformed
+	}
+	if err := readAt(r, size, b.bodyStart, h[:]); err != nil {
 		return 0, err
 	}
-	switch vf[0] {
-	case 0:
-		var p [4]byte
-		if err := readAt(r, size, b.bodyStart+4, p[:]); err != nil {
-			return 0, err
-		}
-		return uint64(binary.BigEndian.Uint32(p[:])), nil
-	case 1:
-		var p [8]byte
-		if err := readAt(r, size, b.bodyStart+4, p[:]); err != nil {
-			return 0, err
-		}
-		return binary.BigEndian.Uint64(p[:]), nil
+	return uint64(binary.BigEndian.Uint32(h[8:12])), nil
+}
+
+// trackTiming is one trak's media header and sample table.
+type trackTiming struct {
+	mediaTS, mediaTicks uint64 // mdhd timescale and duration (0 unknown)
+	haveMdhd            bool
+	haveStts, haveStsz  bool
+	sttsSamples         uint64
+	sttsTicks           uint64
+	stszSamples         uint64
+}
+
+// once returns ErrMalformed when seen is already set, else sets it.
+func once(seen *bool) error {
+	if *seen {
+		return ErrMalformed
 	}
-	return 0, ErrMalformed
+	*seen = true
+	return nil
+}
+
+// readTrackMedia reads a trak's mdia: mdhd and minf/stbl/{stts, stsz|stz2}.
+func readTrackMedia(r io.ReaderAt, size int64, mdia box, tt *trackTiming) error {
+	var haveMinf bool
+	return children(r, size, mdia, func(m box) error {
+		switch m.typ {
+		case "mdhd":
+			if err := once(&tt.haveMdhd); err != nil {
+				return err
+			}
+			ts, d, unknown, err := fullBoxTimes(r, size, m)
+			if err != nil {
+				return err
+			}
+			if ts == 0 {
+				return ErrMalformed
+			}
+			tt.mediaTS = ts
+			if !unknown {
+				tt.mediaTicks = d
+			}
+		case "minf":
+			if err := once(&haveMinf); err != nil {
+				return err
+			}
+			var haveStbl bool
+			return children(r, size, m, func(n box) error {
+				if n.typ != "stbl" {
+					return nil
+				}
+				if err := once(&haveStbl); err != nil {
+					return err
+				}
+				return children(r, size, n, func(t box) error {
+					var err error
+					switch t.typ {
+					case "stts":
+						if err := once(&tt.haveStts); err != nil {
+							return err
+						}
+						tt.sttsSamples, tt.sttsTicks, err = sttsTicks(r, size, t)
+					case "stsz", "stz2":
+						if err := once(&tt.haveStsz); err != nil {
+							return err
+						}
+						tt.stszSamples, err = stszCount(r, size, t)
+					}
+					return err
+				})
+			})
+		}
+		return nil
+	})
 }
 
 func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
@@ -341,18 +473,15 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 		haveMvhd   bool
 		movieTS    uint64
 		movieTicks uint64
-		mehdTicks  uint64
-		trackTicks []uint64        // tkhd durations, movie timescale
-		mediaDurs  []time.Duration // mdhd durations, converted
-		tracks     int
+		trackTicks []uint64 // tkhd durations, movie timescale
+		tracks     []trackTiming
 	)
 	err := children(r, size, moov, func(b box) error {
 		switch b.typ {
 		case "mvhd":
-			if haveMvhd {
-				return ErrMalformed
+			if err := once(&haveMvhd); err != nil {
+				return err
 			}
-			haveMvhd = true
 			ts, d, unknown, err := fullBoxTimes(r, size, b)
 			if err != nil {
 				return err
@@ -365,25 +494,19 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 				movieTicks = d
 			}
 		case "mvex":
-			return children(r, size, b, func(c box) error {
-				if c.typ != "mehd" {
-					return nil
-				}
-				d, err := mehdDuration(r, size, c)
-				if err != nil {
-					return err
-				}
-				mehdTicks = d
-				return nil
-			})
+			return ErrFragmented
 		case "trak":
-			tracks++
-			if tracks > maxTracks {
+			if len(tracks) >= maxTracks {
 				return ErrMalformed
 			}
-			return children(r, size, b, func(c box) error {
+			var tt trackTiming
+			var haveTkhd, haveMdia bool
+			err := children(r, size, b, func(c box) error {
 				switch c.typ {
 				case "tkhd":
+					if err := once(&haveTkhd); err != nil {
+						return err
+					}
 					d, unknown, err := tkhdDuration(r, size, c)
 					if err != nil {
 						return err
@@ -392,51 +515,35 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 						trackTicks = append(trackTicks, d)
 					}
 				case "mdia":
-					return children(r, size, c, func(m box) error {
-						if m.typ != "mdhd" {
-							return nil
-						}
-						ts, d, unknown, err := fullBoxTimes(r, size, m)
-						if err != nil {
-							return err
-						}
-						if ts == 0 {
-							return ErrMalformed
-						}
-						if unknown || d == 0 {
-							return nil
-						}
-						md, ok := ticksToDuration(d, ts)
-						if !ok {
-							return ErrMalformed
-						}
-						mediaDurs = append(mediaDurs, md)
-						return nil
-					})
+					if err := once(&haveMdia); err != nil {
+						return err
+					}
+					return readTrackMedia(r, size, c, &tt)
 				}
 				return nil
 			})
+			if err != nil {
+				return err
+			}
+			// Every track needs its media timescale and a sample table
+			// whose timing covers every sample it sizes.
+			if !tt.haveMdhd || !tt.haveStts || !tt.haveStsz || tt.sttsSamples != tt.stszSamples {
+				return ErrMalformed
+			}
+			tracks = append(tracks, tt)
 		}
 		return nil
 	})
 	if err != nil {
 		return 0, err
 	}
-	if !haveMvhd {
+	if !haveMvhd || len(tracks) == 0 {
 		return 0, ErrMalformed
 	}
-	ticks := movieTicks
-	if ticks == 0 {
-		ticks = mehdTicks
-	}
-	if ticks == 0 {
-		return 0, ErrNoDuration
-	}
-	best, ok := ticksToDuration(ticks, movieTS)
-	if !ok {
-		return 0, ErrMalformed
-	}
-	for _, t := range trackTicks {
+	// The stated duration: the longest header.
+	var stated time.Duration
+	ticks := append([]uint64{movieTicks}, trackTicks...)
+	for _, t := range ticks {
 		if t == 0 {
 			continue
 		}
@@ -444,12 +551,33 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 		if !ok {
 			return 0, ErrMalformed
 		}
-		best = max(best, d)
+		stated = max(stated, d)
 	}
-	for _, d := range mediaDurs {
-		best = max(best, d)
+	// The media's own timing: each track's sample durations.
+	var media time.Duration
+	for _, tt := range tracks {
+		if tt.mediaTicks != 0 {
+			d, ok := ticksToDuration(tt.mediaTicks, tt.mediaTS)
+			if !ok {
+				return 0, ErrMalformed
+			}
+			stated = max(stated, d)
+		}
+		if tt.sttsTicks != 0 {
+			d, ok := ticksToDuration(tt.sttsTicks, tt.mediaTS)
+			if !ok {
+				return 0, ErrMalformed
+			}
+			media = max(media, d)
+		}
 	}
-	return best, nil
+	if stated == 0 {
+		return 0, ErrNoDuration
+	}
+	if media > stated+DurationTolerance {
+		return 0, ErrDurationMismatch
+	}
+	return stated, nil
 }
 
 // ---- WebM -----------------------------------------------------------------
@@ -462,6 +590,11 @@ const (
 	ebmlIDTimecodeScale  = 0x2AD7B1
 	ebmlIDDuration       = 0x4489
 	ebmlIDVoid           = 0xEC
+	ebmlIDCluster        = 0x1F43B675
+	ebmlIDTimecode       = 0xE7
+	ebmlIDSimpleBlock    = 0xA3
+	ebmlIDBlockGroup     = 0xA0
+	ebmlIDBlock          = 0xA1
 	defaultTimecodeScale = 1_000_000 // ns per tick
 )
 
@@ -606,34 +739,144 @@ func probeWebM(r io.ReaderAt, size int64) (Info, error) {
 	return Info{Container: ContainerWebM, ContentType: ContentTypeWebM, Duration: d}, nil
 }
 
-// segmentDuration finds Segment/Info and reads Duration x TimecodeScale.
-// Info must come before any unknown-size child (a live Cluster), since the
-// scan cannot skip past one.
+// segmentDuration reads Segment/Info's Duration x TimecodeScale and
+// checks it against the Clusters: the latest Cluster Timecode plus Block
+// timecode may not run past it by more than DurationTolerance. Every
+// Segment child must have a known size: a live recording (unknown-size
+// Clusters) has no trustworthy length.
 func segmentDuration(r io.ReaderAt, size int64, seg element) (time.Duration, error) {
+	var (
+		info     *element
+		clusters int
+		lastTick uint64 // latest block time, in TimecodeScale ticks
+		budget   = maxWebMElements
+	)
 	off := seg.dataStart
 	for i := 0; off < seg.end; i++ {
-		if i >= maxEBMLElements {
-			return 0, ErrNoDuration
+		if i >= maxSegmentChildren {
+			return 0, ErrMalformed
 		}
 		e, err := nextElement(r, size, off, seg.end)
 		if err != nil {
 			return 0, err
 		}
-		if e.id == ebmlIDInfo {
-			if e.unknown {
-				return 0, ErrMalformed
-			}
-			return infoDuration(r, size, e)
-		}
 		if e.unknown {
 			return 0, ErrNoDuration
 		}
+		switch e.id {
+		case ebmlIDInfo:
+			if info != nil {
+				return 0, ErrMalformed
+			}
+			ee := e
+			info = &ee
+		case ebmlIDCluster:
+			clusters++
+			end, err := clusterEnd(r, size, e, &budget)
+			if err != nil {
+				return 0, err
+			}
+			lastTick = max(lastTick, end)
+		}
 		off = e.end
 	}
-	return 0, ErrNoDuration
+	if info == nil {
+		return 0, ErrNoDuration
+	}
+	d, scale, err := infoDuration(r, size, *info)
+	if err != nil {
+		return 0, err
+	}
+	if clusters == 0 {
+		return 0, ErrMalformed
+	}
+	hi, ns := bits.Mul64(lastTick, scale)
+	if hi != 0 || ns > uint64(MaxDuration) {
+		return 0, ErrDurationMismatch
+	}
+	if time.Duration(ns) > d+DurationTolerance {
+		return 0, ErrDurationMismatch
+	}
+	return d, nil
 }
 
-func infoDuration(r io.ReaderAt, size int64, info element) (time.Duration, error) {
+// clusterEnd returns a Cluster's latest block time in TimecodeScale ticks:
+// its Timecode plus the largest timecode of its SimpleBlocks and Blocks.
+func clusterEnd(r io.ReaderAt, size int64, cl element, budget *int) (uint64, error) {
+	var (
+		tc     uint64
+		haveTC bool
+		rel    int64
+	)
+	blockRel := func(e element) error {
+		// A Block starts with the track number (a vint), then a signed
+		// 16-bit timecode relative to the Cluster's.
+		_, n, _, err := readVint(r, size, e.dataStart, e.end, false)
+		if err != nil {
+			return err
+		}
+		var t [2]byte
+		if e.end-e.dataStart < int64(n)+2 {
+			return ErrMalformed
+		}
+		if err := readAt(r, size, e.dataStart+int64(n), t[:]); err != nil {
+			return err
+		}
+		rel = max(rel, int64(int16(binary.BigEndian.Uint16(t[:]))))
+		return nil
+	}
+	walk := func(parent element, fn func(element) error) error {
+		off := parent.dataStart
+		for i := 0; off < parent.end; i++ {
+			*budget--
+			if i >= maxClusterChildren || *budget < 0 {
+				return ErrMalformed
+			}
+			e, err := nextElement(r, size, off, parent.end)
+			if err != nil || e.unknown {
+				return ErrMalformed
+			}
+			if err := fn(e); err != nil {
+				return err
+			}
+			off = e.end
+		}
+		return nil
+	}
+	err := walk(cl, func(e element) error {
+		switch e.id {
+		case ebmlIDTimecode:
+			n := e.end - e.dataStart
+			if haveTC || n < 1 || n > 8 {
+				return ErrMalformed
+			}
+			var buf [8]byte
+			if err := readAt(r, size, e.dataStart, buf[8-n:]); err != nil {
+				return err
+			}
+			tc, haveTC = binary.BigEndian.Uint64(buf[:]), true
+		case ebmlIDSimpleBlock:
+			return blockRel(e)
+		case ebmlIDBlockGroup:
+			return walk(e, func(b element) error {
+				if b.id == ebmlIDBlock {
+					return blockRel(b)
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if !haveTC || tc > math.MaxUint64-uint64(rel) {
+		return 0, ErrMalformed
+	}
+	return tc + uint64(rel), nil
+}
+
+func infoDuration(r io.ReaderAt, size int64, info element) (time.Duration, uint64, error) {
 	scale := uint64(defaultTimecodeScale)
 	var (
 		dur     float64
@@ -642,61 +885,61 @@ func infoDuration(r io.ReaderAt, size int64, info element) (time.Duration, error
 	off := info.dataStart
 	for i := 0; off < info.end; i++ {
 		if i >= maxEBMLElements {
-			return 0, ErrMalformed
+			return 0, 0, ErrMalformed
 		}
 		e, err := nextElement(r, size, off, info.end)
 		if err != nil || e.unknown {
-			return 0, ErrMalformed
+			return 0, 0, ErrMalformed
 		}
 		n := e.end - e.dataStart
 		switch e.id {
 		case ebmlIDTimecodeScale:
 			if n < 1 || n > 8 {
-				return 0, ErrMalformed
+				return 0, 0, ErrMalformed
 			}
 			var buf [8]byte
 			if err := readAt(r, size, e.dataStart, buf[8-n:]); err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 			scale = binary.BigEndian.Uint64(buf[:])
 			if scale == 0 {
-				return 0, ErrMalformed
+				return 0, 0, ErrMalformed
 			}
 		case ebmlIDDuration:
 			switch n {
 			case 4:
 				var buf [4]byte
 				if err := readAt(r, size, e.dataStart, buf[:]); err != nil {
-					return 0, err
+					return 0, 0, err
 				}
 				dur = float64(math.Float32frombits(binary.BigEndian.Uint32(buf[:])))
 			case 8:
 				var buf [8]byte
 				if err := readAt(r, size, e.dataStart, buf[:]); err != nil {
-					return 0, err
+					return 0, 0, err
 				}
 				dur = math.Float64frombits(binary.BigEndian.Uint64(buf[:]))
 			default:
-				return 0, ErrMalformed
+				return 0, 0, ErrMalformed
 			}
 			haveDur = true
 		}
 		off = e.end
 	}
 	if off != info.end {
-		return 0, ErrMalformed
+		return 0, 0, ErrMalformed
 	}
 	if !haveDur {
-		return 0, ErrNoDuration
+		return 0, 0, ErrNoDuration
 	}
 	ns := dur * float64(scale)
 	if math.IsNaN(ns) || math.IsInf(ns, 0) || ns <= 0 || ns > float64(MaxDuration) {
-		return 0, ErrMalformed
+		return 0, 0, ErrMalformed
 	}
 	// A positive duration under one nanosecond truncates to 0.
 	d := time.Duration(ns)
 	if d <= 0 {
-		return 0, ErrMalformed
+		return 0, 0, ErrMalformed
 	}
-	return d, nil
+	return d, scale, nil
 }

@@ -331,7 +331,11 @@ func blockStaleJournalAdoptions(dir string) error {
 	if err := removeJournalAdoptMarker(dir, replica.JournalAdoptPendingFile); err != nil {
 		slog.Error("CRITICAL replication standby: stale adopt.pending not removed", "error", err)
 		if blockErr != nil {
-			return fmt.Errorf("stale adopt.pending in %s neither blocked (%v) nor removed (make the directory writable, or once the former primary is known stopped write adopt.blocked or remove adopt.pending by hand): %w", dir, blockErr, err)
+			what := "stale adopt.pending"
+			if !ok {
+				what = "adoption markers (unreadable)"
+			}
+			return fmt.Errorf("%s in %s neither blocked (%v) nor removed (make the directory searchable and writable, or once the former primary is known stopped write adopt.blocked or remove adopt.pending by hand): %w", what, filepath.Base(dir), blockErr, err)
 		}
 	}
 	return nil

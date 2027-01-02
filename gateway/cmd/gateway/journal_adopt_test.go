@@ -819,6 +819,30 @@ func TestStandbyStartFailsClosedOnAnUnblockableStaleAdoption(t *testing.T) {
 	if pending, blocked := markerFiles(live); !pending || blocked {
 		t.Fatalf("pending=%v blocked=%v: the test did not make both writes fail", pending, blocked)
 	}
+	// An existing but unreadable adopt.blocked still wins over a pending one
+	// that cannot be removed: the start goes on, both markers stay.
+	if err := os.Chmod(live, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	blockedPath := filepath.Join(live, replica.JournalAdoptBlockedFile)
+	if err := os.WriteFile(blockedPath, []byte("{}"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(live, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newStandbyJournal(replicationOptions{Role: roleStandby}, db, http.DefaultClient); err != nil {
+		t.Fatalf("start refused although an (unreadable) adopt.blocked wins: %v", err)
+	}
+	if pending, blocked := markerFiles(live); !pending || !blocked {
+		t.Fatalf("pending=%v blocked=%v, want both kept", pending, blocked)
+	}
+	if err := os.Chmod(live, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(blockedPath); err != nil {
+		t.Fatal(err)
+	}
 	// A directory that cannot be searched: adopt.blocked cannot even be
 	// looked up, so it is not known to win; still refused.
 	if err := os.Chmod(live, 0o600); err != nil {
@@ -997,7 +1021,7 @@ func TestPruneAdoptedJournalMirrors(t *testing.T) {
 	}
 	protect := mk(n + ".adopted.5")
 	keep = append(keep, protect)
-	gone := []string{mk(n + ".adopted.700"), mk(n + ".adopted.700-1"), mk(n + ".held.adopted.100")}
+	gone := []string{mk(n + ".adopted.700-9"), mk(n + ".adopted.700-10"), mk(n + ".held.adopted.100")}
 	if err := writeJournalAdoptMarker(filepath.Join(parent, n+".adopted.50"), replica.JournalAdoptBlockedFile, journalAdoptMarker{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1014,7 +1038,7 @@ func TestPruneAdoptedJournalMirrors(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(parent, n+".adopted.30"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// keep splits 700 from 700-1 (the later one of that second is kept).
+	// keep splits 700-10 from 700-9 (the later one of that second is kept).
 	if removed, err := pruneAdoptedJournalMirrors(base, 3, protect); err != nil || removed != 2 {
 		t.Fatalf("keep 3: removed %d err %v, want 2", removed, err)
 	}

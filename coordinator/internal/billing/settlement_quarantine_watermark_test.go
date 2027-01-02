@@ -7,8 +7,8 @@ import (
 )
 
 // #355 P1.5 follow-up: the settlement quarantine sweeps are bounded by a persisted
-// checked-through watermark, and credits written after their check are
-// rechecked through a trigger-fed queue.
+// checked-through watermark, and credits the ledger writers change after
+// their check are rechecked through a queue.
 
 func quarantineWatermark(t *testing.T, store *Store) int64 {
 	t.Helper()
@@ -104,58 +104,64 @@ func TestSettlementQuarantineWatermark_ChecksLateAndLaterCredits(t *testing.T) {
 	}
 }
 
-// A credit at or below the watermark that is written after its check is
-// queued by the triggers and rechecked by the next run; an unchanged one is
-// not re-read.
-func TestSettlementQuarantineWatermark_RecheckQueue(t *testing.T) {
+func recheckQueued(t *testing.T, store *Store, id int64) int64 {
+	t.Helper()
+	return scalar(t, store.db, `SELECT COUNT(*) FROM ledger_settlement_quarantine_recheck WHERE request_credit_id = ?`, id)
+}
+
+// A verified receipt that rewrites a checked credit queues it, and the next
+// run rechecks it; a credit written by anything else is not re-read by the
+// sweeps (they are bounded by the watermark).
+func TestSettlementQuarantineWatermark_ReceiptRewriteQueues(t *testing.T) {
 	_, store := newRequestAndBillingStores(t)
 	ctx := context.Background()
 	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	end := start.AddDate(0, 0, 7)
 	cfg := immatureCfg()
-	insertCreditWithOperator(t, store.db, "wm-split-breaks", "provider-a", start.Add(time.Hour), 500)
-	insertCreditWithOperator(t, store.db, "wm-conflict", "provider-a", start.Add(2*time.Hour), 500)
-	insertCreditWithOperator(t, store.db, "wm-unqueued-conflict", "provider-a", start.Add(3*time.Hour), 500)
-	insertCreditWithOperator(t, store.db, "wm-untouched", "provider-a", start.Add(4*time.Hour), 500)
+	insertCreditWithOperator(t, store.db, "wm-receipt", "provider-a", start.Add(time.Hour), 500)
+	insertCreditWithOperator(t, store.db, "wm-at-watermark", "provider-a", start.Add(2*time.Hour), 500)
+	insertCreditWithOperator(t, store.db, "wm-unqueued-split", "provider-a", start.Add(3*time.Hour), 500)
+	insertCreditWithOperator(t, store.db, "wm-unqueued-conflict", "provider-a", start.Add(4*time.Hour), 500)
+	insertCreditWithOperator(t, store.db, "wm-top", "provider-a", start.Add(5*time.Hour), 500)
 	if err := store.RunSettlement(ctx, cfg, start, end); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := quarantineWatermark(t, store), creditID(t, store, "wm-untouched"); got != want {
-		t.Fatalf("watermark=%d want %d", got, want)
+	receipt, top := creditID(t, store, "wm-receipt"), creditID(t, store, "wm-top")
+	if got := quarantineWatermark(t, store); got != top {
+		t.Fatalf("watermark=%d want %d", got, top)
 	}
-	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_settlement_quarantine_recheck`); got != 0 {
-		t.Fatalf("queue rows=%d after the run, want 0", got)
-	}
-	broken, conflict, unqueued := creditID(t, store, "wm-split-breaks"), creditID(t, store, "wm-conflict"), creditID(t, store, "wm-unqueued-conflict")
-	if _, err := store.db.Exec(`UPDATE ledger_operator_credits SET operator_credits = 7 WHERE request_credit_id = ?`, broken); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.db.Exec(`UPDATE ledger_request_credits SET settlement_id = 999 WHERE id IN (?, ?)`, conflict, unqueued); err != nil {
-		t.Fatal(err)
-	}
-	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_settlement_quarantine_recheck WHERE request_credit_id IN (?, ?, ?)`, broken, conflict, unqueued); got != 3 {
-		t.Fatalf("triggers queued %d of the 3 written credits", got)
-	}
-	// Taking one out of the queue shows the sweeps no longer re-read
-	// credits at or below the watermark.
-	if _, err := store.db.Exec(`DELETE FROM ledger_settlement_quarantine_recheck WHERE request_credit_id = ?`, unqueued); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.RunSettlement(ctx, cfg, start, end); err != nil {
-		t.Fatal(err)
-	}
-	for _, c := range []struct {
-		id     int64
-		reason string
-	}{{broken, "operator_split_mismatch"}, {conflict, "conflicting_settlement_id"}} {
-		if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE id = ? AND quarantined = 1 AND quarantine_reason = ? AND settled = 0`, c.id, c.reason); got != 1 {
-			t.Fatalf("queued credit %d not quarantined as %s", c.id, c.reason)
+	// The receipt's figures do not add up: 7 operator + 500 provider != 500.
+	plan := verifiedReceiptCreditPlan{result: BilledRow{GrossCredits: 500, ProviderCredits: 500, OperatorCredits: 7, UsageSource: "provider_reported", FaultFlag: "none"}}
+	for _, id := range []int64{receipt, top} {
+		if ok, err := applyVerifiedReceiptCreditTx(ctx, store.db, id, plan); err != nil || !ok {
+			t.Fatalf("apply receipt to %d: ok=%v err=%v", id, ok, err)
+		}
+		if got := recheckQueued(t, store, id); got != 1 {
+			t.Fatalf("receipt rewrite of credit %d (at or below the watermark) queued %d rows, want 1", id, got)
 		}
 	}
-	if got := scalar(t, store.db, `SELECT quarantined FROM ledger_request_credits WHERE id = ?`, unqueued); got != 0 {
-		t.Fatalf("unqueued credit at the watermark was re-read by a sweep (quarantined=%d)", got)
+	// Written outside the queueing writers: not queued, and not re-read.
+	unqueuedSplit, unqueuedConflict := creditID(t, store, "wm-unqueued-split"), creditID(t, store, "wm-unqueued-conflict")
+	if _, err := store.db.Exec(`UPDATE ledger_operator_credits SET operator_credits = 7 WHERE request_credit_id = ?`, unqueuedSplit); err != nil {
+		t.Fatal(err)
 	}
-	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE request_id = 'wm-untouched' AND quarantined = 0`); got != 1 {
+	if _, err := store.db.Exec(`UPDATE ledger_request_credits SET settlement_id = 999 WHERE id = ?`, unqueuedConflict); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RunSettlement(ctx, cfg, start, end); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{receipt, top} {
+		if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE id = ? AND quarantined = 1 AND quarantine_reason = 'operator_split_mismatch'`, id); got != 1 {
+			t.Fatalf("queued credit %d not quarantined", id)
+		}
+	}
+	for _, id := range []int64{unqueuedSplit, unqueuedConflict} {
+		if got := scalar(t, store.db, `SELECT quarantined FROM ledger_request_credits WHERE id = ?`, id); got != 0 {
+			t.Fatalf("unqueued credit %d at or below the watermark was re-read by a sweep", id)
+		}
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE request_id = 'wm-at-watermark' AND quarantined = 0`); got != 1 {
 		t.Fatal("untouched credit quarantined")
 	}
 	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_settlement_quarantine_recheck`); got != 0 {
@@ -163,8 +169,173 @@ func TestSettlementQuarantineWatermark_RecheckQueue(t *testing.T) {
 	}
 }
 
-// A credit whose split breaks after its check never settles: the queue
-// quarantines it before the eligible set is built.
+// A queued credit left unsettled with a settlement link is quarantined as a
+// conflicting settlement, like the sweep above the watermark would.
+func TestSettlementQuarantineWatermark_QueuedConflictingLink(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 7)
+	cfg := immatureCfg()
+	insertCreditWithOperator(t, store.db, "wm-link", "provider-a", start.Add(time.Hour), 500)
+	if err := store.RunSettlement(ctx, cfg, start, end); err != nil {
+		t.Fatal(err)
+	}
+	id := creditID(t, store, "wm-link")
+	if _, err := store.db.Exec(`UPDATE ledger_request_credits SET settlement_id = 999 WHERE id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO ledger_settlement_quarantine_recheck (request_credit_id) VALUES (?)`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RunSettlement(ctx, cfg, start, end); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE id = ? AND quarantined = 1 AND quarantine_reason = 'conflicting_settlement_id'`, id); got != 1 {
+		t.Fatal("queued credit with a stray settlement link not quarantined")
+	}
+}
+
+// A payout void releases its credits to settle again; it queues them, so a
+// split that broke while they were settled is caught before they settle.
+func TestSettlementQuarantineWatermark_PayoutVoidQueues(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 7)
+	cfg := SettlementConfig{CadenceDays: 7, MinPayoutCredits: 500}
+	insertCreditWithOperator(t, store.db, "wm-void", "provider-a", start.Add(time.Hour), 500)
+	if err := store.RunSettlement(ctx, cfg, start, end); err != nil {
+		t.Fatal(err)
+	}
+	id := creditID(t, store, "wm-void")
+	payoutID := scalar(t, store.db, `SELECT id FROM ledger_payout_ready WHERE provider_id = 'provider-a'`)
+	if _, err := store.db.Exec(`UPDATE ledger_operator_credits SET operator_credits = 7 WHERE request_credit_id = ?`, id); err != nil {
+		t.Fatal(err)
+	}
+	if got := recheckQueued(t, store, id); got != 0 {
+		t.Fatalf("settled credit queued before the void: %d", got)
+	}
+	if out, err := voidPayout(t, store, payoutID); err != nil || !out.Voided {
+		t.Fatalf("void: %+v err=%v", out, err)
+	}
+	if got := recheckQueued(t, store, id); got != 1 {
+		t.Fatalf("released credit queued %d rows, want 1", got)
+	}
+	if err := store.RunSettlement(ctx, cfg, end, end.AddDate(0, 0, 7)); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE id = ? AND quarantined = 1 AND quarantine_reason = 'operator_split_mismatch' AND settled = 0`, id); got != 1 {
+		t.Fatal("released credit with a broken split was not quarantined")
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_payout_ready WHERE status = 'ready'`); got != 0 {
+		t.Fatalf("ready payout rows=%d want 0", got)
+	}
+}
+
+// A payout claim whose source check fails unlinks its stray credits; it
+// queues them, so they are rechecked before they settle.
+func TestSettlementQuarantineWatermark_ClaimVoidQueues(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 7)
+	cfg := SettlementConfig{CadenceDays: 7, MinPayoutCredits: 500}
+	insertCreditWithOperator(t, store.db, "wm-paid", "provider-a", start.Add(time.Hour), 500)
+	insertCreditWithOperator(t, store.db, "wm-stray", "provider-a", end.Add(time.Hour), 500)
+	if err := store.RunSettlement(ctx, cfg, start, end); err != nil {
+		t.Fatal(err)
+	}
+	payoutID := scalar(t, store.db, `SELECT id FROM ledger_payout_ready WHERE provider_id = 'provider-a'`)
+	if err := store.RunSettlement(ctx, immatureCfg(), end, end.AddDate(0, 0, 7)); err != nil {
+		t.Fatal(err)
+	}
+	stray := creditID(t, store, "wm-stray")
+	if got := quarantineWatermark(t, store); got < stray {
+		t.Fatalf("watermark=%d, want at least %d", got, stray)
+	}
+	// A stray link: unsettled, pointing at the payout, split broken.
+	if _, err := store.db.Exec(`UPDATE ledger_request_credits SET settlement_id = ? WHERE id = ?`, payoutID, stray); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE ledger_operator_credits SET operator_credits = 7 WHERE request_credit_id = ?`, stray); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := store.ClaimPayoutReady(ctx, payoutID, 500, "external-1", "USDC"); err != nil || claimed {
+		t.Fatalf("claim: claimed=%v err=%v, want a failed source check", claimed, err)
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE id = ? AND settlement_id IS NULL AND settled = 0`, stray); got != 1 {
+		t.Fatal("claim void did not unlink the stray credit")
+	}
+	if got := recheckQueued(t, store, stray); got != 1 {
+		t.Fatalf("unlinked credit queued %d rows, want 1", got)
+	}
+	if err := store.RunSettlement(ctx, cfg, end, end.AddDate(0, 0, 7)); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE id = ? AND quarantined = 1 AND quarantine_reason = 'operator_split_mismatch' AND settled = 0`, stray); got != 1 {
+		t.Fatal("unlinked credit with a broken split was not quarantined")
+	}
+}
+
+// A queued credit stamped after the window end waits for the run whose
+// window reaches it.
+func TestSettlementQuarantineWatermark_QueueHonoursWindowEnd(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 7)
+	cfg := immatureCfg()
+	insertCreditWithOperator(t, store.db, "wm-later", "provider-a", end.Add(time.Hour), 500)
+	if err := store.RunSettlement(ctx, cfg, end, end.AddDate(0, 0, 7)); err != nil {
+		t.Fatal(err)
+	}
+	id := creditID(t, store, "wm-later")
+	plan := verifiedReceiptCreditPlan{result: BilledRow{GrossCredits: 500, ProviderCredits: 500, OperatorCredits: 7, UsageSource: "provider_reported", FaultFlag: "none"}}
+	if ok, err := applyVerifiedReceiptCreditTx(ctx, store.db, id, plan); err != nil || !ok {
+		t.Fatalf("apply receipt: ok=%v err=%v", ok, err)
+	}
+	if err := store.RunSettlement(ctx, cfg, start, end); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, store.db, `SELECT quarantined FROM ledger_request_credits WHERE id = ?`, id); got != 0 {
+		t.Fatal("older window's run quarantined a credit after its window end")
+	}
+	if got := recheckQueued(t, store, id); got != 1 {
+		t.Fatalf("credit after the window end left the queue (%d rows), want it kept", got)
+	}
+	if err := store.RunSettlement(ctx, cfg, end, end.AddDate(0, 0, 7)); err != nil {
+		t.Fatal(err)
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE id = ? AND quarantined = 1 AND quarantine_reason = 'operator_split_mismatch'`, id); got != 1 {
+		t.Fatal("its own window's run did not quarantine it")
+	}
+	if got := recheckQueued(t, store, id); got != 0 {
+		t.Fatal("queue row kept after its window's run")
+	}
+}
+
+// The watermark never moves back, even when the ledger's highest credits
+// are gone (MAX(id) below it).
+func TestSettlementQuarantineWatermark_NeverMovesBack(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 7)
+	insertCreditWithOperator(t, store.db, "wm-one", "provider-a", start.Add(time.Hour), 500)
+	if _, err := store.db.Exec(`INSERT INTO ledger_settlement_quarantine_watermark (id, checked_through_credit_id, updated_at_utc) VALUES (1, 1000, 'x')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RunSettlement(ctx, immatureCfg(), start, end); err != nil {
+		t.Fatal(err)
+	}
+	if got := quarantineWatermark(t, store); got != 1000 {
+		t.Fatalf("watermark=%d want 1000 (never moves back)", got)
+	}
+}
+
+// A credit whose split a verified receipt breaks after its check never
+// settles: the queue quarantines it before the eligible set is built.
 func TestSettlementQuarantineWatermark_ChangedSplitNeverSettles(t *testing.T) {
 	_, store := newRequestAndBillingStores(t)
 	ctx := context.Background()
@@ -179,8 +350,9 @@ func TestSettlementQuarantineWatermark_ChangedSplitNeverSettles(t *testing.T) {
 	if got := quarantineWatermark(t, store); got < broken {
 		t.Fatalf("watermark=%d, want at least %d", got, broken)
 	}
-	if _, err := store.db.Exec(`UPDATE ledger_operator_credits SET operator_credits = 7 WHERE request_credit_id = ?`, broken); err != nil {
-		t.Fatal(err)
+	plan := verifiedReceiptCreditPlan{result: BilledRow{GrossCredits: 500, ProviderCredits: 500, OperatorCredits: 7, UsageSource: "provider_reported", FaultFlag: "none"}}
+	if ok, err := applyVerifiedReceiptCreditTx(ctx, store.db, broken, plan); err != nil || !ok {
+		t.Fatalf("apply receipt: ok=%v err=%v", ok, err)
 	}
 	if err := store.RunSettlement(ctx, SettlementConfig{CadenceDays: 7, MinPayoutCredits: 500}, start, end); err != nil {
 		t.Fatal(err)
@@ -193,32 +365,6 @@ func TestSettlementQuarantineWatermark_ChangedSplitNeverSettles(t *testing.T) {
 	}
 	if got := scalar(t, store.db, `SELECT source_credit_count FROM ledger_payout_ready WHERE provider_id = 'provider-a'`); got != 1 {
 		t.Fatalf("payout source count=%d want 1", got)
-	}
-}
-
-// New credits (above the watermark) and the run's own settling never fill
-// the queue.
-func TestSettlementQuarantineWatermark_QueueStaysEmptyOnNormalWrites(t *testing.T) {
-	_, store := newRequestAndBillingStores(t)
-	ctx := context.Background()
-	start := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
-	end := start.AddDate(0, 0, 7)
-	insertCreditWithOperator(t, store.db, "wm-a", "provider-a", start.Add(time.Hour), 500)
-	if err := store.RunSettlement(ctx, SettlementConfig{CadenceDays: 7, MinPayoutCredits: 1_000_000}, start, end); err != nil {
-		t.Fatal(err)
-	}
-	insertCreditWithOperator(t, store.db, "wm-b", "provider-a", start.Add(2*time.Hour), 600)
-	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_settlement_quarantine_recheck`); got != 0 {
-		t.Fatalf("a new credit queued %d rows, want 0", got)
-	}
-	if err := store.RunSettlement(ctx, SettlementConfig{CadenceDays: 7, MinPayoutCredits: 500}, start, end); err != nil {
-		t.Fatal(err)
-	}
-	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE settled = 1`); got != 2 {
-		t.Fatalf("settled credits=%d want 2", got)
-	}
-	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_settlement_quarantine_recheck`); got != 0 {
-		t.Fatalf("settling queued %d rows, want 0", got)
 	}
 }
 

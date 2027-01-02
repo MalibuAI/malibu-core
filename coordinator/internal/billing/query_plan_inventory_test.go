@@ -289,6 +289,10 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 		{name: "settlement quarantine recheck split", class: "periodic", src: "code", sql: settlementQuarantineRecheckSplitSQL,
 			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
 		{name: "settlement quarantine recheck clear", class: "periodic", sql: settlementQuarantineRecheckClearSQL},
+		{name: "settlement quarantine recheck queue by credit", class: "hot", src: "code", sql: queueSettlementQuarantineRecheckSQL + `lrc.id = ?`,
+			want: []string{"SEARCH lrc USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "settlement quarantine recheck queue void releases", class: "periodic", src: "code", sql: queueSettlementQuarantineRecheckSQL + `lrc.id IN (SELECT request_credit_id FROM ledger_payout_void_releases WHERE payout_id = ?)`,
+			want: []string{"SEARCH lrc USING INTEGER PRIMARY KEY (rowid=?)"}},
 		{name: "settlement quarantine watermark write", class: "periodic", sql: settlementQuarantineWatermarkWriteSQL},
 		{name: "settlement missed window probe", class: "periodic", src: "settlement.go",
 			sql: `SELECT (SELECT MIN(ts_utc) FROM ledger_request_credits WHERE ts_utc < ?), (SELECT MIN(window_end_utc) FROM ledger_settlement_windows WHERE cadence_days = ?)`},
@@ -993,7 +997,9 @@ UPDATE ledger_request_credits
        )
    )
    AND settled = 0`,
-		"payout source credits":                      `SELECT lrc.id FROM ledger_request_credits lrc WHERE lrc.provider_id = ? AND lrc.settled = 1 AND lrc.settlement_id = ?`,
+		"payout source credits": `SELECT lrc.id FROM ledger_request_credits lrc WHERE lrc.provider_id = ? AND lrc.settled = 1 AND lrc.settlement_id = ?`,
+		// payout.go source re-check void: queues the credits it unlinks.
+		"payout void recheck queue":                  queueSettlementQuarantineRecheckSQL + `lrc.settlement_id = ? AND lrc.settled = 0 AND lrc.quarantined = 0`,
 		"ledger rollup abandoned card-funded payout": ledgerRollupAbandonedCardSQL,
 		"ledger rollup abandoned payout span":        ledgerRollupAbandonedSpanSQL,
 	} {

@@ -860,7 +860,7 @@ func applyVerifiedReceiptCreditTx(ctx context.Context, db settlementReceiptCredi
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return false, err
 	}
-	_, err = db.ExecContext(ctx, `
+	if _, err = db.ExecContext(ctx, `
 UPDATE ledger_operator_credits
    SET gross_credits = ?,
        operator_credits = ?,
@@ -870,8 +870,15 @@ UPDATE ledger_operator_credits
 		result.OperatorCredits,
 		result.FaultFlag,
 		requestCreditID,
-	)
-	return err == nil, err
+	); err != nil {
+		return false, err
+	}
+	// The credit's split changed after the settlement run may have checked
+	// it: queue it for the next run's quarantine recheck.
+	if _, err := db.ExecContext(ctx, queueSettlementQuarantineRecheckSQL+`lrc.id = ?`, requestCreditID); err != nil {
+		return false, fmt.Errorf("queue settlement quarantine recheck: %w", err)
+	}
+	return true, nil
 }
 
 func (s *Store) syncVerifiedReceiptLedgerCreditForAttemptTx(ctx context.Context, db settlementReceiptCreditSyncDB, requestID string, attemptN int64, providerID string) (string, error) {

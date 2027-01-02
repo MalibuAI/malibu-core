@@ -73,6 +73,11 @@ INSERT INTO ledger_reconciliation_runs (
 			sourceSetValid := compensation || src.valid()
 			payoutMatchesSources := compensation || src.matches(sourceCreditCount, grossCredits, providerCredits, operatorCredits)
 			if !sourceSetValid {
+				// The credits this unlinks can settle again: queue them for
+				// the next settlement run's quarantine recheck.
+				if _, err := conn.ExecContext(ctx, queueSettlementQuarantineRecheckSQL+`lrc.settlement_id = ? AND lrc.settled = 0 AND lrc.quarantined = 0`, payoutID); err != nil {
+					return fmt.Errorf("queue settlement quarantine recheck: %w", err)
+				}
 				if _, err := conn.ExecContext(ctx, `
 UPDATE ledger_request_credits
    SET settled = 0,
@@ -446,6 +451,9 @@ SELECT ?, lrc.id, lrc.provider_credits, ?
 UPDATE ledger_request_credits
    SET settled = 0, settlement_id = NULL, updated_at_utc = ?
  WHERE id IN (SELECT request_credit_id FROM ledger_payout_void_releases WHERE payout_id = ?)`, []any{now, payoutID}},
+		// The released credits can settle again: queue them for the next
+		// settlement run's quarantine recheck.
+		{"queue settlement quarantine recheck", queueSettlementQuarantineRecheckSQL + `lrc.id IN (SELECT request_credit_id FROM ledger_payout_void_releases WHERE payout_id = ?)`, []any{payoutID}},
 	} {
 		if _, err := conn.ExecContext(ctx, step.stmt, step.args...); err != nil {
 			return PayoutVoid{}, fmt.Errorf("void payout row: %s: %w", step.what, err)

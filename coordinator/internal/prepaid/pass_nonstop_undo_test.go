@@ -168,3 +168,21 @@ func TestResumePassRefusals(t *testing.T) {
 		})
 	}
 }
+
+// A cancel by the customer and an undo by staff wait for each other.
+func TestCancelPassWaitsForAnUndo(t *testing.T) {
+	svc, store, _, _ := newUnlimitedTestService(t)
+	enablePassForTest(store)
+	unlock := svc.lockPassStop("acct_w")
+	done := make(chan error, 1)
+	go func() { done <- svc.CancelPass(context.Background(), "acct_w") }()
+	select {
+	case err := <-done:
+		t.Fatalf("did not wait: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	unlock()
+	if err := <-done; !errors.Is(err, ErrPassNoSubscription) {
+		t.Fatal(err)
+	}
+}

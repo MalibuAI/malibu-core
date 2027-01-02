@@ -89,9 +89,10 @@ func (s *Store) ensurePlanLockMatchTables(ctx context.Context) error {
 }
 
 // banLockKindSQL leaves out a lock k of the nonstop rule whose Pass does not run
-// any more: the ban did not stop that Pass, the rule did.
+// any more when the ban came: the ban did not stop that Pass, the rule did.
 const banLockKindSQL = `NOT EXISTS (SELECT 1 FROM pass_nonstop_non_renewals nn WHERE nn.lock_id > 0 AND nn.lock_id = k.id
-      AND NOT EXISTS (SELECT 1 FROM pass_subscriptions kp WHERE kp.stripe_subscription_id = nn.stripe_subscription_id AND kp.status IN (` + passLiveStatusSQL + `)))`
+      AND NOT EXISTS (SELECT 1 FROM pass_subscriptions kp WHERE kp.stripe_subscription_id = nn.stripe_subscription_id 
+        AND (kp.status IN (` + passLiveStatusSQL + `) OR kp.canceled_at_ms >= (SELECT CAST(strftime('%s', kb.banned_at_utc) AS INTEGER) * 1000 FROM subscription_bans kb WHERE kb.id = b.id))))`
 
 // Candidates for a lock: account_id, plan, ban_id, lock_id.
 // Non-renewal candidates intentionally do not exclude already-banned accounts:

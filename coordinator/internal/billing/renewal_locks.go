@@ -675,7 +675,7 @@ SELECT id, account_id, plan, source, mode, stripe_subscription_id, note, locked_
 // fixed: with statistics SQLite would walk the whole table.
 const planNonRenewalNoticesSQL = `
 SELECT id, account_id, tier, CASE WHEN ended THEN 'now' ELSE 'period_end' END, CASE WHEN ended THEN ended_ms ELSE runs_to_ms END, locked_at_utc, banned, CASE WHEN operator THEN 'operator' ELSE 'automatic' END,
-       CASE WHEN nonstop THEN '` + PlanNonRenewalReasonNonstop + `' ELSE '' END
+       CASE WHEN nonstop AND NOT ended AND NOT banned THEN '` + PlanNonRenewalReasonNonstop + `' ELSE '' END
   FROM (SELECT *, NOT (mode = 'period_end' AND runs_to_ms > ?2) AS ended FROM (
     SELECT l.id, l.account_id, l.mode, l.locked_at_utc,
            ` + nonstopLockSQL + `l.id)

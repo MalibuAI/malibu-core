@@ -260,8 +260,11 @@ func TestPassNonRenewalStaffRefusalStays(t *testing.T) {
 	if err := planPurchaseAllowedQ(ctx, f.store.db, "acct_m", RenewalLockPlanPass); !errors.Is(err, ErrPlanNotRenewed) {
 		t.Fatalf("a refusal by staff must match: %v", err)
 	}
-	if _, err := f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, f.at(30, 0), "ok", now); !errors.Is(err, ErrPlanNotRenewed) {
-		t.Fatalf("undo under a refusal by staff: %v", err)
+	if u, err := f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, f.at(30, 0), "ok", now); !errors.Is(err, ErrPlanNotRenewed) || u.Changed {
+		t.Fatalf("undo under a refusal by staff: %+v %v", u, err)
+	}
+	for day := 7; day < 12; day++ {
+		f.want(day, "none", "soft") // calm days release neither decision
 	}
 	if c := f.cases()[0]; c.UndoneAtUTC != "" || f.pace() != PassAbusePaceSoft || !errors.Is(f.buyAllowed(), ErrPlanNotRenewed) {
 		t.Fatalf("a refused undo must change nothing: %+v", c)
@@ -407,5 +410,112 @@ func TestPassNonRenewalEmailAndDeclinedRenewal(t *testing.T) {
 	}
 	if u, err := f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, f.at(30, 0), "ok", now); err != nil || !u.Changed || u.TurnRenewalOn {
 		t.Fatalf("undo %+v %v", u, err)
+	}
+}
+
+// A match found after the Pass has ended depends on whether the Pass still ran
+// when all plans were refused.
+func TestPassNonRenewalAndLateMatchOfABan(t *testing.T) {
+	ctx := context.Background()
+	for _, endedBefore := range []bool{false, true} {
+		f := newNonRenewalFixture(t, "enforce", 0, 30)
+		if err := f.store.SetSubscriptionBanMatching(ctx, true, f.day0); err != nil {
+			t.Fatal(err)
+		}
+		mustExecTest(t, f.store, `INSERT OR IGNORE INTO account_card_fingerprints (account_id, card_fingerprint, updated_at_utc) VALUES (?, 'fp_ns', 'x')`, nonstopAcct)
+		mustExecTest(t, f.store, `INSERT INTO pass_subscriptions (account_id, tier, stripe_subscription_id, status, current_period_start_ms, current_period_end_ms, created_at_utc, updated_at_utc)
+VALUES ('acct_m', 'pass', 'sub_m', 'active', ?, ?, '', '')`, f.at(5, 0).UnixMilli(), f.at(35, 0).UnixMilli())
+		f.secondRun(f.at(2, 2))
+		end := func() {
+			if _, err := f.store.SetPassSubscriptionStatus(ctx, "sub_ns", "canceled", true, f.day0.UnixMilli(), f.at(9, 0).UnixMilli(), f.at(9, 0).UnixMilli(), f.at(9, 0)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		banAt, locks := f.at(8, 0), []PlanLock{{RenewalLockPlanPass, RenewalLockModePeriodEnd, "sub_ns"}}
+		if endedBefore {
+			end()
+			banAt, locks = f.at(10, 0), nil
+		}
+		if _, err := f.store.BanSubscriptions(ctx, nonstopAcct, "fraud", banAt, locks...); err != nil {
+			t.Fatal(err)
+		}
+		if !endedBefore {
+			end()
+		}
+		mustExecTest(t, f.store, `INSERT INTO account_card_fingerprints (account_id, card_fingerprint, updated_at_utc) VALUES ('acct_m', 'fp_ns', 'x')`)
+		if err := f.store.RefreshSubscriptionBans(ctx, f.at(11, 0)); err != nil {
+			t.Fatal(err)
+		}
+		if n := scalar(t, f.store.db, `SELECT COUNT(*) FROM subscription_ban_matches WHERE account_id = 'acct_m'`); n != 1 {
+			t.Fatalf("endedBefore=%v: the ban must match, got %d", endedBefore, n)
+		}
+		stopped, err := f.store.PlanStopped(ctx, "acct_m", RenewalLockPlanPass, "sub_m")
+		if err != nil || stopped == endedBefore {
+			t.Fatalf("endedBefore=%v: stopped %v %v", endedBefore, stopped, err)
+		}
+	}
+}
+
+// After staff cleared the pace a repeat is still one, but the customer is warned
+// again before the renewal can stop.
+func TestPassNonRenewalStartsOverAfterStaffClearThePace(t *testing.T) {
+	f := newNonRenewalFixture(t, "enforce", 0, 30)
+	f.use(0, 6, 50)
+	f.use(1, 6, 50)
+	f.want(1, "slow", "soft")
+	if err := f.store.RecordPassNonstopWarning(context.Background(), f.notices(1)[0].ID, f.at(2, 2)); err != nil {
+		t.Fatal(err)
+	}
+	f.setPace(PassAbusePaceNone, f.at(3, 0))
+	f.use(4, 6, 50)
+	f.use(5, 6, 50)
+	f.want(4, "none", "none")
+	f.want(5, "slow_repeat", "soft")
+	if c := f.cases(); len(c) != 0 {
+		t.Fatalf("cases %+v", c)
+	}
+	if n := f.notices(5); len(n) != 1 {
+		t.Fatalf("the customer must be warned again: %+v", n)
+	}
+}
+
+func TestPassNonRenewalUndoAtDeepPace(t *testing.T) {
+	ctx := context.Background()
+	f := newNonRenewalFixture(t, "enforce", 0, 30)
+	f.cfg.AbusePacing.AutoNonRenewOnDeep = true
+	f.store.SetPassPlanConfig(f.cfg)
+	f.secondRun(f.at(2, 2))
+	f.setPace(PassAbusePaceDeep, f.at(7, 1))
+	undo := func() PassNonRenewalUndo {
+		t.Helper()
+		u, err := f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, f.at(30, 0), "ok", f.at(7, 2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	if u := undo(); !u.Changed || !u.Deep || u.TurnRenewalOn || f.pace() != PassAbusePaceDeep {
+		t.Fatalf("undo %+v", u)
+	}
+	f.setPace(PassAbusePaceNone, f.at(7, 3))
+	if u := undo(); u.Changed || u.Deep || !u.TurnRenewalOn {
+		t.Fatalf("after the pace was cleared: %+v", u)
+	}
+}
+
+// An account that is refused everything gets the general email.
+func TestPassNonRenewalNoticeUnderABan(t *testing.T) {
+	ctx := context.Background()
+	f := newNonRenewalFixture(t, "enforce", 0, 30)
+	f.secondRun(f.at(2, 2))
+	now := f.at(7, 2)
+	if _, err := f.store.SetPassSubscriptionStatus(ctx, "sub_ns", "active", true, f.day0.UnixMilli(), f.at(60, 0).UnixMilli(), 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.BanSubscriptions(ctx, nonstopAcct, "fraud", now); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.store.ListPlanNonRenewalNotices(ctx, 0, 10, now); err != nil || len(n) != 1 || !n[0].Banned || n[0].Reason != "" {
+		t.Fatalf("notices %+v %v", n, err)
 	}
 }

@@ -439,6 +439,7 @@ func (s *Service) CancelPass(ctx context.Context, accountID string) error {
 	if !ok {
 		return ErrPassCardUnavailable
 	}
+	defer s.lockPassStop(accountID)()
 	now := s.now().UTC()
 	sub, found, err := ps.GetPassSubscriptionByAccount(ctx, accountID, now)
 	if err != nil {

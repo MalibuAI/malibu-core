@@ -290,10 +290,7 @@ func (s *Service) stopPass(ctx context.Context, accountID, subID string, atOnce 
 	if !ok {
 		return ErrPassCardUnavailable
 	}
-	v, _ := s.passStopLocks.LoadOrStore(accountID, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
-	mu.Lock()
-	defer mu.Unlock()
+	defer s.lockPassStop(accountID)()
 	if stillStopped != nil {
 		active, err := stillStopped(ctx, subID)
 		if err != nil || !active {
@@ -350,6 +347,17 @@ var _ passUndoStore = (*billing.Store)(nil)
 // ErrPassNotResumable: the undo is saved, but this Pass cannot renew again.
 var ErrPassNotResumable = errors.New("prepaid: pass renewal cannot be turned back on")
 
+// ErrPassDeepPace: the undo is saved, but renewal stays off at the deep pace.
+var ErrPassDeepPace = errors.New("prepaid: pass is at the deep pace")
+
+// lockPassStop keeps changes of the account's Pass renewal apart in this process.
+func (s *Service) lockPassStop(accountID string) (unlock func()) {
+	v, _ := s.passStopLocks.LoadOrStore(strings.TrimSpace(accountID), &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 // UndoPassNonstopNonRenewal lifts a non-renewal by the nonstop rule and turns
 // renewal back on in Stripe if it was on before the decision. The ledger is
 // written first and stays when Stripe fails: repeating the call finishes it.
@@ -358,9 +366,14 @@ func (s *Service) UndoPassNonstopNonRenewal(ctx context.Context, accountID strin
 	if !ok {
 		return false, ErrRenewalLockStoreUnavailable
 	}
+	// Held from the ledger to Stripe, so a stop or a cancel by the customer comes
+	// either before the undo, which then sees it, or after it and wins.
+	defer s.lockPassStop(accountID)()
 	undo, err := us.UndoPassNonstopNonRenewal(ctx, accountID, exemptUntil, note, s.now().UTC())
 	if err == nil && undo.Ended {
 		err = ErrPassNotResumable
+	} else if err == nil && undo.Deep {
+		err = ErrPassDeepPace
 	}
 	if err != nil || !undo.TurnRenewalOn {
 		return undo.Changed, err
@@ -373,18 +386,14 @@ func (s *Service) UndoPassNonstopNonRenewal(ctx context.Context, accountID strin
 	return undo.Changed, us.RecordPassRenewalRestored(stripeCtx, undo.ID, s.now().UTC())
 }
 
-// resumePass clears cancel_at_period_end on a paid, running Pass. It takes the
-// lock of stopPass, so a stop that comes later turns renewal off again.
+// resumePass clears cancel_at_period_end on a paid, running Pass. The caller
+// holds lockPassStop, so a stop that comes later turns renewal off again.
 func (s *Service) resumePass(ctx context.Context, accountID, subID string) error {
 	ps, ss, ok := s.passCard()
 	ls, lok := s.store.(renewalLockStore)
 	if !ok || !lok || ss == nil {
 		return ErrPassCardUnavailable
 	}
-	v, _ := s.passStopLocks.LoadOrStore(accountID, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
-	mu.Lock()
-	defer mu.Unlock()
 	// A later charge must be one that the account may make.
 	bal, err := s.store.PrepaidBalanceFor(ctx, accountID)
 	if err != nil {

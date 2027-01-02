@@ -599,14 +599,14 @@ type PassNonstopNotice struct {
 // record as sent. A Pass that is back at its normal pace, or whose pace somebody
 // else has taken over since, is not listed, and neither is one that the account's
 // plan lock already stops.
-const passNonstopNoticesSQL = `
+var passNonstopNoticesSQL = `
 SELECT e.id, e.account_id, p.tier, e.created_at_ms, p.payg_fallback
   FROM pass_pace_events e
   JOIN pass_subscriptions p ON p.stripe_subscription_id = e.stripe_subscription_id
  WHERE e.source = 'nonstop' AND e.to_pace = 'soft'
    AND NOT EXISTS (SELECT 1 FROM pass_pace_events w JOIN pass_nonstop_warnings s ON s.event_id = w.id
         WHERE w.account_id = e.account_id AND w.id <= e.id AND w.created_at_ms > e.created_at_ms - ?5
-          AND w.id > (` + passNonstopUndoneSQL + `e.account_id))
+          AND w.id > ` + passWarningsFromSQL("e.account_id") + `)
    AND NOT EXISTS (SELECT 1 FROM plan_renewal_locks l WHERE l.account_id = e.account_id AND l.plan = 'pass' AND l.source = 'operator' AND l.released_at_utc = '' AND ` + lockCountsSQL + `)
    AND e.created_at_ms > ?1 AND +e.id > ?2
    AND p.abuse_pace_tier = 'soft' AND p.status IN (` + passLiveStatusSQL + `) AND p.current_period_end_ms > ?3

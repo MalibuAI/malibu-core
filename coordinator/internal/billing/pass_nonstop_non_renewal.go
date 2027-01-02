@@ -68,10 +68,17 @@ CREATE TRIGGER IF NOT EXISTS pass_nonstop_non_renewals_no_delete
 BEFORE DELETE ON pass_nonstop_non_renewals BEGIN SELECT RAISE(ABORT, 'pass_nonstop_non_renewals is append-only'); END;
 `
 
+// passWarningsFromSQL is the pace event of the account up to which a sent warning
+// does not count any more: a slowdown that an undo covers, or a pace that staff
+// cleared.
+func passWarningsFromSQL(account string) string {
+	return `MAX((` + passNonstopUndoneSQL + account + `),
+    COALESCE((SELECT MAX(c.id) FROM pass_pace_events c WHERE c.account_id = ` + account + ` AND c.source = 'operator' AND c.to_pace = 'none'), 0))`
+}
+
 const (
 	// passNonstopUndoneSQL ends with the account: the newest slowdown that an undo
-	// covers. It and everything before it count for nothing any more, neither as a
-	// first time nor as a warning.
+	// covers. It and everything before it is no first time any more.
 	passNonstopUndoneSQL = `SELECT COALESCE(MAX(u.event_id), 0) FROM pass_nonstop_non_renewals u WHERE u.undone_at_ms > 0 AND u.account_id = `
 	// nonstopLockSQL ends with the id of a lock: the nonstop rule decided it.
 	nonstopLockSQL = `EXISTS (SELECT 1 FROM pass_nonstop_non_renewals nn WHERE nn.lock_id > 0 AND nn.lock_id = `
@@ -80,16 +87,21 @@ const (
 	passPeriodBookedSQL = `
 SELECT EXISTS(SELECT 1 FROM pass_subscription_invoices WHERE stripe_subscription_id = ?1 AND granted = 1
    AND CAST(strftime('%s', created_at_utc) AS INTEGER) * 1000 >= ?2 - 10000)`
+	// passNonstopStoppedSQL: the rule decided not to renew the Pass, and that or a
+	// refusal by staff that replaced it still holds.
 	passNonstopStoppedSQL = `
-SELECT EXISTS(SELECT 1 FROM pass_nonstop_non_renewals n CROSS JOIN plan_renewal_locks l ON l.id = n.lock_id
- WHERE n.account_id = ? AND n.stripe_subscription_id = ? AND n.lock_id > 0 AND l.released_at_utc = '')`
-	// The newest slowdown by the rule inside the window whose email was sent
-	// before the nonstop use began.
-	passNonstopWarnedSQL = `
-SELECT w.sent_at_ms FROM pass_pace_events e JOIN pass_nonstop_warnings w ON w.event_id = e.id
- WHERE e.account_id = ?1 AND e.source = 'nonstop' AND +e.created_at_ms > ?2 AND e.to_pace = 'soft' AND w.sent_at_ms < ?3 AND e.id > (` + passNonstopUndoneSQL + `?1)
- ORDER BY e.id DESC LIMIT 1`
+SELECT EXISTS(SELECT 1 FROM pass_nonstop_non_renewals n
+ WHERE n.account_id = ?1 AND n.stripe_subscription_id = ?2 AND n.lock_id > 0 AND n.undone_at_ms = 0
+   AND EXISTS (SELECT 1 FROM plan_renewal_locks l INDEXED BY idx_plan_renewal_locks_operator
+        WHERE l.account_id = ?1 AND l.plan = 'pass' AND l.source = 'operator' AND l.released_at_utc = '' AND ` + lockCountsSQL + `))`
 )
+
+// passNonstopWarnedSQL is the newest slowdown by the rule inside the window whose
+// email was sent before the nonstop use began.
+var passNonstopWarnedSQL = `
+SELECT w.sent_at_ms FROM pass_pace_events e JOIN pass_nonstop_warnings w ON w.event_id = e.id
+ WHERE e.account_id = ?1 AND e.source = 'nonstop' AND +e.created_at_ms > ?2 AND e.to_pace = 'soft' AND w.sent_at_ms < ?3 AND e.id > ` + passWarningsFromSQL("?1") + `
+ ORDER BY e.id DESC LIMIT 1`
 
 // decidePassNonRenewalTx decides, in the transaction that slows sub for the
 // second time, whether the Pass is still renewed. Stripe is not called here: the
@@ -261,6 +273,7 @@ type PassNonRenewalUndo struct {
 	SubscriptionID string
 	TurnRenewalOn  bool
 	Ended          bool // the Pass is over: the customer can only buy a new one
+	Deep           bool // the pace is deep, so renewal stays off until it is cleared
 	Changed        bool
 }
 
@@ -321,14 +334,21 @@ INSERT INTO pass_nonstop_exemptions (account_id, until_ms, note, created_at_ms) 
 			out.Ended = restoredMs == 0
 			return nil
 		}
-		out.TurnRenewalOn = wasOn && restoredMs == 0
+		pace := strings.ToLower(strings.TrimSpace(sub.AbusePaceTier))
+		// A deep pace ends the renewal by its own rule.
+		ap := s.PassPlanConfig().AbusePacing
+		out.Deep = wasOn && restoredMs == 0 && pace == PassAbusePaceDeep && ap.Enabled && ap.AutoNonRenewOnDeep
+		out.TurnRenewalOn = wasOn && restoredMs == 0 && !out.Deep
 		owner, _, err := passPaceOwnerQ(ctx, conn, sub)
-		if err != nil || !out.Changed || owner != passPaceSourceNonstop || strings.ToLower(strings.TrimSpace(sub.AbusePaceTier)) != PassAbusePaceSoft {
+		if err != nil || !out.Changed || owner != passPaceSourceNonstop || pace != PassAbusePaceSoft {
 			return err // somebody else slowed it, or it is at its normal pace
 		}
 		return changePassPaceTx(ctx, conn, sub, PassAbusePaceNone, passPaceSourceOperator, note, false, now)
 	})
-	return out, err
+	if err != nil {
+		return PassNonRenewalUndo{}, err
+	}
+	return out, nil
 }
 
 // RecordPassRenewalDeclined notes that the customer cancelled the Pass, so that

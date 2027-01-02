@@ -28,11 +28,11 @@ API_URL = "https://api.malibu.tech/v1/chat/completions"
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
 MAX_MODELS = 3
 MAX_ATTEMPTS = 3
-ATTEMPT_TIMEOUT = 180  # seconds, per HTTP attempt
+ATTEMPT_TIMEOUT = 210  # seconds, per HTTP attempt
 BACKOFF = (10, 25)  # seconds before attempts 2 and 3
-MAX_DIFF_BYTES = 120_000
+MAX_DIFF_BYTES = 200_000
 MAX_AGENTS_BYTES = 40_000
-MAX_TOKENS = 16_000
+MAX_TOKENS = 48_000
 MAX_FINDINGS = 30
 MAX_FIELD_CHARS = {"summary": 2_000, "file": 300, "title": 200, "body": 2_000}
 MAX_COMMENT_CHARS = 60_000
@@ -335,20 +335,30 @@ def call_model(messages: list[dict], models: list[str], api_key: str, *, url: st
                 raise ReviewError(f"model request failed with HTTP {code}")
             choice = (body.get("choices") or [{}])[0]
             content = (choice.get("message") or {}).get("content")
+            finish_reason = choice.get("finish_reason", "-")
             usage = body.get("usage") or {}
             log(f"attempt={attempt} model={model} status={status} elapsed={clock() - started:.1f}s "
+                f"finish_reason={finish_reason} "
                 f"prompt_tokens={usage.get('prompt_tokens', '-')} completion_tokens={usage.get('completion_tokens', '-')}")
             try:
                 return parse_review(content), model
             except TransientError as exc:
-                # Ask once more for clean JSON with the bad reply in context; no backoff needed.
+                # Ask once more for clean JSON without backoff.
                 last_error = str(exc)
                 log(f"attempt={attempt} model={model} invalid_output={exc}")
-                convo = list(messages) + [
-                    {"role": "assistant", "content": (content or "")[:20_000]},
-                    {"role": "user", "content": "That reply was not a valid JSON object in the required shape. "
-                                                "Reply again with only the JSON object."},
-                ]
+                if not isinstance(content, str) or not content.strip():
+                    # Empty output (e.g. reasoning exhausted max_tokens before emitting content):
+                    # omit the empty assistant turn so the retry does not repeat the same loop.
+                    convo = list(messages) + [
+                        {"role": "user", "content": "Your previous attempt returned an empty response. "
+                                                    "Keep reasoning concise and reply immediately with only the JSON object."},
+                    ]
+                else:
+                    convo = list(messages) + [
+                        {"role": "assistant", "content": content[:20_000]},
+                        {"role": "user", "content": "That reply was not a valid JSON object in the required shape. "
+                                                    "Reply again with only the JSON object."},
+                    ]
                 continue
         except TransientError as exc:
             last_error = str(exc)

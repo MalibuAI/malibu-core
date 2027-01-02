@@ -1,10 +1,14 @@
 package dbimport
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
+	"github.com/augstar/macprovider-gateway/internal/replica"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 )
 
@@ -61,4 +65,100 @@ func PrintJournalStatus(w io.Writer, s JournalStatus) {
 	}
 	fmt.Fprintf(w, "journal %s: unsealed=%d quarantined=%d malformed=%d torn_tails=%d\n",
 		s.Dir, s.Unsealed, s.Quarantined, s.Malformed, s.TornTails)
+}
+
+// Adoption states of a journal mirror, as -journal-status prints them.
+const (
+	MirrorAdoptionNone    = "none"
+	MirrorAdoptionPending = "pending"
+	MirrorAdoptionBlocked = "blocked"
+)
+
+// JournalMirrorStatus is the read-only view of a standby's mirror of a
+// former primary's settlement journal (or of the copy held aside). Its
+// counts are informational: a standby mirror of a serving primary always
+// has effects in flight. What fails the check is a mirror that awaits
+// adoption: its effects may be money that reached no database.
+type JournalMirrorStatus struct {
+	JournalStatus
+	Held           bool
+	Adoption       string
+	Reason         string
+	SourceDatabase string
+}
+
+// AwaitsAdoption reports whether the mirror carries an adoption marker or
+// is held aside (the new primary loads a held mirror blocked).
+func (s JournalMirrorStatus) AwaitsAdoption() bool {
+	return s.Present && (s.Held || s.Adoption != MirrorAdoptionNone)
+}
+
+// ReadJournalMirrorStatus reads the mirror directory dir and its adoption
+// marker, read-only like ReadJournalStatus.
+func ReadJournalMirrorStatus(dir string) (JournalMirrorStatus, error) {
+	return readJournalMirrorStatus(dir, false)
+}
+
+// ReadJournalHeldMirrorStatus reads the held copy of the mirror dir.
+func ReadJournalHeldMirrorStatus(dir string) (JournalMirrorStatus, error) {
+	return readJournalMirrorStatus(replica.JournalMirrorHeldDir(dir), true)
+}
+
+func readJournalMirrorStatus(dir string, held bool) (JournalMirrorStatus, error) {
+	js, err := ReadJournalStatus(dir)
+	s := JournalMirrorStatus{JournalStatus: js, Held: held, Adoption: MirrorAdoptionNone}
+	if err != nil || !s.Present {
+		return s, err
+	}
+	// Blocked wins over pending, as in the adopter.
+	for _, m := range []struct{ file, state string }{
+		{replica.JournalAdoptBlockedFile, MirrorAdoptionBlocked},
+		{replica.JournalAdoptPendingFile, MirrorAdoptionPending},
+	} {
+		path := filepath.Join(dir, m.file)
+		fi, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		s.Adoption, s.Reason = m.state, "marker_unreadable"
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() > 64<<10 {
+			return s, nil
+		}
+		raw, err := os.ReadFile(path)
+		var marker struct {
+			Reason         string `json:"reason"`
+			SourceDatabase string `json:"source_database"`
+		}
+		if err == nil && json.Unmarshal(raw, &marker) == nil {
+			s.Reason, s.SourceDatabase = marker.Reason, marker.SourceDatabase
+		}
+		break
+	}
+	if held && s.Adoption == MirrorAdoptionNone {
+		s.Adoption, s.Reason = MirrorAdoptionBlocked, "held_while_standby"
+	}
+	if s.SourceDatabase == "" {
+		if src, ok, err := replica.ReadJournalMirrorSource(dir); err == nil && ok {
+			s.SourceDatabase = src.DatabaseID
+		}
+	}
+	return s, nil
+}
+
+// PrintJournalMirrorStatus writes one line for a mirror; an absent held
+// copy prints nothing.
+func PrintJournalMirrorStatus(w io.Writer, s JournalMirrorStatus) {
+	name := "journal mirror"
+	if s.Held {
+		if !s.Present {
+			return
+		}
+		name = "held journal mirror"
+	}
+	if !s.Present {
+		fmt.Fprintf(w, "%s %s: absent\n", name, s.Dir)
+		return
+	}
+	fmt.Fprintf(w, "%s %s: adoption=%s reason=%s source_database=%s unsealed=%d quarantined=%d\n",
+		name, s.Dir, s.Adoption, s.Reason, s.SourceDatabase, s.Unsealed, s.Quarantined)
 }

@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/dbimport"
+	"github.com/augstar/macprovider-gateway/internal/replica"
 )
 
 // Exit codes of the one-shot database-transfer modes
@@ -18,12 +20,15 @@ const (
 	// exitFailed: the mode could not run or refused.
 	exitFailed = 1
 	// exitJournalPending: -journal-status found unsealed, quarantined or
-	// unreadable settlement-journal records.
+	// unreadable settlement-journal records, or a journal mirror awaiting
+	// adoption.
 	exitJournalPending = 3
 )
 
 // runJournalStatus is -journal-status <dir>. It never opens the journal for
-// writing and never takes the instance lock.
+// writing and never takes the instance lock. It also reports the journal
+// mirror beside dir (replica.JournalMirrorDirName) and its held copy: one
+// that awaits adoption fails the check like an unsealed effect.
 func runJournalStatus(dir string, stdout, stderr io.Writer) int {
 	status, err := dbimport.ReadJournalStatus(dir)
 	if err != nil {
@@ -31,10 +36,23 @@ func runJournalStatus(dir string, stdout, stderr io.Writer) int {
 		return exitFailed
 	}
 	dbimport.PrintJournalStatus(stdout, status)
+	code := exitOK
 	if !status.Clean() {
-		return exitJournalPending
+		code = exitJournalPending
 	}
-	return exitOK
+	mirror := filepath.Join(filepath.Dir(filepath.Clean(dir)), replica.JournalMirrorDirName)
+	for _, read := range []func(string) (dbimport.JournalMirrorStatus, error){dbimport.ReadJournalMirrorStatus, dbimport.ReadJournalHeldMirrorStatus} {
+		ms, err := read(mirror)
+		if err != nil {
+			fmt.Fprintf(stderr, "journal-status: mirror: %v\n", err)
+			return exitFailed
+		}
+		dbimport.PrintJournalMirrorStatus(stdout, ms)
+		if ms.AwaitsAdoption() {
+			code = exitJournalPending
+		}
+	}
+	return code
 }
 
 // runExportDB is -export-db <src> -export-out <file>. The key goes to stdout

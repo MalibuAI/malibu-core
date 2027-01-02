@@ -211,6 +211,56 @@ func TestJournalAdoptAfterPeerGonePromote(t *testing.T) {
 	}
 }
 
+// A database imported or replaced under a pending mirror gets a new identity
+// at startup (StartGeneration). The automatic adoption must then block as
+// source_mismatch and re-drive nothing into it, across a restart too.
+func TestJournalAdoptPendingMirrorOfAnotherMainDatabaseBlocks(t *testing.T) {
+	h := newAdoptHarness(t)
+	src, _, err := replica.ReadJournalMirrorSource(h.mirror)
+	if err != nil || src.DatabaseID == "" {
+		t.Fatalf("mirror source %+v %v", src, err)
+	}
+	h.p.srv.Close() // the primary is gone: adopt.pending
+	h.promoteWith(t, `{"dry_run":false,"sync_final":false}`)
+	if pending, blocked := markerFiles(h.mirror); !pending || blocked {
+		t.Fatalf("setup: pending=%v blocked=%v, want adopt.pending", pending, blocked)
+	}
+	// As after a db-import: the identity file no longer matches, the
+	// primary's start makes a new one.
+	if err := os.Remove(h.db + replica.IdentitySuffix); err != nil {
+		t.Fatal(err)
+	}
+	id, renewed, err := replica.StartGeneration(context.Background(), h.db)
+	if mid, _, _ := replica.ParseGeneration(id.String()); err != nil || !renewed || mid == src.DatabaseID {
+		t.Fatalf("setup: new identity %s renewed=%v err=%v", id, renewed, err)
+	}
+	for restart := range 2 {
+		a, calls := h.primary(t)
+		a.startup(context.Background())
+		if st := a.status(); st.State != router.JournalAdoptionBlocked || st.Reason != adoptBlockedSourceMismatch || st.Pending() != 0 {
+			t.Fatalf("start %d: status %+v, want blocked source_mismatch", restart, st)
+		}
+		if n := usageRows(t, h.db); n != 0 || *calls != 0 {
+			t.Fatalf("start %d: usage rows %d, coordinator calls %d: another database's effects were re-driven", restart, n, *calls)
+		}
+		m, ok, err := readJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile)
+		if pending, _ := markerFiles(h.mirror); pending || err != nil || !ok || m.Reason != adoptBlockedSourceMismatch || m.SourceDatabase != src.DatabaseID {
+			t.Fatalf("start %d: adopt.blocked %+v ok=%v err=%v pending=%v", restart, m, ok, err, pending)
+		}
+		if dirs := adoptedDirs(t, h.mirror); len(dirs) != 0 {
+			t.Fatalf("start %d: mirror renamed as adopted: %v", restart, dirs)
+		}
+		res, err := journal.ScanDir(h.mirror)
+		if err != nil || len(res.Unsealed) != len(h.p.keys) {
+			t.Fatalf("start %d: mirror unsealed %d err %v, want all %d effects untouched", restart, len(res.Unsealed), err, len(h.p.keys))
+		}
+		if _, err := a.trigger(context.Background(), true); !isAdoptRefusal(err, "journal_mirror_not_adoptable") {
+			t.Fatalf("start %d: forced trigger: %v", restart, err)
+		}
+		a.close()
+	}
+}
+
 func isAdoptRefusal(err error, code string) bool {
 	var e *router.JournalAdoptionError
 	return errors.As(err, &e) && e.Code == code

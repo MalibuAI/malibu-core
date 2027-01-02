@@ -500,6 +500,12 @@ func (a *journalAdopter) openLocked() error {
 		_ = lock.Unlock()
 		return a.blockLocked(adoptBlockedPlannedMark)
 	}
+	// As trigger does: only this primary's main database adopts. A database
+	// imported or replaced under an old marker has another identity.
+	if id, err := a.mainID(); err != nil || id != src.DatabaseID {
+		_ = lock.Unlock()
+		return a.blockLocked(adoptBlockedSourceMismatch)
+	}
 	j, err := a.open(a.dir)
 	if err != nil {
 		_ = lock.Unlock()

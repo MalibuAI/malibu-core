@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -145,14 +147,32 @@ func cluster(tc uint32, rels ...int16) []byte {
 	return ebml(ebmlIDCluster, parts...)
 }
 
+// webmTracks is a Tracks element: track 1 is video (no DefaultDuration)
+// unless entries are given.
+func webmTracks(entries ...[]byte) []byte {
+	if len(entries) == 0 {
+		entries = [][]byte{trackEntry(1, 1, 0)}
+	}
+	return ebml(ebmlIDTracks, entries...)
+}
+
+// trackEntry is a TrackEntry; defaultDur 0 leaves DefaultDuration out.
+func trackEntry(num, typ byte, defaultDur uint64, extra ...[]byte) []byte {
+	parts := [][]byte{ebml(ebmlIDTrackNumber, []byte{num}), ebml(ebmlIDTrackType, []byte{typ})}
+	if defaultDur != 0 {
+		parts = append(parts, ebml(ebmlIDDefaultDur, u64(defaultDur)))
+	}
+	return ebml(ebmlIDTrackEntry, append(parts, extra...)...)
+}
+
 // webmFile is a WebM with the given Info and one Cluster at 0 ms.
 func webmFile(info []byte) []byte {
-	return bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, ebml(0x114D9B74), info, cluster(0, 0, 40))}, nil)
+	return bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, ebml(0x114D9B74), info, webmTracks(), cluster(0, 0, 40))}, nil)
 }
 
 // webmClusters is a WebM with the given Info and Clusters.
 func webmClusters(info []byte, clusters ...[]byte) []byte {
-	return bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, append([][]byte{info}, clusters...)...)}, nil)
+	return bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, append([][]byte{info, webmTracks()}, clusters...)...)}, nil)
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -342,12 +362,12 @@ func TestProbeWebM(t *testing.T) {
 		{"float64 duration", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, u32(1000000)), ebml(ebmlIDDuration, f64(4200)))), 4200 * time.Millisecond},
 		{"float32 duration", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDDuration, f32(12500)))), 12500 * time.Millisecond},
 		{"custom timecode scale", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, []byte{0x03, 0xE8}), ebml(ebmlIDDuration, f64(6_500_000)))), 6500 * time.Millisecond},
-		{"unknown-size segment", bytes.Join([][]byte{webmHeader("webm"), ebmlUnknown(ebmlIDSegment, ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(3000))), cluster(0, 0))}, nil), 3 * time.Second},
-		{"void before segment", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDVoid, make([]byte, 4)), ebml(ebmlIDSegment, ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(2000))), cluster(0, 0))}, nil), 2 * time.Second},
+		{"unknown-size segment", bytes.Join([][]byte{webmHeader("webm"), ebmlUnknown(ebmlIDSegment, ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(3000))), webmTracks(), cluster(0, 0))}, nil), 3 * time.Second},
+		{"void before segment", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDVoid, make([]byte, 4)), ebml(ebmlIDSegment, ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(2000))), webmTracks(), cluster(0, 0))}, nil), 2 * time.Second},
 		{"clusters up to the duration", webmClusters(ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(9000))), cluster(0, 0, 40), cluster(5000, 0, 3960)), 9 * time.Second},
 		{"block group within tolerance", webmClusters(ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(2000))),
 			ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(1000)), ebml(ebmlIDBlockGroup, ebml(ebmlIDBlock, []byte{0x81, 0x05, 0xDC, 0x80}, make([]byte, 4))))), 2 * time.Second},
-		{"info after clusters", webmClusters(cluster(0, 0, 900), ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(1000)))), time.Second},
+		{"default duration counted", webmClusters(ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(2000))), cluster(0, 0, 1960)), 2 * time.Second},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -406,12 +426,19 @@ func TestProbeWebMRefusals(t *testing.T) {
 	}{
 		{"no duration", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, u32(1000000)))), ErrNoDuration},
 		{"no info", webmFile(nil), ErrNoDuration},
-		{"cluster of unknown size", bytes.Join([][]byte{webmHeader("webm"), ebmlUnknown(ebmlIDSegment, info, ebmlUnknown(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0))))}, nil), ErrNoDuration},
-		{"no cluster", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, info)}, nil), ErrMalformed},
+		{"cluster of unknown size", bytes.Join([][]byte{webmHeader("webm"), ebmlUnknown(ebmlIDSegment, info, webmTracks(), ebmlUnknown(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0))))}, nil), ErrNoDuration},
+		{"no cluster", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, info, webmTracks())}, nil), ErrMalformed},
+		{"no tracks, empty cluster", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, info, ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0))))}, nil), ErrMalformed},
+		{"no tracks, empty cluster", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, info, ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0))))}, nil), ErrMalformed},
+		{"no tracks", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, info, cluster(0, 0))}, nil), ErrMalformed},
+		{"tracks after a cluster", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, info, cluster(0, 0), webmTracks())}, nil), ErrMalformed},
+		{"two tracks elements", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, info, webmTracks(), webmTracks(), cluster(0, 0))}, nil), ErrMalformed},
+		{"block on an unknown track", webmClusters(info, ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0)), ebml(ebmlIDSimpleBlock, []byte{0x82, 0, 0, 0x80}))), ErrMalformed},
 		{"cluster without timecode", webmClusters(info, ebml(ebmlIDCluster, simpleBlock(0))), ErrMalformed},
 		{"cluster with two timecodes", webmClusters(info, ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0)), ebml(ebmlIDTimecode, u32(1)))), ErrMalformed},
 		{"short block", webmClusters(info, ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0)), ebml(ebmlIDSimpleBlock, []byte{0x81, 0x00}))), ErrMalformed},
 		{"garbage in a cluster", webmClusters(info, ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0)), []byte{0, 0, 0})), ErrMalformed},
+		{"info after clusters", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, webmTracks(), cluster(0, 0, 900), ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(1000))))}, nil), ErrNoDuration},
 		{"two infos", webmClusters(info, ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(45000))), cluster(0, 0)), ErrMalformed},
 		{"matroska doctype", bytes.Join([][]byte{webmHeader("matroska"), ebml(ebmlIDSegment, info)}, nil), ErrUnknownContainer},
 		{"nan duration", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(math.NaN())))), ErrMalformed},
@@ -420,8 +447,8 @@ func TestProbeWebMRefusals(t *testing.T) {
 		{"timecode scale 0", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDTimecodeScale, []byte{0}), ebml(ebmlIDDuration, f64(5)))), ErrMalformed},
 		{"odd duration width", webmFile(ebml(ebmlIDInfo, ebml(ebmlIDDuration, []byte{1, 2}))), ErrMalformed},
 		{"trailing bytes", append(webmFile(info), 0x42), ErrMalformed},
-		{"two segments", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, info, cluster(0, 0)), ebml(ebmlIDSegment, info, cluster(0, 0))}, nil), ErrMalformed},
-		{"other top-level element", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDCluster), ebml(ebmlIDSegment, info, cluster(0, 0))}, nil), ErrMalformed},
+		{"two segments", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, info, webmTracks(), cluster(0, 0)), ebml(ebmlIDSegment, info, webmTracks(), cluster(0, 0))}, nil), ErrMalformed},
+		{"other top-level element", bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDCluster), ebml(ebmlIDSegment, info, webmTracks(), cluster(0, 0))}, nil), ErrMalformed},
 		{"no segment", webmHeader("webm"), ErrMalformed},
 	}
 	for _, tc := range cases {
@@ -481,7 +508,7 @@ func FuzzProbe(f *testing.F) {
 	f.Fuzz(func(t *testing.T, b []byte) {
 		info, err := probe(b)
 		if err != nil {
-			for _, want := range []error{ErrUnknownContainer, ErrMalformed, ErrNoDuration, ErrFragmented, ErrDurationMismatch} {
+			for _, want := range []error{ErrUnknownContainer, ErrMalformed, ErrNoDuration, ErrFragmented, ErrDurationMismatch, ErrUnsupportedTiming} {
 				if errors.Is(err, want) {
 					return
 				}
@@ -497,4 +524,135 @@ func FuzzProbe(f *testing.F) {
 			t.Fatalf("accepted unknown content type %q", info.ContentType)
 		}
 	})
+}
+
+// elst is an edit list of (segment, media_time, rate) entries, version 0.
+func elst(entries ...[3]int64) []byte {
+	body := [][]byte{{0, 0, 0, 0}, u32(uint32(len(entries)))}
+	for _, e := range entries {
+		body = append(body, u32(uint32(e[0])), u32(uint32(int32(e[1]))), u32(uint32(e[2])))
+	}
+	return mp4Box("edts", mp4Box("elst", body...))
+}
+
+const rate1 = 1 << 16
+
+// editedFile is an MP4 whose headers say 2 s over a track holding media
+// of sampleMs with the given edts.
+func editedFile(edts []byte, sampleMs uint32, extra ...[]byte) []byte {
+	table := mp4Box("stbl", append([][]byte{stts(1, sampleMs), stsz(1)}, extra...)...)
+	return bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000),
+		trak(tkhd0(2000), edts, mdia(1000, sampleMs, table))), mdat(8)}, nil)
+}
+
+// Edit lists can replay or stretch media: only one rate-1 edit (after an
+// optional empty lead-in) is accepted, and it is the track's length.
+func TestProbeMP4EditLists(t *testing.T) {
+	// A stream-copy trim: 6 s of samples (pre-roll included), one 2 s edit.
+	if got, err := probe(editedFile(elst([3]int64{2000, 4000, rate1}), 6000)); err != nil || got.Duration != 2*time.Second {
+		t.Fatalf("one edit over longer media = %+v, %v; want 2 s", got, err)
+	}
+	if got, err := probe(editedFile(elst([3]int64{300, -1, rate1}, [3]int64{1700, 0, rate1}), 1700)); err != nil || got.Duration != 2*time.Second {
+		t.Fatalf("lead-in and edit = %+v, %v; want 2 s", got, err)
+	}
+	for name, tc := range map[string]struct {
+		file []byte
+		want error
+	}{
+		"22 replays of 2 s":        {editedFile(elst([3]int64{2000, 0, rate1}, [3]int64{2000, 0, rate1}), 2000), ErrUnsupportedTiming},
+		"half-speed edit":          {editedFile(elst([3]int64{2000, 0, rate1 / 2}), 2000), ErrUnsupportedTiming},
+		"empty edit last":          {editedFile(elst([3]int64{2000, 0, rate1}, [3]int64{2000, -1, rate1}), 2000), ErrUnsupportedTiming},
+		"two lead-ins":             {editedFile(elst([3]int64{100, -1, rate1}, [3]int64{100, -1, rate1}, [3]int64{1800, 0, rate1}), 1800), ErrUnsupportedTiming},
+		"no entries":               {editedFile(elst(), 2000), ErrUnsupportedTiming},
+		"edit past the headers":    {editedFile(elst([3]int64{45000, 0, rate1}), 45000), ErrDurationMismatch},
+		"lead-in past the header":  {editedFile(elst([3]int64{30000, -1, rate1}, [3]int64{2000, 0, rate1}), 2000), ErrDurationMismatch},
+		"entry count past the box": {editedFile(mp4Box("edts", mp4Box("elst", []byte{0, 0, 0, 0}, u32(3), u32(2000), u32(0), u32(rate1))), 2000), ErrMalformed},
+		// Composition offsets delay samples past the headers.
+		"ctts 40 s": {editedFile(nil, 2000, mp4Box("ctts", []byte{0, 0, 0, 0}, u32(1), u32(1), u32(40000))), ErrDurationMismatch},
+	} {
+		if got, err := probe(tc.file); !errors.Is(err, tc.want) {
+			t.Fatalf("%s = %+v, %v; want %v", name, got, err, tc.want)
+		}
+	}
+	// A small composition offset (B-frames) is fine.
+	if got, err := probe(editedFile(nil, 2000, mp4Box("ctts", []byte{0, 0, 0, 0}, u32(1), u32(1), u32(80)))); err != nil || got.Duration != 2*time.Second {
+		t.Fatalf("ctts 80 ms = %+v, %v", got, err)
+	}
+}
+
+// WebM timing the probe cannot measure is refused; block durations and
+// laced audio frames count toward the end time.
+func TestProbeWebMTrackTiming(t *testing.T) {
+	info := ebml(ebmlIDInfo, ebml(ebmlIDDuration, f64(2000)))
+	seg := func(tracks []byte, clusters ...[]byte) []byte {
+		return bytes.Join([][]byte{webmHeader("webm"), ebml(ebmlIDSegment, append([][]byte{info, tracks}, clusters...)...)}, nil)
+	}
+	laced := func(track byte, frames byte) []byte {
+		return ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0)), ebml(ebmlIDSimpleBlock, []byte{0x80 | track, 0, 0, 0x82, frames - 1}, make([]byte, 8)))
+	}
+	scaled := func(f float64) []byte { return webmTracks(trackEntry(1, 1, 0, ebml(ebmlIDTrackTimeScale, f64(f)))) }
+	for name, tc := range map[string]struct {
+		file []byte
+		want error
+	}{
+		"track time scale 22.5": {seg(scaled(22.5), cluster(0, 0)), ErrUnsupportedTiming},
+		"track time scale 0.5":  {seg(scaled(0.5), cluster(0, 0)), ErrUnsupportedTiming},
+		"laced video":           {seg(webmTracks(), laced(1, 4)), ErrUnsupportedTiming},
+		// 200 laced audio frames of 20 ms: 4 s under a 2 s Duration.
+		"laced audio past the duration": {seg(webmTracks(trackEntry(1, 1, 0), trackEntry(2, 2, 20_000_000)), laced(2, 200)), ErrDurationMismatch},
+		"block duration 30 s": {seg(webmTracks(), ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0)),
+			ebml(ebmlIDBlockGroup, ebml(ebmlIDBlock, []byte{0x81, 0, 0, 0}, make([]byte, 4)), ebml(ebmlIDBlockDuration, u32(30000))))), ErrDurationMismatch},
+		"default duration 30 s":       {seg(webmTracks(trackEntry(1, 1, 30_000_000_000)), cluster(0, 0)), ErrDurationMismatch},
+		"block group without a block": {seg(webmTracks(), ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0)), ebml(ebmlIDBlockGroup, ebml(ebmlIDBlockDuration, u32(10))))), ErrMalformed},
+		"track number 0":              {seg(webmTracks(trackEntry(0, 1, 0)), cluster(0, 0)), ErrMalformed},
+		"duplicate track number":      {seg(webmTracks(trackEntry(1, 1, 0), trackEntry(1, 2, 0)), cluster(0, 0)), ErrMalformed},
+	} {
+		if got, err := probe(tc.file); !errors.Is(err, tc.want) {
+			t.Fatalf("%s = %+v, %v; want %v", name, got, err, tc.want)
+		}
+	}
+	for name, file := range map[string][]byte{
+		"track time scale 1":   seg(scaled(1), cluster(0, 0)),
+		"laced audio in range": seg(webmTracks(trackEntry(1, 1, 0), trackEntry(2, 2, 20_000_000)), laced(2, 50)),
+		"block duration in range": seg(webmTracks(), ebml(ebmlIDCluster, ebml(ebmlIDTimecode, u32(0)),
+			ebml(ebmlIDBlockGroup, ebml(ebmlIDBlock, []byte{0x81, 0, 0, 0}, make([]byte, 4)), ebml(ebmlIDBlockDuration, u32(2000))))),
+	} {
+		if got, err := probe(file); err != nil || got.Duration != 2*time.Second {
+			t.Fatalf("%s = %+v, %v; want 2 s", name, got, err)
+		}
+	}
+}
+
+// Real files written by ffmpeg (testdata/): plain clips and a stream-copy
+// trim pass with their real length; an MP4 whose edit list replays 2 s of
+// media 22 times (about 44 s decoded) and a WebM with TrackTimecodeScale
+// 22.5 (about 45 s decoded) are refused, though their headers and
+// ffprobe's format duration say 2 s.
+func TestProbeFFmpegFiles(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join("testdata", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	for name, want := range map[string]time.Duration{
+		"base.mp4":  2 * time.Second,
+		"base.webm": 2 * time.Second,
+	} {
+		if got, err := probe(read(name)); err != nil || got.Duration != want {
+			t.Fatalf("%s = %+v, %v; want %v", name, got, err, want)
+		}
+	}
+	// ffmpeg -ss 4 -t 2 -c copy of a 10 s clip: ffprobe reports 2.4 s
+	// (GOP pre-roll is kept as samples outside the edit).
+	if got, err := probe(read("trim.mp4")); err != nil || got.Duration < 2*time.Second || got.Duration > 2500*time.Millisecond {
+		t.Fatalf("trim.mp4 = %+v, %v; want about 2.4 s", got, err)
+	}
+	for _, name := range []string{"elst22.mp4", "tts22.webm"} {
+		if got, err := probe(read(name)); !errors.Is(err, ErrUnsupportedTiming) {
+			t.Fatalf("%s = %+v, %v; want ErrUnsupportedTiming", name, got, err)
+		}
+	}
 }

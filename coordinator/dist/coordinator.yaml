@@ -700,17 +700,17 @@ billing:
       prompt_cache_hit_credits_per_mtok: 250000
       completion_credits_per_mtok: 24990000
     gpt-6.2-sol:
-      prompt_credits_per_mtok: 1150000
-      prompt_cache_hit_credits_per_mtok: 100000
-      completion_credits_per_mtok: 2690000
+      prompt_credits_per_mtok: 1690000
+      prompt_cache_hit_credits_per_mtok: 85000
+      completion_credits_per_mtok: 8450000
     moonshotai/kimi-k3:
       prompt_credits_per_mtok: 1990000
       prompt_cache_hit_credits_per_mtok: 250000
       completion_credits_per_mtok: 9950000
     moonshotai/kimi-k3.1-pro:
-      prompt_credits_per_mtok: 400000
-      prompt_cache_hit_credits_per_mtok: 170000
-      completion_credits_per_mtok: 2880000
+      prompt_credits_per_mtok: 650000
+      prompt_cache_hit_credits_per_mtok: 68000
+      completion_credits_per_mtok: 3250000
     moonshotai/kimi-k3.1-pro-highspeed:
       prompt_credits_per_mtok: 1790000
       prompt_cache_hit_credits_per_mtok: 180000

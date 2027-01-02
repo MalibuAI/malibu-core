@@ -200,7 +200,7 @@ func TestNewHTTP1TransportSettings(t *testing.T) {
 	if tr.ForceAttemptHTTP2 || tr.Protocols == nil || !tr.Protocols.HTTP1() || tr.Protocols.HTTP2() || len(tr.TLSNextProto) != 0 || tr.TLSNextProto == nil {
 		t.Fatalf("HTTP/2 not disabled: force=%v protocols=%v next=%v", tr.ForceAttemptHTTP2, tr.Protocols, tr.TLSNextProto)
 	}
-	if tr.MaxIdleConnsPerHost != 256 || tr.MaxIdleConns != 512 || tr.IdleConnTimeout != 50*time.Second || tr.MaxConnsPerHost != 0 {
+	if tr.MaxIdleConnsPerHost != 512 || tr.MaxIdleConns != 1024 || tr.IdleConnTimeout != 50*time.Second || tr.MaxConnsPerHost != 0 {
 		t.Fatalf("pool = %d/%d/%s max %d", tr.MaxIdleConnsPerHost, tr.MaxIdleConns, tr.IdleConnTimeout, tr.MaxConnsPerHost)
 	}
 	if tr.Proxy == nil || tr.DialContext == nil || tr.TLSHandshakeTimeout == 0 {

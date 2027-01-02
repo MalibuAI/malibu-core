@@ -63,10 +63,12 @@ func (sellerTestWallets) Summary(_ context.Context, sa string, _ int) (sellermar
 }
 
 type sellerTestEnv struct {
-	h            http.Handler
-	key          string
-	store        *sellermarket.Store
-	sellerMode   atomic.Value
+	h          http.Handler
+	key        string
+	store      *sellermarket.Store
+	sellerMode atomic.Value
+	// sellerGate releases a "hold" seller stream after its first token.
+	sellerGate   chan struct{}
 	sellerHits   atomic.Int32
 	malibuHits   atomic.Int32
 	admit        atomic.Value // routedBillingAdmitResponse
@@ -99,7 +101,7 @@ func (e *sellerTestEnv) lastClose(t *testing.T) routedBillingCloseRequest {
 
 func newSellerTestEnv(t *testing.T, mutate ...func(*config.Config)) *sellerTestEnv {
 	t.Helper()
-	e := &sellerTestEnv{}
+	e := &sellerTestEnv{sellerGate: make(chan struct{})}
 	e.sellerMode.Store("ok")
 	e.holdSellerMode.Store("ok")
 	e.admit.Store(routedBillingAdmitResponse{
@@ -139,6 +141,17 @@ func newSellerTestEnv(t *testing.T, mutate ...func(*config.Config)) *sellerTestE
 		switch mode := e.sellerMode.Load().(string); mode {
 		case "ok":
 			completion(w, body["stream"] == true, "from seller")
+		case "hold":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"from seller"}}]}`+"\n\n")
+			w.(http.Flusher).Flush()
+			select {
+			case <-e.sellerGate:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]`+goodUsage+`}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		case "nousage":
 			completionWithUsage(w, body["stream"] == true, "from seller", "")
 		case "absurd":

@@ -44,6 +44,46 @@ type chatRequest struct {
 	PromptCacheKey      json.RawMessage   `json:"prompt_cache_key"`
 	User                json.RawMessage   `json:"user"`
 	Provider            json.RawMessage   `json:"provider"`
+
+	// toolLoopKnown records that toolLoop holds the message shape
+	// requestHasToolLoop looks for, kept when forgetPrompt drops Messages.
+	toolLoopKnown bool
+	toolLoop      bool
+}
+
+// sameBytes reports whether a and b are the same slice of the same array
+// (a rewrite that changed nothing returns its input).
+func sameBytes(a, b []byte) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
+// forgetPrompt drops the prompt-sized fields (json.Unmarshal copies every
+// RawMessage, so they are a second copy of the body). Only a frame that no
+// longer reads them calls it: after a routed stream has committed and the
+// request body is released (body_budget.go, requestBodyRelease).
+func (c *chatRequest) forgetPrompt() { c.Messages, c.Tools = nil, nil }
+
+// parsedBytes is the size of every field json.Unmarshal copied from the
+// body: the prompt fields and the other raw fields.
+func (c *chatRequest) parsedBytes() int64 {
+	return c.promptBytes() + int64(len(c.Models)+len(c.MaxCompletionTokens)+len(c.StreamOptions)+
+		len(c.ResponseFormat)+len(c.PromptCacheKey)+len(c.User)+len(c.Provider))
+}
+
+// promptBytes is the size of the fields forgetPrompt drops.
+func (c *chatRequest) promptBytes() int64 {
+	n := int64(len(c.Tools))
+	for _, m := range c.Messages {
+		n += int64(len(m))
+	}
+	return n
+}
+
+// forgetChatPromptOnRelease makes the release of ctx's request body drop the
+// prompt fields of *c. The frame holding *c must not read Messages or Tools
+// after a call that may commit a routed stream.
+func forgetChatPromptOnRelease(ctx context.Context, c *chatRequest) {
+	requestBodyReleaseFrom(ctx).onRelease(c.forgetPrompt)
 }
 
 type tokenUsage struct {
@@ -232,7 +272,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// long generations. It is now a single cancel funnel with re-armable
 	// per-phase budgets; the admission phase is armed here and narrowed or
 	// replaced once the request is parsed.
-	r = r.WithContext(withPrepaidProbeHint(r.Context()))
+	// bodyRelease gives the request body back once a routed or sealed TEE
+	// stream has committed its answer (body_budget.go, requestBodyRelease).
+	// It is attached before deadlines and upCtx derive from r's context, so
+	// the upstream requests built from upCtx see it too.
+	releaseCtx, bodyRelease := withRequestBodyRelease(withPrepaidProbeHint(r.Context()))
+	r = r.WithContext(releaseCtx)
 	deadlines := newRequestDeadlines(r.Context())
 	defer deadlines.Stop()
 	p := s.policy()
@@ -460,10 +505,16 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
-	// The body is held until the request ends: charge it to the
-	// process-wide request-body budget (body_budget.go) for that long.
+	// The body is held until the request ends, or until a committed stream
+	// releases it: charge it to the process-wide request-body budget
+	// (body_budget.go) for that long. The deferred release is the safety net
+	// on every other path; releasing twice returns the bytes once.
 	bodyHold := s.requestBodyBudget.newHold(bodyBudgetKey(accountID, authn.Demo))
 	defer bodyHold.release()
+	bodyRelease.hold = bodyHold
+	// At release the hold keeps only the request bytes that stay live for
+	// the rest of the stream (requestBodyRelease.retain).
+	bodyRelease.onRelease(func() { bodyHold.shrinkTo(bodyRelease.retainedBytes()) })
 	var body []byte
 	var err error
 	if authn.Demo {
@@ -512,6 +563,21 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	clientBody := originalBody
+	// After a committed stream releases the body this handler only returns
+	// (a committed model fallback attempt ends the candidate loop), so it
+	// forgets its slices then.
+	bodyRelease.onRelease(func() { body, originalBody, clientBody = nil, nil, nil })
+	if isEHBPRequest {
+		// A sealed body is also charged to the sealed budget, which bounds
+		// what tee-router holds (body_budget.go, sealedBodyBudgetBytes).
+		sealedHold := s.sealedBodyBudget.newHold(bodyBudgetKey(accountID, authn.Demo))
+		defer sealedHold.release()
+		if !sealedHold.acquire(int64(len(body))) {
+			writeGatewayBusy(w)
+			return
+		}
+		bodyRelease.onRelease(sealedHold.release)
+	}
 	chatStartAdmitted := false
 	releaseGzip := func() {}
 	defer func() { releaseGzip() }()
@@ -612,6 +678,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	dedupeEntrypoint := idlessDedupeEntrypointChat
 	dedupeBody := body
+	bodyRelease.onRelease(func() { dedupeBody = nil })
+	// adapterKeeps bounds what a translating adapter holds of the client
+	// body for the whole request: everything but the prompt it translated,
+	// charged as decoded (decodedJSONBytes: it keeps tools, text format and
+	// stop sequences as Go values, not raw bytes).
+	var adapterKeeps int64
+	translated := false
 	if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
 		adapter.runtimePolicy = p
 		translatedBody, translateErr := adapter.translateRequest(body)
@@ -624,12 +697,17 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		dedupeEntrypoint = idlessDedupeEntrypointResponses
 		body = translatedBody
+		translated = true
+		adapterKeeps = adapter.keptBytes()
 	}
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		adapter.runtimePolicy = p
 		if adapter.modelSupportsVision == nil {
 			adapter.modelSupportsVision = s.anthropicModelSupportsVisionLocal(r)
 		}
+		// The cache hints copy system and message blocks; nothing reads
+		// them once the answer is committed (hedge legs have ended).
+		bodyRelease.onRelease(func() { adapter.nativeHints.Store(nil) })
 		translatedBody, translateErr := adapter.translateRequest(r.Header, body)
 		if translateErr != nil {
 			if translateErr.param == "provider" {
@@ -643,6 +721,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		dedupeEntrypoint = idlessDedupeEntrypointMessages
 		body = translatedBody
+		translated = true
+		adapterKeeps = adapter.keptBytes()
 	}
 	chat, err := parseChatRequestWithPolicy(body, s.policy())
 	if errors.Is(err, errProviderFieldUnsupported) {
@@ -654,11 +734,54 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return
 	}
+	forgetChatPromptOnRelease(r.Context(), &chat)
+	// Charge the copies this request makes of its body, not only the body
+	// read: the client body (already held), a translating adapter's chat
+	// body and what the adapter keeps, the fields parsed from it and, for
+	// /v1/messages with cache hints, the copied blocks. Copies made later
+	// are charged where they are made (chargeCopy): rewrites, the routed or
+	// seller upstream payload, a hedge leg's own payload, a gzip copy; the
+	// pool (coordinator) path sends the body itself.
+	// At release the hold keeps what stays live for the rest of the stream:
+	// everything but the prompt fields and the payloads that are dropped
+	// (body_budget.go, requestBodyRelease).
+	chatPrompt := chat.promptBytes()
+	copies := chat.parsedBytes()
+	if translated {
+		// The chat body the adapter built, and what the adapter keeps.
+		copies += int64(len(body)) + max(adapterKeeps, 0)
+	}
+	kept := max(adapterKeeps, 0)
+	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+		hints := adapter.nativeHints.Load().heldBytes()
+		copies += hints
+		kept += hints
+	}
+	// The fields an adapter keeps decoded (tools, tool_choice, text, stop
+	// sequences, cache-control blocks) may cost more than their bytes; they
+	// may not cost more than the largest body the route accepts, or one
+	// request's parsed charge more than one request may hold.
+	if kept > p.Limits.RequestBodyBytes || !bodyHold.fits(bodyHold.heldBytes()+copies, p.Limits.RequestBodyBytes) {
+		writeRequestTooLarge(w)
+		return
+	}
+	if !bodyHold.growTo(bodyHold.heldBytes() + copies) {
+		writeGatewayBusy(w)
+		return
+	}
+	bodyRelease.retain(max(int64(len(body))-chatPrompt, 0) + max(adapterKeeps, 0))
 	// Pi / OpenAI-compat clients mint IDs that SPEC-018 AC-31 rejects
 	// (short call_*, ns.bash:0, toolu_*, hyphenated UUIDs). Rewrite those
 	// onto deterministic call_[a-f0-9]{32} values before coordinator
 	// validation. Already-valid IDs are unchanged.
-	body = rewriteChatRequestToolCallIDs(body)
+	if rewritten := rewriteChatRequestToolCallIDs(body); !sameBytes(rewritten, body) {
+		// The rewrite is a new copy; the one before it stays held.
+		if !bodyRelease.chargeCopy(int64(len(rewritten))) {
+			writeGatewayBusy(w)
+			return
+		}
+		body = rewritten
+	}
 	// Release the gzip decode/parse concurrency slot before upstream dispatch
 	// or streaming begins (idempotent with the deferred release above).
 	releaseGzip()
@@ -748,6 +871,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		candModel := cand.model
 		model = candModel
 		candChat := chat
+		forgetChatPromptOnRelease(r.Context(), &candChat)
 		candChat.Model = candModel
 		candChat.Models = nil
 		candChat.Candidates = []string{candModel}
@@ -780,6 +904,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", pErr.Error())
 					return
 				}
+				// A new chat body and its parsed fields, beside the ones before.
+				if !bodyRelease.chargeCopy(int64(len(retranslated)) + reChat.parsedBytes()) {
+					writeGatewayBusy(w)
+					return
+				}
 				body = retranslated
 				chat = reChat
 				candBody = body
@@ -805,6 +934,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				demand.markGatewayFailure(http.StatusBadRequest, errCode)
 				writeError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)
+				return
+			}
+			if !sameBytes(rewritten, candBody) && !bodyRelease.chargeCopy(int64(len(rewritten))) {
+				writeGatewayBusy(w)
 				return
 			}
 			candBody = rewritten
@@ -889,6 +1022,14 @@ func (s *Server) dispatchSingleModelChat(
 	if p == nil {
 		p = s.policy()
 	}
+	// These slices stay live across the routed call below, which may fall
+	// back to the pool and send them again. Once a routed stream commits and
+	// releases the request body, that call returns handled and this function
+	// only returns, so it forgets them then.
+	requestBodyReleaseFrom(r.Context()).onRelease(func() {
+		originalBody, body, dedupeBody = nil, nil, nil
+		chat.forgetPrompt()
+	})
 	model := chat.Model
 	// A -tee model is served only sealed to its attested TEE route; this is
 	// the plaintext path, so refuse before any routing decision.
@@ -1431,10 +1572,15 @@ func (s *Server) dispatchSingleModelChat(
 	// error-path settlement does not over-charge.
 	maxUsageTokens := reservationTokens
 	buildUpReq := func() (*http.Request, error) {
-		upReq, err := http.NewRequestWithContext(upCtx, http.MethodPost, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/chat/completions", bytes.NewReader(body))
+		// A pool answer that spills over to a routed stream stays reachable
+		// while that stream runs; the payload lets go of body once the
+		// routed stream commits and releases the request body.
+		payloadCtx, payload := withUpstreamPayload(upCtx)
+		upReq, err := http.NewRequestWithContext(payloadCtx, http.MethodPost, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/chat/completions", http.NoBody)
 		if err != nil {
 			return nil, err
 		}
+		payload.set(upReq, body, nil)
 		copyForwardHeaders(upReq.Header, r.Header)
 		upReq.Header.Set("Content-Type", "application/json")
 		// SPEC-002 §11 + v1.4.2 R-2: forward the gateway-visible request id
@@ -2171,6 +2317,12 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 		setFleetServerTiming(w.Header(), timing, s.now())
 	}
 	w.WriteHeader(http.StatusOK)
+	// The pool answer is committed: nothing can send the body again (503
+	// retries and the Point B spillover run only before a 200, and a model
+	// fallback writer is committed by the 2xx). Give the request body back
+	// now rather than when the stream ends (body_budget.go,
+	// requestBodyRelease), as a routed stream does.
+	releaseRequestBody(r.Context())
 	flusher, _ := w.(http.Flusher)
 	wholesale := s.isWholesaleAccountWithPolicy(subject.AccountID, p)
 	// SPEC-006-R026: every streaming buyer gets `: keepalive` comments, so a

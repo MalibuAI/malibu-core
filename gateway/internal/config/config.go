@@ -1063,10 +1063,12 @@ type LimitsConfig struct {
 	RequestBodyBytes             int64 `yaml:"request_body_bytes"`
 	// InflightRequestBodyBytes bounds the chat request-body bytes all
 	// in-flight requests hold together (bodies stay in memory until the
-	// request ends); image uploads get a separate third of it. Bytes are
-	// charged as they arrive; above half of it, one account holds at most a
-	// quarter. A request whose bytes do not fit is refused with a retryable
-	// 503 gateway_busy. Read at start. Default 192 MiB (SPEC-006 v0.9.188).
+	// request ends, or until a routed or sealed TEE stream commits its
+	// answer); image uploads get a separate third of it, at most 64 MiB.
+	// Bytes are charged as they arrive; above half of it, one account holds
+	// at most a quarter. A request whose bytes do not fit is refused with a
+	// retryable 503 gateway_busy. Read at start. Default 512 MiB (SPEC-006
+	// v0.9.238; 192 MiB before).
 	InflightRequestBodyBytes int64 `yaml:"inflight_request_body_bytes"`
 	// ModelMaxOutputTokens overrides max_tokens_per_request for one model
 	// (SPEC-006 §5.4). Keys match model ids the way coordinator routing
@@ -1698,7 +1700,7 @@ func Default() Config {
 			MaxFeedbackBodyBytes:         16 * 1024,
 			FeedbackRequestsPerIPPerHour: 10,
 			RequestBodyBytes:             32 << 20,
-			InflightRequestBodyBytes:     192 << 20,
+			InflightRequestBodyBytes:     512 << 20,
 		},
 		Capacity: CapacityConfig{
 			MonthlyBudgetUSD: 500, ReadyProviderDegradedThreshold: 1, ProjectedCostTier1Percent: 80, TierCooldownSeconds: 3600,

@@ -29,10 +29,11 @@ const (
 
 	// HTTP1MaxIdleConnsPerHost and HTTP1MaxIdleConns bound the idle
 	// connections of NewHTTP1Transport. Every request in flight has a
-	// connection of its own there. The per-host limit fits 256 routed
-	// requests in flight; above that, extra connections close after use.
-	HTTP1MaxIdleConnsPerHost = 256
-	HTTP1MaxIdleConns        = 512
+	// connection of its own there. The per-host limit fits 512 routed
+	// requests in flight (router_backend.max_concurrency in production);
+	// above that, extra connections close after use.
+	HTTP1MaxIdleConnsPerHost = 512
+	HTTP1MaxIdleConns        = 1024
 	// HTTP1IdleConnTimeout stays below the common 60 s server keep-alive
 	// timeout. HTTP/1.1 has no GOAWAY: a POST written while the server closes
 	// the idle connection fails, and is not replayed by the transport because

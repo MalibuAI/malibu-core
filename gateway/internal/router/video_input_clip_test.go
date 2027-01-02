@@ -51,18 +51,27 @@ func clipFull(typ string, body ...[]byte) []byte {
 // testClipMP4Track is testClipMP4Samples with the given handler and
 // sample entry, and extra trak children (an edts, a udta) before mdia.
 func testClipMP4Track(ms, sampleMs uint32, pad int, handler string, entry []byte, trakExtra ...[]byte) []byte {
+	return testClipMP4Traks(ms, pad, testClipTrak(ms, sampleMs, handler, entry, trakExtra...))
+}
+
+// testClipMP4Traks is a clip of ms milliseconds holding the given traks.
+func testClipMP4Traks(ms uint32, pad int, traks ...[]byte) []byte {
+	mvhd := clipFull("mvhd", clipU32(0), clipU32(0), clipU32(1000), clipU32(ms), make([]byte, 80))
+	return bytes.Join([][]byte{
+		clipBox("ftyp", []byte("isom"), clipU32(0x200), []byte("isommp41")),
+		clipBox("moov", append([][]byte{mvhd}, traks...)...),
+		clipBox("mdat", make([]byte, 64+pad)),
+	}, nil)
+}
+
+// testClipTrak is one trak with the given handler and sample entry.
+func testClipTrak(ms, sampleMs uint32, handler string, entry []byte, trakExtra ...[]byte) []byte {
 	full := clipFull
-	mvhd := full("mvhd", clipU32(0), clipU32(0), clipU32(1000), clipU32(ms), make([]byte, 80))
 	tkhd := full("tkhd", clipU32(0), clipU32(0), clipU32(1), clipU32(0), clipU32(ms), make([]byte, 60))
 	mdhd := full("mdhd", clipU32(0), clipU32(0), clipU32(1000), clipU32(ms), make([]byte, 4))
 	stbl := clipBox("stbl", full("stsd", clipU32(1), entry), full("stts", clipU32(1), clipU32(1), clipU32(sampleMs)), full("stsz", clipU32(0), clipU32(1)),
 		full("stsc", clipU32(1), clipU32(1), clipU32(1), clipU32(1)), full("stco", clipU32(1), clipU32(0)))
-	trak := clipBox("trak", append(append([][]byte{tkhd}, trakExtra...), clipBox("mdia", mdhd, full("hdlr", clipU32(0), []byte(handler), make([]byte, 13)), clipBox("minf", stbl)))...)
-	return bytes.Join([][]byte{
-		clipBox("ftyp", []byte("isom"), clipU32(0x200), []byte("isommp41")),
-		clipBox("moov", mvhd, trak),
-		clipBox("mdat", make([]byte, 64+pad)),
-	}, nil)
+	return clipBox("trak", append(append([][]byte{tkhd}, trakExtra...), clipBox("mdia", mdhd, full("hdlr", clipU32(0), []byte(handler), make([]byte, 13)), clipBox("minf", stbl)))...)
 }
 
 // testClipWebM is a minimal WebM of ms milliseconds with one Cluster.
@@ -336,7 +345,8 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 	})
 	t.Run("audio track", func(t *testing.T) {
 		vr := clipRig(t)
-		clip := testClipMP4Track(2000, 2000, 0, "soun", clipBox("mp4a", make([]byte, 28)))
+		clip := testClipMP4Traks(2000, 0, testClipTrak(2000, 2000, "vide", clipBox("avc1", make([]byte, 78))),
+			testClipTrak(2000, 2000, "soun", clipBox("mp4a", make([]byte, 28))))
 		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video must not contain an audio track; remove the audio (e.g. ffmpeg -i in.mp4 -an -c:v copy out.mp4, or out.mov for ProRes) and upload again", cool)
 	})
 	t.Run("timecode only", func(t *testing.T) {
@@ -344,9 +354,17 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 		clip := testClipMP4Track(2000, 2000, 0, "tmcd", clipBox("tmcd", make([]byte, 26)))
 		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video has no video track; upload an MP4 or MOV with a video track", cool)
 	})
+	t.Run("audio only", func(t *testing.T) {
+		vr := clipRig(t)
+		// Only a sound track: the clip has no video, which is what the
+		// buyer is told.
+		clip := testClipMP4Track(2000, 2000, 0, "soun", clipBox("mp4a", make([]byte, 28)))
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video has no video track; upload an MP4 or MOV with a video track", cool)
+	})
 	t.Run("subtitle track", func(t *testing.T) {
 		vr := clipRig(t)
-		clip := testClipMP4Track(2000, 2000, 0, "subt", clipBox("tx3g", make([]byte, 30)))
+		clip := testClipMP4Traks(2000, 0, testClipTrak(2000, 2000, "vide", clipBox("avc1", make([]byte, 78))),
+			testClipTrak(2000, 2000, "subt", clipBox("tx3g", make([]byte, 30))))
 		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video must contain only video; remove subtitle, text and data tracks", cool)
 	})
 	t.Run("unknown video format", func(t *testing.T) {

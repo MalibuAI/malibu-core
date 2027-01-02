@@ -1089,7 +1089,10 @@ var (
 	// avcC/hvcC/av1C/glbl (mov_read_glbl L2475), lhvC L8665, colr L2106
 	// (a second one replaces the color fields or fails the file). In
 	// minf > dinf only: dref L638 (another one points the track's
-	// samples at an external file).
+	// samples at an external file). As a child of a meta in moov, trak or
+	// their udta only (metaIlsts): ilst L5343, whose items ffmpeg reads as
+	// strings or, for covr and the artwork key, as a picture stream; in a
+	// trak it may hold no picture item (canonicalIlst).
 	//
 	// Refused anywhere: fragments and movie wrappers (mvex, moof L1850,
 	// traf, trun L5802, tfdt L5763, tfhd L5669, trex L5737, mehd, sidx
@@ -1110,9 +1113,19 @@ var (
 	// SmDm, st3d, sv3d, vexu, hfov, amve, dvcC/dvvC/dvwC, vpcC, kind,
 	// SAND, stss, stps, sdtp, sbgp, sgpd, tmcd (a timecode track id),
 	// uuid (XMP, spherical, ISM bitrate), and ---- (iTunSMPB, start
-	// padding under 16384 samples, which only trims). covr is not a
-	// handler: an ilst cover item adds a still picture stream (MJPEG, PNG
-	// or BMP, L231), which has no timing and cannot carry sound.
+	// padding under 16384 samples, which only trims). Also unscanned:
+	// ftyp L1554 (read only before the first trak; sets the isom flag),
+	// adrm L1414 (an Audible key that only scrambles packets), chpl L599
+	// (chapters), sbas L2546 (a base track id for LCEVC, not an accepted
+	// format), the encryption boxes sinf, schi, schm L7999, tenc L8030,
+	// senc L7581, saiz L7699, saio L7783 and pssh L7878 (encryption side
+	// data; frma, which retypes, is refused), and the HEIF item boxes
+	// pitm L8940, idat L8948, iref L9300, ispe L9345, irot L9367, imir
+	// L9387 and iprp L9406 (they act only on items from iinf and iloc,
+	// which are refused). covr is not a handler: an ilst cover item adds
+	// a still picture stream (MJPEG, PNG or BMP, L231) with no timing and
+	// no sound; only at movie level, as canonicalIlst refuses a picture
+	// item in a trak, where the trak's later boxes would apply to it.
 	placementTypes = map[string]bool{
 		"mvhd": true, "trak": true, "tkhd": true, "edts": true, "elst": true, "mdia": true, "mdhd": true,
 		"minf": true, "stbl": true, "stts": true, "ctts": true, "stsz": true, "stz2": true, "moov": true,
@@ -1124,7 +1137,7 @@ var (
 		"srat": true, "dac3": true, "dec3": true, "ddts": true, "dfLa": true, "dOps": true, "dmlp": true,
 		"alac": true, "pcmC": true, "SA3D": true, "ACLR": true, "APRG": true, "AALP": true, "ARES": true,
 		"avss": true, "DpxE": true, "jp2h": true, "SMI ": true, "strf": true, "dvc1": true, "Cin\x8e": true,
-		"vvcC": true, "evcC": true, "lvcC": true, "apvC": true, "iloc": true, "iinf": true,
+		"vvcC": true, "evcC": true, "lvcC": true, "apvC": true, "iloc": true, "iinf": true, "ilst": true,
 		"chap": true, "dref": true, "colr": true,
 	}
 	// placementSorted holds placementTypes as big-endian words, sorted.
@@ -1186,6 +1199,128 @@ func markMetaHandler(r io.ReaderAt, size int64, meta box, seen map[int64]bool) {
 	}
 }
 
+// ffmpegParseTypes is mov_default_parse_table in ffmpeg n8.1.1: the
+// types ffmpeg parses as boxes wherever they sit, an ilst item among
+// them.
+var ffmpegParseTypes = map[string]bool{
+	"ACLR": true, "APRG": true, "AALP": true, "ARES": true, "avss": true, "av1C": true, "chpl": true,
+	"co64": true, "colr": true, "ctts": true, "dinf": true, "DpxE": true, "dref": true, "edts": true,
+	"elst": true, "enda": true, "fiel": true, "adrm": true, "ftyp": true, "glbl": true, "hdlr": true,
+	"ilst": true, "jp2h": true, "mdat": true, "mdhd": true, "mdia": true, "meta": true, "minf": true,
+	"moof": true, "moov": true, "mvex": true, "mvhd": true, "SMI ": true, "alac": true, "avcC": true,
+	"pasp": true, "clap": true, "sbas": true, "sidx": true, "stbl": true, "stco": true, "stps": true,
+	"strf": true, "stsc": true, "stsd": true, "stss": true, "stsz": true, "stts": true, "stz2": true,
+	"sdtp": true, "tkhd": true, "tfdt": true, "tfhd": true, "trak": true, "traf": true, "tref": true,
+	"tmcd": true, "chap": true, "trex": true, "trun": true, "udta": true, "wave": true, "esds": true,
+	"dac3": true, "dec3": true, "ddts": true, "wide": true, "wfex": true, "cmov": true, "chan": true,
+	"chnl": true, "dvc1": true, "sgpd": true, "sbgp": true, "hvcC": true, "vvcC": true, "uuid": true,
+	"Cin\x8e": true, "free": true, "----": true, "sinf": true, "frma": true, "senc": true, "saiz": true,
+	"saio": true, "pssh": true, "schm": true, "schi": true, "tenc": true, "dfLa": true, "st3d": true,
+	"sv3d": true, "vexu": true, "hfov": true, "dOps": true, "dmlp": true, "SmDm": true, "CoLL": true,
+	"vpcC": true, "mdcv": true, "clli": true, "dvcC": true, "dvvC": true, "dvwC": true, "kind": true,
+	"SA3D": true, "SAND": true, "iloc": true, "pcmC": true, "pitm": true, "evcC": true, "idat": true,
+	"imir": true, "iref": true, "ispe": true, "irot": true, "iprp": true, "iinf": true, "amve": true,
+	"lhvC": true, "lvcC": true, "apvC": true, "iacb": true, "srat": true,
+}
+
+// plainBox reads the box at off when its header is a plain 32-bit size
+// (not 0 or 1), the way ffmpeg reads an ilst value's data header.
+func plainBox(r io.ReaderAt, size, off, limit int64) (box, bool) {
+	b, err := nextAnyBox(r, size, off, limit)
+	if err != nil || b.bodyStart != off+8 {
+		return box{}, false
+	}
+	var h [4]byte
+	if readAt(r, size, off, h[:]) != nil || int64(binary.BigEndian.Uint32(h[:])) != b.end-off {
+		return box{}, false
+	}
+	return b, true
+}
+
+// metaIlsts calls fn for each ilst child of a meta box, walked the way
+// ffmpeg 8.1.1 walks it: mov_read_meta (L5538) steps through the payload
+// 4 bytes at a time to the first "hdlr" tag and reads boxes from that
+// box's size field. Only the ISO (after version and flags) and QuickTime
+// (at the payload) layouts are walked; any other meta yields nothing.
+func metaIlsts(r io.ReaderAt, size int64, meta box, fn func(box)) {
+	start := int64(-1)
+	for k := int64(0); k <= 8 && meta.end-meta.bodyStart-k > 8; k += 4 {
+		var t [4]byte
+		if readAt(r, size, meta.bodyStart+k, t[:]) != nil {
+			return
+		}
+		if string(t[:]) == "hdlr" {
+			start = meta.bodyStart + k - 4
+			break
+		}
+	}
+	if start != meta.bodyStart && start != meta.bodyStart+4 {
+		return
+	}
+	for i, off := 0, start; off < meta.end && i < maxChildBoxes; i++ {
+		b, err := nextAnyBox(r, size, off, meta.end)
+		if err != nil {
+			return
+		}
+		if b.typ == "ilst" {
+			fn(b)
+		}
+		off = b.end
+	}
+}
+
+// ilstItems reads an ilst's items. For each it reports whether ffmpeg
+// can make a picture stream from it (mov_read_covr, L231, for a covr
+// item or a value of an image type: 13 JPEG, 14 PNG, 27 BMP) and the
+// range of its text, if ffmpeg reads the value only as a string: the
+// item type is not one ffmpeg parses as a box (ffmpegParseTypes) or
+// covr, the value is one data box with plain headers that exactly fills
+// the item, and its type is UTF-8 (1) or UTF-16 (2). mov_read_udta_string
+// (L470-L585) reads such a value with ffio_read_size or skips it, and
+// parses no boxes from it. The text starts after the data box's 16-byte
+// header (size, type, value type, locale).
+func ilstItems(r io.ReaderAt, size int64, ilst box, fn func(picture bool, text [2]int64)) {
+	for i, off := 0, ilst.bodyStart; off < ilst.end && i < maxChildBoxes; i++ {
+		item, err := nextAnyBox(r, size, off, ilst.end)
+		if err != nil {
+			return
+		}
+		off = item.end
+		var text [2]int64
+		picture := item.typ == "covr"
+		if d, ok := plainBox(r, size, item.bodyStart, item.end); ok && d.typ == "data" && d.end-d.bodyStart >= 8 {
+			var h [4]byte
+			if readAt(r, size, d.bodyStart, h[:]) == nil {
+				switch binary.BigEndian.Uint32(h[:]) {
+				case 13, 14, 27:
+					picture = true
+				case 1, 2:
+					if _, plain := plainBox(r, size, item.typeOff-4, ilst.end); plain && d.end == item.end &&
+						!ffmpegParseTypes[item.typ] && item.typ != "covr" && d.end > d.bodyStart+8 {
+						text = [2]int64{d.bodyStart + 8, d.end}
+					}
+				}
+			}
+		}
+		fn(picture, text)
+	}
+}
+
+// canonicalIlst reports whether an ilst found by metaIlsts is in its
+// place: in a trak it may not hold a picture item, since ffmpeg adds the
+// picture stream there and the trak's later boxes apply to it.
+func canonicalIlst(r io.ReaderAt, size int64, ilst box, inTrak bool) bool {
+	ok := true
+	if inTrak {
+		ilstItems(r, size, ilst, func(picture bool, _ [2]int64) {
+			if picture {
+				ok = false
+			}
+		})
+	}
+	return ok
+}
+
 // canonicalTimingBoxes returns the type-field offsets of the timing boxes
 // in their canonical places. moov has already passed moovDuration's walk.
 func canonicalTimingBoxes(r io.ReaderAt, size int64, moov box) (map[int64]bool, error) {
@@ -1212,18 +1347,31 @@ func canonicalTimingBoxes(r io.ReaderAt, size int64, moov box) (map[int64]bool, 
 		}
 		return nil
 	}
-	// A meta box's handler: its first child, with a metadata subtype.
-	meta := func(b box) error {
-		markMetaHandler(r, size, b, seen)
-		return nil
-	}
-	udta := func(b box) error {
-		walkLenient(r, size, b, func(c box) {
-			if c.typ == "meta" {
-				markMetaHandler(r, size, c, seen)
+	// A meta box's handler (its first child, with a metadata subtype) and
+	// its ilst.
+	markMeta := func(m box, inTrak bool) {
+		markMetaHandler(r, size, m, seen)
+		metaIlsts(r, size, m, func(l box) {
+			if canonicalIlst(r, size, l, inTrak) {
+				seen[l.typeOff] = true
 			}
 		})
-		return nil
+	}
+	meta := func(inTrak bool) func(box) error {
+		return func(b box) error {
+			markMeta(b, inTrak)
+			return nil
+		}
+	}
+	udta := func(inTrak bool) func(box) error {
+		return func(b box) error {
+			walkLenient(r, size, b, func(c box) {
+				if c.typ == "meta" {
+					markMeta(c, inTrak)
+				}
+			})
+			return nil
+		}
 	}
 	stbl := map[string]func(box) error{"stts": nil, "ctts": nil, "stsz": nil, "stz2": nil, "stsc": nil, "stco": nil, "co64": nil, "stsd": nil}
 	dinf := map[string]func(box) error{"dref": nil}
@@ -1235,10 +1383,10 @@ func canonicalTimingBoxes(r io.ReaderAt, size int64, moov box) (map[int64]bool, 
 		"tkhd": nil,
 		"edts": func(b box) error { return walk(b, edts) },
 		"mdia": func(b box) error { return walk(b, mdia) },
-		"meta": meta,
-		"udta": udta,
+		"meta": meta(true),
+		"udta": udta(true),
 	}
-	top := map[string]func(box) error{"mvhd": nil, "trak": func(b box) error { return walk(b, trak) }, "meta": meta, "udta": udta}
+	top := map[string]func(box) error{"mvhd": nil, "trak": func(b box) error { return walk(b, trak) }, "meta": meta(false), "udta": udta(false)}
 	return seen, walk(moov, top)
 }
 
@@ -1318,8 +1466,11 @@ func checkTimingPlacement(r io.ReaderAt, size int64, moov box, extra []int64) er
 // and of XMP_ boxes, whole (ffmpeg 8.1.1 reads a udta child that is not
 // in its parse table as a string, XMP_ raw, and applies nothing hidden
 // there). It looks only in
-// moov > udta and moov > trak > udta. iTunes ilst values are not
-// skipped: ffmpeg parses some item types (meta) as boxes. A box the walk
+// moov > udta and moov > trak > udta. It also skips the text of iTunes
+// and mdta ilst values that ffmpeg reads only as strings (ilstItems), in
+// a meta in moov, trak or their udta; every other ilst byte is scanned,
+// including item types and the values of items ffmpeg parses as boxes
+// (an item named meta). A box the walk
 // cannot read ends the search in that container, and past maxTextRanges
 // nothing more is skipped; what is not skipped is scanned. The ranges
 // are in file order and do not overlap. meta holds the udta and meta
@@ -1336,6 +1487,15 @@ func textPayloads(r io.ReaderAt, size int64, moov box) (out, meta [][2]int64) {
 			off = b.end
 		}
 	}
+	values := func(m box) {
+		metaIlsts(r, size, m, func(l box) {
+			ilstItems(r, size, l, func(_ bool, text [2]int64) {
+				if text[1] > text[0] && len(out) < maxTextRanges {
+					out = append(out, text)
+				}
+			})
+		})
+	}
 	udta := func(u box) {
 		meta = append(meta, [2]int64{u.typeOff, u.end})
 		walk(u, func(c box) {
@@ -1344,6 +1504,8 @@ func textPayloads(r io.ReaderAt, size int64, moov box) (out, meta [][2]int64) {
 				out = append(out, [2]int64{c.bodyStart + 4, c.end})
 			case c.typ == "XMP_":
 				out = append(out, [2]int64{c.bodyStart, c.end})
+			case c.typ == "meta":
+				values(c)
 			}
 		})
 	}
@@ -1353,6 +1515,7 @@ func textPayloads(r io.ReaderAt, size int64, moov box) (out, meta [][2]int64) {
 			udta(b)
 		case "meta":
 			meta = append(meta, [2]int64{b.typeOff, b.end})
+			values(b)
 		case "trak":
 			walk(b, func(c box) {
 				switch c.typ {
@@ -1360,6 +1523,7 @@ func textPayloads(r io.ReaderAt, size int64, moov box) (out, meta [][2]int64) {
 					udta(c)
 				case "meta":
 					meta = append(meta, [2]int64{c.typeOff, c.end})
+					values(c)
 				}
 			})
 		}

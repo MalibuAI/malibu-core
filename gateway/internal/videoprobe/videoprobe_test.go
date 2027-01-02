@@ -805,6 +805,10 @@ func TestProbeMP4MetadataText(t *testing.T) {
 		"elst inside a QuickTime string": mp4Box("udta", qtString("\xa9nam", elst)),
 		"hdlr and elst in a string":      mp4Box("udta", qtString("\xa9xyz", append(append(make([]byte, 4), hdlr...), elst...))),
 		"data box with elst in a string": mp4Box("udta", mp4Box("\xa9nam", mp4Box("data", u32(1), u32(0), elst))),
+		// ffmpeg reads an ilst text value only as a string.
+		"elst inside an ilst data value": mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", mp4Box("data", u32(1), u32(0), elst))))),
+		"ilst title Belstaff":            mp4Box("udta", isoMeta(mp4Box("ilst", item("\xa9nam", "Belstaff jacket review")))),
+		"QuickTime meta text traf":       mp4Box("udta", qtMeta(mp4Box("ilst", item("\xa9nam", "traffic")))),
 	} {
 		for _, path := range [][]string{{"moov"}, {"moov", "trak"}} {
 			if got, err := probe(insertBox(t, base, udta, path...)); err != nil || got.Duration != 2*time.Second {
@@ -816,10 +820,7 @@ func TestProbeMP4MetadataText(t *testing.T) {
 		// ffmpeg parses this item's value as boxes: 2 s billed, 45 s
 		// decoded.
 		"elst behind hdlr in a meta item": mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("meta", mp4Box("data", u32(1), u32(0), append(append([]byte{}, hdlr...), elst...)))))),
-		"elst inside an ilst data value":  mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", mp4Box("data", u32(1), u32(0), elst))))),
-		"ilst title Belstaff":             mp4Box("udta", isoMeta(mp4Box("ilst", item("\xa9nam", "Belstaff jacket review")))),
 		"elst in an ilst item":            mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", mp4Box("data", u32(1), u32(0), []byte("x")), elst)))),
-		"QuickTime meta text traf":        mp4Box("udta", qtMeta(mp4Box("ilst", item("\xa9nam", "traffic")))),
 		"name atom traffic":               mp4Box("udta", mp4Box("name", []byte("traffic"))),
 	} {
 		// In udta, the buyer is told the metadata is at fault.
@@ -1376,6 +1377,102 @@ func TestProbeMP4ESDescriptor(t *testing.T) {
 		}
 		if !tc.ok && !errors.Is(err, ErrUnsupportedCodec) {
 			t.Errorf("%s = %+v, %v; want ErrUnsupportedCodec", name, got, err)
+		}
+	}
+}
+
+// iTunes and mdta values that ffmpeg reads only as text pass whatever
+// words they hold; anything ffmpeg may parse as boxes stays scanned.
+func TestProbeMP4IlstValues(t *testing.T) {
+	base := testFile(t, "base.mp4")
+	value := func(typ uint32, text []byte) []byte { return mp4Box("data", u32(typ), u32(0), text) }
+	item := func(typ, text string) []byte { return mp4Box(typ, value(1, []byte(text))) }
+	mdtaMeta := func(keys []string, items ...[]byte) []byte {
+		var k [][]byte
+		for _, key := range keys {
+			k = append(k, mp4Box("mdta", []byte(key)))
+		}
+		return qtMeta(mp4Box("keys", u32(0), u32(uint32(len(keys))), bytes.Join(k, nil)), mp4Box("ilst", items...))
+	}
+	elst := replayElst(nil)
+	titles := []string{"My channel intro", "Calendar promo", "Ocean wave", "Palace tour", "Legendary",
+		"the next chapter", "currency exchange", "agenda", "microwave test", "Episode about the calendar"}
+	for _, title := range titles {
+		for name, udta := range map[string][]byte{
+			"ilst title":       mp4Box("udta", isoMeta(mp4Box("ilst", item("\xa9nam", title), item("desc", title)))),
+			"ilst UTF-16":      mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9cmt", value(2, []byte(title)))))),
+			"QuickTime meta":   mp4Box("udta", qtMeta(mp4Box("ilst", item("\xa9nam", title)))),
+			"mdta comment":     mdtaMeta([]string{"com.apple.quicktime.comment"}, mp4Box("\x00\x00\x00\x01", value(1, []byte(title)))),
+			"mdta in udta":     mp4Box("udta", mdtaMeta([]string{"com.apple.quicktime.title"}, mp4Box("\x00\x00\x00\x01", value(1, []byte(title))))),
+			"cover and title":  mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("covr", value(14, make([]byte, 16))), item("\xa9nam", title)))),
+			"title after mdta": mdtaMeta([]string{"com.apple.quicktime.title"}, mp4Box("\x00\x00\x00\x01", value(1, []byte("x"+title)))),
+		} {
+			for _, path := range [][]string{{"moov"}, {"moov", "trak"}} {
+				if name == "cover and title" && len(path) == 2 {
+					continue
+				}
+				if got, err := probe(insertBox(t, base, udta, path...)); err != nil || got.Duration != 2*time.Second {
+					t.Errorf("%s %q in %v = %+v, %v; want 2 s", name, title, path, got, err)
+				}
+			}
+		}
+	}
+	// Still scanned: an item type ffmpeg parses as a box (the hidden elst
+	// behind an item named meta, or wide), covr, other value types, a
+	// value that does not exactly fill its item or has a 0 or 64-bit
+	// size, a text value after the first child, an ilst outside a meta,
+	// and a meta walked from a misplaced hdlr.
+	hdlr := mp4Box("hdlr", make([]byte, 8), []byte("mdir"), make([]byte, 13))
+	hidden := append(append([]byte{}, hdlr...), elst...)
+	dataLarge := append(append(u32(1), []byte("data")...), u64(uint64(16+8+len(elst)))...)
+	dataLarge = append(append(dataLarge, u32(1)...), append(u32(0), elst...)...)
+	dataZero := append(append(u32(0), []byte("data")...), append(append(u32(1), u32(0)...), elst...)...)
+	for name, f := range map[string][]byte{
+		"meta item":            insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("meta", value(1, hidden))))), "moov"),
+		"meta item in mdta":    insertBox(t, base, mdtaMeta([]string{"k"}, mp4Box("meta", value(1, hidden))), "moov"),
+		"wide item":            insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("wide", value(1, elst))))), "moov"),
+		"covr text":            insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("covr", value(1, elst))))), "moov"),
+		"value type 0":         insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", value(0, elst))))), "moov"),
+		"value type 4":         insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", value(4, elst))))), "moov"),
+		"JPEG value":           insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", value(13, elst))))), "moov"),
+		"trailing bytes":       insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", value(1, []byte("a")), elst)))), "moov"),
+		"value size 0":         insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", dataZero)))), "moov"),
+		"value 64-bit size":    insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", dataLarge)))), "moov"),
+		"second data child":    insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", mp4Box("name", []byte("x")), value(1, elst))))), "moov"),
+		"ilst in udta":         insertBox(t, base, mp4Box("udta", mp4Box("ilst", item("\xa9nam", "channel"))), "moov"),
+		"ilst in minf":         insertBox(t, base, mp4Box("ilst", item("\xa9nam", "x")), "moov", "trak", "mdia", "minf"),
+		"value then padding":   insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", value(1, elst), make([]byte, 4))))), "moov"),
+		"64-bit item":          insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4LargeBox("\xa9nam", value(1, elst))))), "moov"),
+		"elst item after text": insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", item("\xa9nam", "a"), elst))), "moov"),
+		"hdlr tag as version":  insertBox(t, base, mp4Box("udta", mp4Box("meta", []byte("hdlr"), hdlr, mp4Box("ilst", item("\xa9nam", "channel")))), "moov"),
+		"hdlr at meta offset":  insertBox(t, base, mp4Box("udta", mp4Box("meta", make([]byte, 8), hdlr, mp4Box("ilst", item("\xa9nam", "channel")))), "moov"),
+	} {
+		if got, err := probe(f); !errors.Is(err, ErrUnsupportedStructure) {
+			t.Errorf("%s = %+v, %v; want ErrUnsupportedStructure", name, got, err)
+		}
+	}
+	// A picture item in a trak's metadata: ffmpeg adds the picture stream
+	// mid-trak and applies the trak's later boxes to it. At movie level
+	// it passes.
+	cover := mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("covr", value(13, make([]byte, 16))))))
+	artwork := mdtaMeta([]string{"com.apple.quicktime.artwork"}, mp4Box("\x00\x00\x00\x01", value(14, make([]byte, 16))))
+	for name, f := range map[string][]byte{
+		"cover in trak udta":   insertBox(t, base, cover, "moov", "trak"),
+		"artwork in trak meta": insertBox(t, base, artwork, "moov", "trak"),
+		"JPEG artwork in trak": insertBox(t, base, mdtaMeta([]string{"k"}, mp4Box("\x00\x00\x00\x01", value(13, make([]byte, 16)))), "moov", "trak"),
+		"BMP artwork in trak":  insertBox(t, base, mdtaMeta([]string{"k"}, mp4Box("\x00\x00\x00\x01", value(27, make([]byte, 16)))), "moov", "trak"),
+		"covr of no image":     insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("covr", value(1, nil))))), "moov", "trak"),
+	} {
+		if got, err := probe(f); !errors.Is(err, ErrUnsupportedStructure) {
+			t.Errorf("%s = %+v, %v; want ErrUnsupportedStructure", name, got, err)
+		}
+	}
+	for name, f := range map[string][]byte{
+		"cover in moov udta":   insertBox(t, base, cover, "moov"),
+		"artwork in moov meta": insertBox(t, base, artwork, "moov"),
+	} {
+		if got, err := probe(f); err != nil || got.Duration != 2*time.Second {
+			t.Errorf("%s = %+v, %v; want 2 s", name, got, err)
 		}
 	}
 }

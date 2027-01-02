@@ -34,7 +34,11 @@
 // (ErrNoVideoTrack). ffmpeg types a track from every hdlr it finds in
 // the trak, so hdlr is a scanned type: only mdia > hdlr, a QuickTime data
 // handler in minf and a metadata handler opening a meta box may carry
-// one. A video entry's esds must name a visual codec. A clip whose media runs longer
+// one. A wfex box (a WAVEFORMATEX, which makes ffmpeg read the track as
+// PCM audio) is a scanned type with no canonical place. A video entry's
+// esds must name a visual codec, and a video entry may not carry sound
+// entry extensions (audioEntryBoxes). A clip with no video track is
+// ErrNoVideoTrack, checked before the audio and other-track refusals. A clip whose media runs longer
 // than it states by more than DurationTolerance is refused
 // (ErrDurationMismatch), so the reported duration is never more than
 // DurationTolerance short of the media. An edit list that can replay or
@@ -835,6 +839,9 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 		// extraCanonical: type offsets of esds boxes in video sample
 		// entries, canonical for the placement scan.
 		extraCanonical []int64
+		// trackErr: a track refused for not being video (a non-audio
+		// one if any).
+		trackErr error
 	)
 	err := children(r, size, moov, func(b box) error {
 		switch b.typ {
@@ -902,6 +909,16 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 				return ErrMalformed
 			}
 			esds, err := checkSampleEntry(r, size, &tt)
+			if errors.Is(err, ErrNonVideoTrack) {
+				// Reported after the walk, once it is known whether
+				// the clip has a video track at all. A non-audio track
+				// outranks audio: removing it (-map 0:v) drops both.
+				if trackErr == nil || !errors.Is(err, ErrAudioTrack) {
+					trackErr = err
+				}
+				tracks = append(tracks, tt)
+				return nil
+			}
 			if err != nil {
 				return err
 			}
@@ -925,6 +942,9 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 	}
 	if !slices.ContainsFunc(tracks, func(t trackTiming) bool { return t.handler == "vide" }) {
 		return 0, ErrNoVideoTrack
+	}
+	if trackErr != nil {
+		return 0, trackErr
 	}
 	if err := checkTimingPlacement(r, size, moov, extraCanonical); err != nil {
 		return 0, err
@@ -1052,7 +1072,7 @@ var (
 	placementTypes = map[string]bool{
 		"mvhd": true, "trak": true, "tkhd": true, "edts": true, "elst": true, "mdia": true, "mdhd": true,
 		"minf": true, "stbl": true, "stts": true, "ctts": true, "stsz": true, "stz2": true, "moov": true,
-		"stsc": true, "stco": true, "co64": true, "stsd": true, "esds": true, "hdlr": true,
+		"stsc": true, "stco": true, "co64": true, "stsd": true, "esds": true, "hdlr": true, "wfex": true,
 		"mvex": true, "moof": true, "traf": true, "trun": true, "tfdt": true, "sidx": true, "mfra": true,
 		"trex": true, "tfhd": true, "mehd": true, "hoov": true, "cmov": true, "rmra": true,
 	}
@@ -1389,6 +1409,9 @@ func videoEsds(r io.ReaderAt, size int64, entry box) ([]int64, error) {
 		if b.typ == "esds" {
 			found = append(found, b)
 		}
+		if audioEntryBoxes[b.typ] {
+			return nil, ErrUnsupportedCodec
+		}
 		off = b.end
 	}
 	if len(found) != 1 {
@@ -1398,6 +1421,17 @@ func videoEsds(r io.ReaderAt, size int64, entry box) ([]int64, error) {
 		return nil, err
 	}
 	return []int64{found[0].typeOff}, nil
+}
+
+// audioEntryBoxes are sound sample entry extensions (QuickTime wave and
+// its frma/enda, channel layouts, codec configurations, sample rate). A
+// video entry carrying one is refused: none of them retypes a track in
+// ffmpeg 8.1.1 (wfex, which does, is refused anywhere in moov), but none
+// belongs in a video entry either.
+var audioEntryBoxes = map[string]bool{
+	"wave": true, "frma": true, "enda": true, "chan": true, "chnl": true, "srat": true,
+	"dac3": true, "dec3": true, "dac4": true, "dfLa": true, "dOps": true, "alac": true, "wfex": true,
+	"pcmC": true, "ddts": true, "dmlp": true, "iacb": true, "SA3D": true,
 }
 
 // visualObjectTypes are the esds objectTypeIndication values ffmpeg maps

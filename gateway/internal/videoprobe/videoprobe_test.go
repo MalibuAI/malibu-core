@@ -1052,6 +1052,84 @@ func TestProbeMP4HandlerPlacement(t *testing.T) {
 	}
 }
 
+// wfexBox is a wfex box holding a WAVEFORMATEX for 48 kHz mono 16-bit
+// PCM; ffmpeg 8.1.1 then reads the track as PCM audio.
+func wfexBox() []byte {
+	w := make([]byte, 18)
+	binary.LittleEndian.PutUint16(w[0:], 1)
+	binary.LittleEndian.PutUint16(w[2:], 1)
+	binary.LittleEndian.PutUint32(w[4:], 48000)
+	binary.LittleEndian.PutUint32(w[8:], 96000)
+	binary.LittleEndian.PutUint16(w[12:], 2)
+	binary.LittleEndian.PutUint16(w[14:], 16)
+	return mp4Box("wfex", w)
+}
+
+// A wfex box anywhere in moov can retype a track as PCM; it has no
+// canonical place. Sound entry extensions do not belong in a video
+// entry.
+func TestProbeMP4WaveFormat(t *testing.T) {
+	base := testFile(t, "base.mp4")
+	for name, f := range map[string][]byte{
+		"wfex in mdia":       insertBox(t, base, wfexBox(), "moov", "trak", "mdia"),
+		"wfex in minf":       insertBox(t, base, wfexBox(), "moov", "trak", "mdia", "minf"),
+		"wfex in dinf":       insertBox(t, base, wfexBox(), "moov", "trak", "mdia", "minf", "dinf"),
+		"wfex in stbl":       insertBox(t, base, wfexBox(), "moov", "trak", "mdia", "minf", "stbl"),
+		"wfex at trak end":   insertBox(t, base, wfexBox(), "moov", "trak"),
+		"wfex in trak udta":  insertBox(t, base, mp4Box("udta", wfexBox()), "moov", "trak"),
+		"wfex at moov end":   insertBox(t, base, wfexBox(), "moov"),
+		"wfex in a free box": insertBox(t, base, mp4Box("free", wfexBox()), "moov", "trak"),
+	} {
+		if got, err := probe(f); !errors.Is(err, ErrUnsupportedStructure) {
+			t.Errorf("%s = %+v, %v; want ErrUnsupportedStructure", name, got, err)
+		}
+	}
+	avc1 := func(ext ...[]byte) []byte {
+		return mp4Box("stsd", u32(0), u32(1), mp4Box("avc1", append([][]byte{make([]byte, 78)}, ext...)...))
+	}
+	if got, err := probe(secondTrack([][]byte{hdlr("vide")}, avc1(mp4Box("btrt", make([]byte, 12))))); err != nil || got.Duration != 2*time.Second {
+		t.Errorf("avc1 with btrt = %+v, %v; want 2 s", got, err)
+	}
+	for _, typ := range []string{"wfex", "wave", "frma", "enda", "chan", "chnl", "srat", "dac3", "dec3", "dac4", "dfLa", "dOps", "alac", "pcmC", "ddts", "dmlp", "iacb", "SA3D"} {
+		ext := mp4Box(typ, make([]byte, 20))
+		if typ == "wfex" {
+			ext = wfexBox()
+		}
+		if got, err := probe(secondTrack([][]byte{hdlr("vide")}, avc1(ext))); !errors.Is(err, ErrUnsupportedCodec) {
+			t.Errorf("%s in avc1 = %+v, %v; want ErrUnsupportedCodec", typ, got, err)
+		}
+	}
+}
+
+// A clip with only audio has no video track: that is what the buyer is
+// told, rather than to remove the audio.
+func TestProbeMP4AudioOnly(t *testing.T) {
+	m := mp4Box("mdia", mdhd0(1000, 2000), hdlr("soun"), mp4Box("minf", mp4Box("stbl",
+		mp4Box("stsd", u32(0), u32(1), mp4Box("mp4a", make([]byte, 28))), stts(1, 2000), stsz(1), chunkTable(1))))
+	f := bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), trak(tkhd0(2000), m)), mdat(8)}, nil)
+	if got, err := probe(f); !errors.Is(err, ErrNoVideoTrack) {
+		t.Errorf("audio only = %+v, %v; want ErrNoVideoTrack", got, err)
+	}
+	// Audio and a subtitle track, in either order: the non-audio track
+	// is named, since removing it (-map 0:v) drops the audio too.
+	sub := mp4Box("mdia", mdhd0(1000, 2000), hdlr("subt"), mp4Box("minf", mp4Box("stbl",
+		mp4Box("stsd", u32(0), u32(1), mp4Box("tx3g", make([]byte, 30))), stts(1, 2000), stsz(1), chunkTable(1))))
+	for name, order := range map[string][][]byte{
+		"audio then subtitles": {trak(tkhd0(2000), m), trak(tkhd0(2000), sub)},
+		"subtitles then audio": {trak(tkhd0(2000), sub), trak(tkhd0(2000), m)},
+	} {
+		f := bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", append([][]byte{mvhd0(1000, 2000), track(2000)}, order...)...), mdat(8)}, nil)
+		if got, err := probe(f); !errors.Is(err, ErrNonVideoTrack) || errors.Is(err, ErrAudioTrack) {
+			t.Errorf("%s = %+v, %v; want ErrNonVideoTrack, not audio", name, got, err)
+		}
+	}
+	// With a video track, the audio track is named.
+	f = bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), trak(tkhd0(2000), m), track(2000)), mdat(8)}, nil)
+	if got, err := probe(f); !errors.Is(err, ErrAudioTrack) {
+		t.Errorf("audio before video = %+v, %v; want ErrAudioTrack", got, err)
+	}
+}
+
 // secondTrack is a 2 s file whose second track has the given mdia
 // children before minf and the given stbl boxes before stts.
 func secondTrack(mdiaHead [][]byte, stsd ...[]byte) []byte {

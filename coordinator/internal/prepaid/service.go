@@ -92,6 +92,7 @@ const (
 	// background checks, which must keep working.
 	tronSubmitPerHour = 250
 	tronSubmitTimeout = 8 * time.Second
+	tronSubmitMaxWait = 4 * time.Second // for the lookup before this one
 )
 
 var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
@@ -1488,8 +1489,9 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 	// wait for the first idle check.
 	idleSoon := now.Add(-tronActiveWindow + time.Minute).Format(time.RFC3339Nano)
 	runGroup := func(groupCtx context.Context, group []billing.TronDepositAddress, verifyLimit int) {
+		refusedBefore := tick.refused
 		for i, addr := range group {
-			if groupCtx.Err() != nil || tick.rateLimited || tick.verified >= verifyLimit {
+			if groupCtx.Err() != nil || tick.refused > refusedBefore || tick.verified >= verifyLimit {
 				tick.cutOff += len(group) - i
 				return
 			}
@@ -1498,8 +1500,10 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 			if ctx.Err() != nil {
 				return
 			}
-			if res == tronCheckRefused {
-				// Nothing was checked, so the address keeps its place.
+			if res == tronCheckRefused && i > 0 {
+				// Nothing was checked, so the address keeps its place. It goes
+				// first next tick and moves to the back then, in case only
+				// this address is refused.
 				tick.cutOff += len(group) - i
 				return
 			}
@@ -1547,7 +1551,7 @@ type tronTick struct {
 	verifyFailed int
 	missing      int // transfers that an endpoint does not have
 	cutOff       int // addresses not checked in full
-	rateLimited  bool
+	refused      int // requests an endpoint refused (HTTP 429) or would refuse
 	lastErr      error
 }
 
@@ -1562,7 +1566,7 @@ func (s *Service) logTronTickProblems(t *tronTick) {
 		Int("verify_failed", t.verifyFailed).
 		Int("missing_on_endpoint", t.missing).
 		Int("cut_off", t.cutOff).
-		Bool("rate_limited", t.rateLimited).
+		Int("refused", t.refused).
 		Msg("tron deposit check incomplete; retrying")
 }
 
@@ -1575,7 +1579,8 @@ const (
 	tronCheckConfirming
 	// tronCheckUnresolved: something could not be decided; look again soon.
 	tronCheckUnresolved
-	// tronCheckCutOff: the tick's time or verification limit ran out.
+	// tronCheckCutOff: the tick's time or verification limit ran out, or an
+	// endpoint refused a verification.
 	tronCheckCutOff
 	// tronCheckRefused: the endpoint refused the list request for now.
 	tronCheckRefused
@@ -1590,11 +1595,15 @@ func (s *Service) checkTronAddress(ctx context.Context, ts TronDepositStore, add
 		tick.lastErr = ctx.Err()
 		return tronCheckCutOff
 	}
+	if errors.Is(listErr, errTronNoTurn) {
+		tick.lastErr = listErr
+		return tronCheckCutOff
+	}
 	if listErr != nil {
 		tick.listFailed++
 		tick.lastErr = listErr
 		if errors.Is(listErr, errTronRateLimited) {
-			tick.rateLimited = true
+			tick.refused++
 			return tronCheckRefused
 		}
 	}
@@ -1675,7 +1684,9 @@ func (s *Service) checkTronAddress(ctx context.Context, ts TronDepositStore, add
 			shownUndecided = shownUndecided || txid == shown.txID
 			result = tronCheckUnresolved
 			if errors.Is(v.err, errTronRateLimited) {
-				tick.rateLimited = true
+				tick.refused++
+				result = tronCheckCutOff
+			} else if errors.Is(v.err, errTronNoTurn) {
 				result = tronCheckCutOff
 			}
 		case !v.final && v.amountCredits > 0 && v.amountCredits >= s.tronMinDepositCredits:
@@ -1765,18 +1776,22 @@ func (s *Service) clearPendingTronDeposit(accountID, txID string) {
 
 func (s *Service) discoverRecentTronTxIDs(ctx context.Context, tronAddress string) (txids []string, fullPage bool, err error) {
 	var errs []string
-	refused := false
+	var cause error
 	for i, rpc := range s.tronRPCs {
 		txids, fullPage, err := rpc.ListRecentTRC20To(ctx, tronAddress, s.tronContract, tronDiscoverLimit, s.tronMinDepositCredits)
 		if err == nil {
 			return txids, fullPage, nil
 		}
 		errs = append(errs, fmt.Sprintf("endpoint %d: %v", i+1, err))
-		refused = refused || errors.Is(err, errTronRateLimited)
+		if errors.Is(err, errTronRateLimited) || (cause == nil && errors.Is(err, errTronNoTurn)) {
+			cause = err
+		}
 	}
 	err = errors.New(strings.Join(errs, "; "))
-	if refused {
+	if errors.Is(cause, errTronRateLimited) {
 		err = fmt.Errorf("%w (%v)", errTronRateLimited, err)
+	} else if cause != nil {
+		err = fmt.Errorf("%w (%v)", errTronNoTurn, err)
 	}
 	return nil, false, err
 }
@@ -1851,12 +1866,12 @@ func (s *Service) submitTronDepositTx(w http.ResponseWriter, r *http.Request, ac
 		writeError(w, http.StatusConflict, "invalid_request_error", "tx_already_credited", "This deposit transaction has already been credited")
 		return
 	}
-	lookupCtx, cancel := context.WithTimeout(r.Context(), tronSubmitTimeout)
-	defer cancel()
+	waitCtx, cancelWait := context.WithTimeout(r.Context(), tronSubmitMaxWait)
+	defer cancelWait()
 	select {
 	case s.tronSubmitSlot <- struct{}{}:
 		defer func() { <-s.tronSubmitSlot }()
-	case <-lookupCtx.Done():
+	case <-waitCtx.Done():
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "prepaid_unavailable", "Deposit checks are busy; retry shortly")
 		return
 	}
@@ -1867,6 +1882,8 @@ func (s *Service) submitTronDepositTx(w http.ResponseWriter, r *http.Request, ac
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "prepaid_unavailable", "Too many deposit checks right now; try again within the hour. Recent deposits are also credited automatically")
 		return
 	}
+	lookupCtx, cancel := context.WithTimeout(r.Context(), tronSubmitTimeout)
+	defer cancel()
 	v := verifyTronTRC20Tx(lookupCtx, s.tronRPCs, txid, s.tronContractHex20, addr.TronHexAddress, s.tronMinConfirmations, s.tronMinDepositCredits)
 	if v.err != nil {
 		if v.retryable {

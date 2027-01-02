@@ -42,6 +42,7 @@ var (
 	errTronBelowMinDeposit       = errors.New("USDT deposit is below the minimum deposit amount")
 	errTronRPCDisagreement       = errors.New("Tron RPC endpoints disagree about transfer transaction")
 	errTronRateLimited           = errors.New("tron rpc rate limited")
+	errTronNoTurn                = errors.New("no time left for a spaced tron rpc request")
 	tronSuspendedPattern         = regexp.MustCompile(`suspended for (\d{1,4}) ?s`)
 )
 
@@ -98,44 +99,49 @@ type httpTronRPCClient struct {
 // tronRequestPace spaces the requests to one endpoint and holds them back while
 // the endpoint refuses requests.
 type tronRequestPace struct {
-	mu   sync.Mutex
-	gap  time.Duration
-	next time.Time
+	mu          sync.Mutex
+	gap         time.Duration
+	next        time.Time // earliest start of the next request
+	pausedUntil time.Time
 }
 
-// wait returns when the next request may start. It fails at once, without
-// taking a turn, when that is after the deadline of ctx.
+// wait returns when the next request may start. When that is after the deadline
+// of ctx it fails at once, without taking a turn: with errTronRateLimited while
+// the endpoint is refusing requests, otherwise with errTronNoTurn.
 func (p *tronRequestPace) wait(ctx context.Context) error {
-	p.mu.Lock()
-	now := time.Now()
-	at := now
-	if p.next.After(now) {
-		at = p.next
-	}
-	if deadline, ok := ctx.Deadline(); ok && at.After(deadline) {
+	for {
+		p.mu.Lock()
+		now := time.Now()
+		at, late := p.next, errTronNoTurn
+		if p.pausedUntil.After(at) {
+			at, late = p.pausedUntil, errTronRateLimited
+		}
+		if !at.After(now) {
+			p.next = now.Add(p.gap)
+			p.mu.Unlock()
+			return ctx.Err()
+		}
 		p.mu.Unlock()
-		return errTronRateLimited
-	}
-	p.next = at.Add(p.gap)
-	p.mu.Unlock()
-	if at.Equal(now) {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(at.Sub(now))
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
+		if deadline, ok := ctx.Deadline(); ok && at.After(deadline) {
+			return late
+		}
+		// Look again afterwards: another request may have taken the turn, or
+		// the endpoint may have started to refuse requests.
+		timer := time.NewTimer(at.Sub(now))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 
 func (p *tronRequestPace) pause(d time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if until := time.Now().Add(d); until.After(p.next) {
-		p.next = until
+	if until := time.Now().Add(d); until.After(p.pausedUntil) {
+		p.pausedUntil = until
 	}
 }
 

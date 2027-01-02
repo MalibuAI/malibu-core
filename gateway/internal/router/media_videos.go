@@ -719,9 +719,7 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 		// for it: refund. A refused create counts toward the account's
 		// refusal budget, like a refused admit.
 		s.countMediaRefusal(validation.AccountID)
-		// An upstream 400 refused the buyer's clip or request; a 5xx or
-		// an upstream rate limit (429) is not the buyer's doing.
-		clipCool = upErr.status < http.StatusInternalServerError && upErr.status != http.StatusTooManyRequests
+		clipCool = upstreamRefusedClip(upErr.status)
 		s.decideVideoClose(ctx, vs, &job, "failed", upErr.code)
 		writeError(w, upErr.status, upErr.typ, upErr.code, upErr.msg)
 		return
@@ -1173,6 +1171,12 @@ func videoCreateClient(hasClip bool) *http.Client {
 
 // createUpstreamVideo sends the rebuilt create; only the upstream id and
 // status are kept from the answer.
+// upstreamRefusedClip is whether a failed upstream create was the
+// upstream refusing the buyer's clip or request (400), which cools the
+// account down for clips. Its other answers (429 busy, 502, 503) are
+// not the buyer's doing.
+func upstreamRefusedClip(status int) bool { return status == http.StatusBadRequest }
+
 func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, baseURL string) (upstreamVideo, *imageRequestError) {
 	apiKey, ok := s.videoUpstreamKey(baseURL)
 	if !ok {

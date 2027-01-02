@@ -302,8 +302,12 @@ func probeInputClip(chunks [][]byte) (videoprobe.Info, *imageRequestError) {
 		return videoprobe.Info{}, badImageRequest("input_video has MP4 boxes outside the standard layout (an extra or hidden track, fragment or compressed header); re-export the clip as a standard MP4")
 	case errors.Is(err, videoprobe.ErrPreRoll):
 		return videoprobe.Info{}, badImageRequest("input_video hides more than 10 s of media before its edit; trim it by re-encoding, or use a clip with less hidden lead-in")
+	case errors.Is(err, videoprobe.ErrAudioTrack):
+		return videoprobe.Info{}, badImageRequest("input_video must not contain an audio track; remove the audio (e.g. ffmpeg -i in.mp4 -an -c:v copy out.mp4) and upload again")
+	case errors.Is(err, videoprobe.ErrNonVideoTrack):
+		return videoprobe.Info{}, badImageRequest("input_video must contain only video; remove subtitle, text and data tracks (e.g. ffmpeg -i in.mp4 -map 0:v -c copy out.mp4) and upload again")
 	case errors.Is(err, videoprobe.ErrUnsupportedCodec):
-		return videoprobe.Info{}, badImageRequest("input_video has a track the gateway cannot measure; use H.264, HEVC, AV1, VP9 or ProRes video with AAC or PCM audio (or no audio)")
+		return videoprobe.Info{}, badImageRequest("input_video uses a video format the gateway does not accept; re-encode it as H.264, HEVC, AV1, VP9 or ProRes")
 	case errors.Is(err, videoprobe.ErrDurationMismatch):
 		return videoprobe.Info{}, badImageRequest("input_video's media runs longer than the duration it states; re-export the clip")
 	case errors.Is(err, videoprobe.ErrUnknownContainer):

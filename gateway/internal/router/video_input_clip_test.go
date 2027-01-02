@@ -41,23 +41,23 @@ func testClipMP4(ms uint32, pad int) []byte { return testClipMP4Samples(ms, ms, 
 // testClipMP4Samples states ms in its headers over samples lasting
 // sampleMs.
 func testClipMP4Samples(ms, sampleMs uint32, pad int) []byte {
-	return testClipMP4Track(ms, sampleMs, pad, clipBox("avc1", make([]byte, 78)))
+	return testClipMP4Track(ms, sampleMs, pad, "vide", clipBox("avc1", make([]byte, 78)))
 }
 
 func clipFull(typ string, body ...[]byte) []byte {
 	return clipBox(typ, append([][]byte{{0, 0, 0, 0}}, body...)...)
 }
 
-// testClipMP4Track is testClipMP4Samples with the given sample entry,
-// and extra trak children (an edts, a udta) before mdia.
-func testClipMP4Track(ms, sampleMs uint32, pad int, entry []byte, trakExtra ...[]byte) []byte {
+// testClipMP4Track is testClipMP4Samples with the given handler and
+// sample entry, and extra trak children (an edts, a udta) before mdia.
+func testClipMP4Track(ms, sampleMs uint32, pad int, handler string, entry []byte, trakExtra ...[]byte) []byte {
 	full := clipFull
 	mvhd := full("mvhd", clipU32(0), clipU32(0), clipU32(1000), clipU32(ms), make([]byte, 80))
 	tkhd := full("tkhd", clipU32(0), clipU32(0), clipU32(1), clipU32(0), clipU32(ms), make([]byte, 60))
 	mdhd := full("mdhd", clipU32(0), clipU32(0), clipU32(1000), clipU32(ms), make([]byte, 4))
 	stbl := clipBox("stbl", full("stsd", clipU32(1), entry), full("stts", clipU32(1), clipU32(1), clipU32(sampleMs)), full("stsz", clipU32(0), clipU32(1)),
 		full("stsc", clipU32(1), clipU32(1), clipU32(1), clipU32(1)), full("stco", clipU32(1), clipU32(0)))
-	trak := clipBox("trak", append(append([][]byte{tkhd}, trakExtra...), clipBox("mdia", mdhd, clipBox("minf", stbl)))...)
+	trak := clipBox("trak", append(append([][]byte{tkhd}, trakExtra...), clipBox("mdia", mdhd, full("hdlr", clipU32(0), []byte(handler), make([]byte, 13)), clipBox("minf", stbl)))...)
 	return bytes.Join([][]byte{
 		clipBox("ftyp", []byte("isom"), clipU32(0x200), []byte("isommp41")),
 		clipBox("moov", mvhd, trak),
@@ -331,17 +331,27 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 		vr := clipRig(t)
 		// A 2 s edit starting 13 s into 15 s of media.
 		edts := clipBox("edts", clipFull("elst", clipU32(1), clipU32(2000), clipU32(13000), clipU32(1<<16)))
-		clip := testClipMP4Track(2000, 15000, 0, clipBox("avc1", make([]byte, 78)), edts)
+		clip := testClipMP4Track(2000, 15000, 0, "vide", clipBox("avc1", make([]byte, 78)), edts)
 		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video hides more than 10 s of media before its edit", cool)
 	})
-	t.Run("unmeasurable codec", func(t *testing.T) {
+	t.Run("audio track", func(t *testing.T) {
 		vr := clipRig(t)
-		clip := testClipMP4Track(2000, 2000, 0, clipBox("ac-3", make([]byte, 28)))
-		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video has a track the gateway cannot measure", cool)
+		clip := testClipMP4Track(2000, 2000, 0, "soun", clipBox("mp4a", make([]byte, 28)))
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video must not contain an audio track; remove the audio (e.g. ffmpeg -i in.mp4 -an -c:v copy out.mp4) and upload again", cool)
+	})
+	t.Run("subtitle track", func(t *testing.T) {
+		vr := clipRig(t)
+		clip := testClipMP4Track(2000, 2000, 0, "subt", clipBox("tx3g", make([]byte, 30)))
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video must contain only video; remove subtitle, text and data tracks", cool)
+	})
+	t.Run("unknown video format", func(t *testing.T) {
+		vr := clipRig(t)
+		clip := testClipMP4Track(2000, 2000, 0, "vide", clipBox("xyz1", make([]byte, 78)))
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video uses a video format the gateway does not accept", cool)
 	})
 	t.Run("box name in metadata", func(t *testing.T) {
 		vr := clipRig(t)
-		clip := testClipMP4Track(2000, 2000, 0, clipBox("avc1", make([]byte, 78)), clipBox("udta", clipBox("name", []byte("traffic"))))
+		clip := testClipMP4Track(2000, 2000, 0, "vide", clipBox("avc1", make([]byte, 78)), clipBox("udta", clipBox("name", []byte("traffic"))))
 		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video's metadata (a title, tag or track name) contains an MP4 box name", cool)
 	})
 	t.Run("empty", func(t *testing.T) {
@@ -1309,6 +1319,36 @@ func TestVideoInputClipFFmpegFiles(t *testing.T) {
 		}
 		if len(vr.admits) != 1 || vr.admits[0].Units != want || vr.up.creates[0]["seconds"] != strconv.FormatInt(want, 10) {
 			t.Fatalf("%s: admits %+v creates %+v; want %d s", name, vr.admits, vr.up.creates, want)
+		}
+	}
+}
+
+// ffmpeg's own clip with AAC audio is refused before billing.
+func TestVideoInputClipFFmpegAudioRefused(t *testing.T) {
+	clip, err := os.ReadFile("../videoprobe/testdata/av.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vr := clipRig(t)
+	rec := vr.createWithClip(t, clip)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "input_video must not contain an audio track") {
+		t.Fatalf("av.mp4: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(vr.admits) != 0 || len(vr.up.creates) != 0 {
+		t.Fatalf("av.mp4: admits %+v creates %+v; want none", vr.admits, vr.up.creates)
+	}
+}
+
+// Only an upstream 400 refuses the buyer's clip; a timeout, rate limit
+// or upstream fault never cools the account down.
+func TestUpstreamRefusedClip(t *testing.T) {
+	for status, want := range map[int]bool{
+		http.StatusBadRequest: true, http.StatusRequestTimeout: false, http.StatusConflict: false,
+		http.StatusUnprocessableEntity: false, http.StatusTooManyRequests: false,
+		http.StatusBadGateway: false, http.StatusServiceUnavailable: false, http.StatusGatewayTimeout: false,
+	} {
+		if got := upstreamRefusedClip(status); got != want {
+			t.Errorf("upstreamRefusedClip(%d) = %v, want %v", status, got, want)
 		}
 	}
 }

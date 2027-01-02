@@ -14,7 +14,9 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/payout"
@@ -26,6 +28,12 @@ const (
 
 	tronRPCMaxBodyBytes = 2 << 20 // 2 MiB cap per FullNode response
 	tronRPCTimeout      = 10 * time.Second
+
+	// Providers limit requests per second and refuse everything for a few
+	// seconds once that is passed. Spaced requests stay below it.
+	tronRPCRequestGap   = 350 * time.Millisecond
+	tronRPCDefaultPause = 5 * time.Second
+	tronRPCMaxPause     = time.Minute
 )
 
 var (
@@ -33,6 +41,8 @@ var (
 	errTronTransferNotCreditable = errors.New("transaction does not contain a confirmed Tron TRC-20 USDT transfer to your deposit address")
 	errTronBelowMinDeposit       = errors.New("USDT deposit is below the minimum deposit amount")
 	errTronRPCDisagreement       = errors.New("Tron RPC endpoints disagree about transfer transaction")
+	errTronRateLimited           = errors.New("tron rpc rate limited")
+	tronSuspendedPattern         = regexp.MustCompile(`suspended for (\d{1,4}) ?s`)
 )
 
 type tronTransaction struct {
@@ -82,6 +92,64 @@ type httpTronRPCClient struct {
 	apiKey       string
 	apiKeyHeader string
 	client       *http.Client
+	pace         tronRequestPace
+}
+
+// tronRequestPace spaces the requests to one endpoint and holds them back while
+// the endpoint refuses requests.
+type tronRequestPace struct {
+	mu   sync.Mutex
+	gap  time.Duration
+	next time.Time
+}
+
+// wait returns when the next request may start. It fails at once, without
+// taking a turn, when that is after the deadline of ctx.
+func (p *tronRequestPace) wait(ctx context.Context) error {
+	p.mu.Lock()
+	now := time.Now()
+	at := now
+	if p.next.After(now) {
+		at = p.next
+	}
+	if deadline, ok := ctx.Deadline(); ok && at.After(deadline) {
+		p.mu.Unlock()
+		return errTronRateLimited
+	}
+	p.next = at.Add(p.gap)
+	p.mu.Unlock()
+	if at.Equal(now) {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(at.Sub(now))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (p *tronRequestPace) pause(d time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if until := time.Now().Add(d); until.After(p.next) {
+		p.next = until
+	}
+}
+
+// tronPauseFor reads how long a refusing endpoint asks to be left alone.
+func tronPauseFor(header http.Header, body []byte) time.Duration {
+	seconds := strings.TrimSpace(header.Get("Retry-After"))
+	if m := tronSuspendedPattern.FindSubmatch(body); m != nil {
+		seconds = string(m[1])
+	}
+	n, err := strconv.Atoi(seconds)
+	if err != nil || n <= 0 {
+		return tronRPCDefaultPause
+	}
+	return min(time.Duration(min(n, 3600))*time.Second, tronRPCMaxPause)
 }
 
 func newHTTPTronRPCClient(ep TronRPCEndpointConfig) *httpTronRPCClient {
@@ -94,6 +162,7 @@ func newHTTPTronRPCClient(ep TronRPCEndpointConfig) *httpTronRPCClient {
 		apiKey:       strings.TrimSpace(ep.APIKey),
 		apiKeyHeader: hdr,
 		client:       &http.Client{Timeout: tronRPCTimeout},
+		pace:         tronRequestPace{gap: tronRPCRequestGap},
 	}
 }
 
@@ -117,6 +186,9 @@ func (c *httpTronRPCClient) doJSON(ctx context.Context, method, path string, req
 	if c.apiKey != "" && c.apiKeyHeader != "" {
 		req.Header.Set(c.apiKeyHeader, c.apiKey)
 	}
+	if err := c.pace.wait(ctx); err != nil {
+		return 0, err
+	}
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return 0, payout.WithoutURL(err)
@@ -128,6 +200,10 @@ func (c *httpTronRPCClient) doJSON(ctx context.Context, method, path string, req
 	}
 	if len(raw) > tronRPCMaxBodyBytes {
 		return resp.StatusCode, errors.New("tron rpc response exceeds size limit")
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		c.pace.pause(tronPauseFor(resp.Header, raw))
+		return resp.StatusCode, fmt.Errorf("%w: HTTP %d", errTronRateLimited, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode, fmt.Errorf("tron rpc HTTP %d", resp.StatusCode)

@@ -90,10 +90,28 @@ type inputRef struct {
 	jobID       string
 	expiresAt   time.Time
 	fetches     int
+	maxFetches  int
 	reserved    int64
 }
 
-// inputRefStore holds start frames in memory.
+// inputRefLimits is what one reservation may take from a store: reserve
+// bytes, and the account's caps on items and bytes reserved or held.
+// Each item keeps the fetch cap it was reserved with.
+type inputRefLimits struct {
+	reserve      int64
+	perAcctItems int
+	perAcctBytes int64
+	maxFetches   int
+}
+
+// frameLimits are the limits of a start or end frame; maxFrames is the
+// account's frame cap for the create's model.
+func frameLimits(maxFrames int) inputRefLimits {
+	return inputRefLimits{reserve: inputRefReserve, perAcctItems: maxFrames, perAcctBytes: inputRefPerAccountBytes, maxFetches: inputRefMaxFetches}
+}
+
+// inputRefStore holds start frames (Server.inputRefs) or input video
+// clips (Server.inputClips) in memory. Each store has its own budget.
 type inputRefStore struct {
 	mu           sync.Mutex
 	byKey        map[[32]byte]*inputRef
@@ -130,6 +148,16 @@ func (st *inputRefStore) reserve(accountID string, budget int64, now time.Time) 
 // returns nil when the account already holds maxFrames frames or
 // inputRefPerAccountBytes, or the global budget is spent.
 func (st *inputRefStore) reserveFor(accountID string, budget int64, now time.Time, maxFrames int) *inputRefHandle {
+	return st.reserveWith(accountID, budget, now, frameLimits(maxFrames))
+}
+
+// reserveWith claims lim.reserve bytes for accountID. It returns nil when
+// the account is at lim.perAcctItems items or lim.perAcctBytes bytes, or
+// the store's budget is spent.
+func (st *inputRefStore) reserveWith(accountID string, budget int64, now time.Time, lim inputRefLimits) *inputRefHandle {
+	if lim.reserve <= 0 || lim.perAcctItems <= 0 || lim.maxFetches <= 0 {
+		return nil
+	}
 	token, err := newInputRefToken()
 	if err != nil {
 		return nil
@@ -142,11 +170,11 @@ func (st *inputRefStore) reserveFor(accountID string, budget int64, now time.Tim
 		st.perAcct = map[string]int{}
 		st.perAcctBytes = map[string]int64{}
 	}
-	const want = int64(inputRefReserve)
-	if st.perAcct[accountID] >= maxFrames || st.perAcctBytes[accountID]+want > inputRefPerAccountBytes || st.reserved+want > budget {
+	want := lim.reserve
+	if st.perAcct[accountID] >= lim.perAcctItems || st.perAcctBytes[accountID]+want > lim.perAcctBytes || st.reserved+want > budget {
 		return nil
 	}
-	ref := &inputRef{accountID: accountID, reserved: want, expiresAt: now.Add(inputRefTTL)}
+	ref := &inputRef{accountID: accountID, reserved: want, maxFetches: lim.maxFetches, expiresAt: now.Add(inputRefTTL)}
 	h := &inputRefHandle{token: token, key: inputRefKey(token), ref: ref}
 	st.byKey[h.key] = ref
 	st.reserved += want
@@ -242,7 +270,7 @@ func (st *inputRefStore) dropLocked(k [32]byte, ref *inputRef) {
 }
 
 // fetch counts one GET of token and returns the frame. The frame is
-// dropped once it has been fetched inputRefMaxFetches times.
+// dropped once it has been fetched its maxFetches times.
 func (st *inputRefStore) fetch(token string, now time.Time) ([][]byte, int64, string, bool) {
 	k := inputRefKey(token)
 	st.mu.Lock()
@@ -257,7 +285,7 @@ func (st *inputRefStore) fetch(token string, now time.Time) ([][]byte, int64, st
 	}
 	ref.fetches++
 	data, size, ct := ref.data, ref.size, ref.contentType
-	if ref.fetches >= inputRefMaxFetches {
+	if ref.fetches >= ref.maxFetches {
 		st.dropLocked(k, ref)
 	}
 	return data, size, ct, true
@@ -328,7 +356,13 @@ func (s *Server) handleVideoInputReference(w http.ResponseWriter, r *http.Reques
 		ok   bool
 	)
 	if inputRefTokenRE.MatchString(token) && r.URL.RawQuery == "" {
-		data, size, ct, ok = s.inputRefs.fetch(token, s.now().UTC())
+		// Frames and input clips share the route (the relay allowlists
+		// one path prefix); a token lives in exactly one store.
+		now := s.now().UTC()
+		data, size, ct, ok = s.inputRefs.fetch(token, now)
+		if !ok {
+			data, size, ct, ok = s.inputClips.fetch(token, now)
+		}
 	}
 	// A dropped frame's budget is free again at once, so a slow reader
 	// must not keep its chunks alive for long.
@@ -424,6 +458,12 @@ func (l *createBodyLimit) raiseBy(n int64) { l.limit = l.read + n }
 // at most config.MaxVideoInputReferenceBytes in total. tooLarge reports a
 // larger frame (or a body past its limit).
 func readInputRefChunks(r io.Reader) (chunks [][]byte, size int64, tooLarge bool, err error) {
+	return readChunksMax(r, config.MaxVideoInputReferenceBytes)
+}
+
+// readChunksMax reads a part into chunks of inputRefChunk, at most maxBytes
+// in total; tooLarge reports a larger part (or a body past its limit).
+func readChunksMax(r io.Reader, maxBytes int64) (chunks [][]byte, size int64, tooLarge bool, err error) {
 	for {
 		c := make([]byte, inputRefChunk)
 		n, rerr := io.ReadFull(r, c)
@@ -431,7 +471,7 @@ func readInputRefChunks(r io.Reader) (chunks [][]byte, size int64, tooLarge bool
 			chunks = append(chunks, c[:n])
 			size += int64(n)
 		}
-		if size > config.MaxVideoInputReferenceBytes {
+		if size > maxBytes {
 			return nil, 0, true, nil
 		}
 		switch {

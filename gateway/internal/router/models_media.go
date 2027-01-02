@@ -117,6 +117,9 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID, viewerAccou
 		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
 			startOK := s.videoInputReferenceEnabled(m) && !s.videoStartFrameBlocked(m)
 			entry := videoModelEntry(m, created, aliases, startOK, startOK && s.videoEndReferenceEnabled(m))
+			if s.videoInputEnabled(m) && !s.videoClipBlocked(m) {
+				addVideoInputCapability(entry, m, s.routerBackend.cfg.VideoInputClipBytes())
+			}
 			if p := prices.videoPricing(m); p != nil {
 				entry["pricing"] = p
 			}
@@ -224,7 +227,29 @@ func videoModelEntry(m config.RouterBackendVideoModelConfig, created int64, alia
 			// True only where input_reference is true and the model also
 			// accepts an end frame (multipart end_reference).
 			"end_reference": endReference,
+			// True only where the model accepts an input video clip
+			// (multipart input_video) on this gateway; see
+			// addVideoInputCapability.
+			"video_input": false,
 		},
+	}
+}
+
+// addVideoInputCapability marks a video entry as taking an input clip
+// (SPEC-006-R033 item 2b): the accepted containers, the byte cap and the
+// billed length range (the clip's measured length, rounded up).
+func addVideoInputCapability(entry map[string]any, m config.RouterBackendVideoModelConfig, maxBytes int64) {
+	caps, _ := entry["capabilities"].(map[string]any)
+	if caps == nil {
+		return
+	}
+	lo, hi := videoInputSecondsRange(m)
+	caps["video_input"] = true
+	caps["video_input_limits"] = map[string]any{
+		"formats":     append([]string{}, inputClipFormats...),
+		"max_bytes":   maxBytes,
+		"min_seconds": lo,
+		"max_seconds": hi,
 	}
 }
 

@@ -135,6 +135,13 @@ type RouterBackendConfig struct {
 	// in pixels (default 4096, at most 8192), read from the image header on
 	// upload.
 	VideoInputReferenceMaxDimension int `yaml:"video_input_reference_max_dimension,omitempty" json:"video_input_reference_max_dimension,omitempty"`
+	// VideoInputMaxBytes caps one input video clip for video-to-video
+	// (default and maximum 50 MiB, at least 1 MiB).
+	VideoInputMaxBytes int64 `yaml:"video_input_max_bytes,omitempty" json:"video_input_max_bytes,omitempty"`
+	// VideoInputMaxTotalBytes caps the memory all held input video clips
+	// may use together, separately from the start-frame budget (default
+	// 192 MiB, at most 512 MiB, at least one clip).
+	VideoInputMaxTotalBytes int64 `yaml:"video_input_max_total_bytes,omitempty" json:"video_input_max_total_bytes,omitempty"`
 	// VideoRelayBaseURLs lists the upstream video bases that are Malibu
 	// relay facades. A video model whose effective base_url, normalized
 	// with NormalizeVideoBaseURL, equals one of them exactly is a relay

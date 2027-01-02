@@ -137,7 +137,11 @@ type GatewayPolicyVideoRelayRoute struct {
 	// EndReference needs InputReference. A gateway older than this field
 	// refuses the whole policy (unknown field), so roll gateways first.
 	EndReference bool `json:"end_reference,omitempty"`
-	BuyerRef     bool `json:"buyer_ref,omitempty"`
+	// VideoInput lets the route take an input video clip. A gateway older
+	// than this field refuses the whole policy (unknown field), so roll
+	// gateways first.
+	VideoInput bool `json:"video_input,omitempty"`
+	BuyerRef   bool `json:"buyer_ref,omitempty"`
 }
 
 // GatewayPolicyEnvelope is returned by GET /internal/gateway-policy over mTLS
@@ -1034,6 +1038,17 @@ func validateGatewayPolicyVideoRelayRoutes(routes []GatewayPolicyVideoRelayRoute
 		}
 		if r.EndReference && !r.InputReference {
 			return fmt.Errorf("video_relay_routes[%d].end_reference requires input_reference: true", i)
+		}
+		if r.VideoInput && len(r.Seconds) > 0 {
+			// The gateway bills a clip's measured length, so every whole
+			// second between the shortest and longest must be sold.
+			lo, hi := r.Seconds[0], r.Seconds[0]
+			for _, sec := range r.Seconds {
+				lo, hi = min(lo, sec), max(hi, sec)
+			}
+			if hi-lo+1 != len(r.Seconds) {
+				return fmt.Errorf("video_relay_routes[%d].video_input needs seconds to list every whole second from %d to %d", i, lo, hi)
+			}
 		}
 		if len(r.Aliases) > gatewayPolicyMaxRelayAliases {
 			return fmt.Errorf("video_relay_routes[%d].aliases exceeds %d entries", i, gatewayPolicyMaxRelayAliases)

@@ -292,6 +292,7 @@
           "enum": ["", "form_url", "metadata_content"]
         },
         "end_reference": { "type": "boolean" },
+        "video_input": { "type": "boolean" },
         "buyer_ref": { "type": "boolean" }
       }
     }

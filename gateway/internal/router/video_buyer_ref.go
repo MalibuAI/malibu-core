@@ -38,7 +38,18 @@ func (s *Server) videoRelayTarget(base string) bool {
 // relay), or a base that names a relay route but is not a listed relay
 // base. Text-to-video is unaffected.
 func (s *Server) videoStartFrameBlocked(m config.RouterBackendVideoModelConfig) bool {
-	if !m.InputReference || s.routerBackend == nil {
+	if !m.InputReference {
+		return false
+	}
+	return s.videoBuyerRefMissing(m)
+}
+
+// videoBuyerRefMissing reports a model whose upstream would count a fetched
+// input (frame or clip) against an anonymous buyer: a relay target without
+// the buyer reference secret, or a base that looks like a relay but is not
+// listed as one.
+func (s *Server) videoBuyerRefMissing(m config.RouterBackendVideoModelConfig) bool {
+	if s.routerBackend == nil {
 		return false
 	}
 	base := s.videoModelBase(m)

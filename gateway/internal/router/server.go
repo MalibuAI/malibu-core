@@ -210,6 +210,9 @@ type Server struct {
 	// inputRefs holds image-to-video start frames in memory only
 	// (video_input_reference.go).
 	inputRefs inputRefStore
+	// inputClips holds video-to-video input clips in memory only, in a
+	// budget of their own (video_input_clip.go).
+	inputClips inputRefStore
 	// mediaPricing caches the parsed coordinator media rate card that
 	// GET /v1/models folds into routed media entries (media_pricing.go).
 	mediaPricing                          mediaPricingState
@@ -3662,6 +3665,9 @@ var gatewayRetryableByCode = map[string]bool{
 	// A video end frame the upstream refuses from this gateway's URLs: an
 	// operator setting, fixed without the buyer changing the request.
 	"video_end_frame_unavailable": true,
+	// A video input clip the upstream refuses from this gateway's URLs,
+	// or a relay without the buyer reference: an operator setting.
+	"video_input_unavailable": true,
 }
 
 // gatewayPermanentCodes is the explicit "yes, false is correct" allow-list
@@ -3738,6 +3744,9 @@ var gatewayPermanentCodes = map[string]bool{
 	// Upstream refusals of a video end frame: the same frames and model
 	// are refused again.
 	"end_reference_not_supported": true, "video_frame_rejected": true,
+	// Upstream refusals of a video input clip: the same clip and model are
+	// refused again.
+	"video_input_duration_mismatch": true, "video_input_rejected": true, "video_input_not_offered": true,
 	// #64 video input metering and free-tier gating refusals.
 	"video_input_unpriced": true, "invalid_video_input": true, "video_input_requires_paid_account": true,
 	// #2362: the daily token quota refills only at X-RateLimit-Reset (the

@@ -156,6 +156,14 @@ func (s *Server) sealMediaAdmit(accountID, requestID string) {
 	s.sealSettlementEffectIn(s.journal, journal.Key{AccountID: accountID, RequestID: requestID, Effect: journal.EffectMediaAdmit}, journal.SealSettled)
 }
 
+// sealMediaAdmitRefused seals a live video job's admit that the coordinator
+// refused finally (mediaAdmitRefusalIsFinal): no hold exists for the request
+// id, so the seal says so (journal.SealRefused) and an adopting gateway does
+// not hold its adoption open over it for the video grace.
+func (s *Server) sealMediaAdmitRefused(accountID, requestID string) {
+	s.sealSettlementEffectIn(s.journal, journal.Key{AccountID: accountID, RequestID: requestID, Effect: journal.EffectMediaAdmit}, journal.SealRefused)
+}
+
 // mediaRefusalTTL is how long a final admit refusal is answered from memory,
 // with no journal write and no admit. Each refused job costs journal bytes,
 // so without this an unfunded account could fill the journal shared with

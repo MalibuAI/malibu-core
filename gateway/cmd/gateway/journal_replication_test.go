@@ -56,6 +56,33 @@ func TestJournalReplicationEnv(t *testing.T) {
 	}
 }
 
+// MACPROVIDER_GATEWAY_JOURNAL_ADOPTED_KEEP: 1 to 16, default 2; set
+// without a replication role it is refused like the other settings.
+func TestJournalAdoptedKeepEnv(t *testing.T) {
+	primary := map[string]string{envReplicationRole: "primary", envPeerKeySeed: testSeed, envPeerListen: "127.0.0.1:9444"}
+	for v, want := range map[string]int{"": journalAdoptedKeepDefault, "1": 1, " 5 ": 5, "16": 16} {
+		env := map[string]string{envJournalAdoptedKeep: v}
+		for k, val := range primary {
+			env[k] = val
+		}
+		if o, err := resolveReplicationOptions(envOf(env)); err != nil || o.JournalAdoptedKeep != want {
+			t.Errorf("%s=%q: keep %d err %v, want %d", envJournalAdoptedKeep, v, o.JournalAdoptedKeep, err, want)
+		}
+	}
+	for _, bad := range []string{"0", "-1", "17", "two", "1.5"} {
+		env := map[string]string{envJournalAdoptedKeep: bad}
+		for k, val := range primary {
+			env[k] = val
+		}
+		if _, err := resolveReplicationOptions(envOf(env)); err == nil {
+			t.Errorf("%s=%q accepted", envJournalAdoptedKeep, bad)
+		}
+	}
+	if _, err := resolveReplicationOptions(envOf(map[string]string{envJournalAdoptedKeep: "3"})); err == nil {
+		t.Error("the adopted-mirror count was accepted without a replication role")
+	}
+}
+
 // Only a primary with the flag on serves the journal.
 func TestPeerJournalSourceOnlyPrimaryWithFlag(t *testing.T) {
 	j, err := journal.Open(journal.Options{Dir: filepath.Join(t.TempDir(), "j"), Fsync: true})

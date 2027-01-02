@@ -105,6 +105,9 @@ type replicationOptions struct {
 	// JournalReplication: envJournalReplication is on. A primary then serves
 	// its settlement journal on the peer listener.
 	JournalReplication bool
+	// JournalAdoptedKeep: envJournalAdoptedKeep (0 in a literal: the
+	// default).
+	JournalAdoptedKeep int
 }
 
 var replicaDBNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
@@ -347,12 +350,16 @@ func resolveReplicationOptions(getenv func(string) string) (replicationOptions, 
 		return replicationOptions{}, err
 	}
 	o.JournalReplication = journalRepl
+	if o.JournalAdoptedKeep, err = parseJournalAdoptedKeep(getenv(envJournalAdoptedKeep)); err != nil {
+		return replicationOptions{}, err
+	}
 	switch o.Role {
 	case roleOff:
 		for _, k := range []string{
 			envPeerListen, envPeerURL, envPeerKeySeed, envPeerKeySeedPrevious,
 			envPeerKeySeedFile, envPeerKeySeedPreviousFile, envReplicationInterval,
 			envStandbyListen, envCaddyDataDir, envRetireDatabases, envRemoveRetired,
+			envJournalAdoptedKeep,
 		} {
 			if get(k) != "" {
 				return replicationOptions{}, fmt.Errorf("%s is set but %s is not", k, envReplicationRole)
@@ -755,7 +762,11 @@ func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs ma
 		followers = append(followers, f)
 		ctrl.followers[name] = f
 	}
-	if ctrl.journal = newStandbyJournal(o, dbs[mainDatabase], client); ctrl.journal != nil {
+	if ctrl.journal, err = newStandbyJournal(o, dbs[mainDatabase], client); err != nil {
+		slog.Error("CRITICAL replication standby: a stale journal adoption marker could not be blocked; not starting", "error", err)
+		return 1
+	}
+	if ctrl.journal != nil {
 		status.journal = ctrl.journal.f
 	}
 	if o.Auto {

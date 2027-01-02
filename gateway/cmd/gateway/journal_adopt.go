@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,10 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -270,7 +274,9 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, ret
 		m.Reason = adoptBlockedSourceMismatch
 	}
 	if m.Reason == adoptBlockedStaleMarker {
-		blockStaleJournalAdoptions(dir) // a blocked marker keeps its reason
+		if err := blockStaleJournalAdoptions(dir); err != nil { // a blocked marker keeps its reason
+			slog.Error("CRITICAL replication standby: stale adoption marker neither blocked nor removed", "error", err)
+		}
 		slog.Warn("replication standby: the journal mirror already carries an adoption marker; not adopted on its own")
 		return
 	}
@@ -285,27 +291,38 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, ret
 	slog.Warn("replication standby: settlement journal mirror marked for the new primary", "marker", name, "reason", m.Reason, "watermark_known", m.DBWatermark != nil)
 }
 
+// writeStaleBlockedMarker writes the adopt.blocked of a stale pending
+// marker; a test seam.
+var writeStaleBlockedMarker = writeJournalAdoptMarker
+
 // blockStaleJournalAdoptions runs at standby start: a pending marker is then
-// from an earlier time as primary.
-func blockStaleJournalAdoptions(dir string) {
+// from an earlier time as primary. It fails only when the pending marker
+// could be neither blocked nor removed: it would then be adopted on its own
+// at the next start as primary.
+func blockStaleJournalAdoptions(dir string) error {
 	m, ok, err := readJournalAdoptMarker(dir, replica.JournalAdoptPendingFile)
 	if !ok && err == nil {
-		return
+		return nil
 	}
+	var blockErr error
 	if _, bok, berr := readJournalAdoptMarker(dir, replica.JournalAdoptBlockedFile); !bok && berr == nil {
 		if err != nil {
 			src, _, _ := replica.ReadJournalMirrorSource(dir)
 			m = journalAdoptMarker{SourceDatabase: src.DatabaseID}
 		}
 		m.Reason = adoptBlockedStaleMarker
-		if err := writeJournalAdoptMarker(dir, replica.JournalAdoptBlockedFile, m); err != nil {
-			slog.Error("replication standby: stale adopt.pending not blocked; removing it", "error", err)
+		if blockErr = writeStaleBlockedMarker(dir, replica.JournalAdoptBlockedFile, m); blockErr != nil {
+			slog.Error("replication standby: stale adopt.pending not blocked; removing it", "error", blockErr)
 		}
-	}
+	} // else a blocked marker (readable or not) wins over the pending one at load
 	// Even unblocked, a mirror without a marker is never adopted on its own.
 	if err := removeJournalAdoptMarker(dir, replica.JournalAdoptPendingFile); err != nil {
 		slog.Error("CRITICAL replication standby: stale adopt.pending not removed", "error", err)
+		if blockErr != nil {
+			return fmt.Errorf("stale adopt.pending in %s neither blocked (%v) nor removed: %w", filepath.Base(dir), blockErr, err)
+		}
 	}
+	return nil
 }
 
 // journalAdoptRecoverer is the router's adoption pass.
@@ -319,6 +336,7 @@ type journalAdopter struct {
 	base    string // the mirror directory; dir is it or its held copy
 	dir     string
 	limit   int
+	keep    int // adopted mirrors kept (pruneAdoptedJournalMirrors)
 	open    func(dir string) (*journal.Journal, error)
 	mainID  func() (string, error) // this primary's main database id
 	rec     journalAdoptRecoverer  // set once the router exists
@@ -338,6 +356,7 @@ func newJournalAdopter(cfg config.Config, o replicationOptions, mainDBPath strin
 		dir:     replica.JournalMirrorDir(mainDBPath),
 		base:    replica.JournalMirrorDir(mainDBPath),
 		limit:   cfg.Settlement.JournalRecoveryBatchLimit,
+		keep:    cmp.Or(o.JournalAdoptedKeep, journalAdoptedKeepDefault),
 		open: func(dir string) (*journal.Journal, error) {
 			c := cfg // the mirror may be up to replica.JournalMirrorCap
 			c.Settlement.JournalMaxTotalBytes = max(c.Settlement.JournalMaxTotalBytes, replica.JournalMirrorCap+64<<20)
@@ -590,11 +609,94 @@ func (a *journalAdopter) finishLocked() error {
 	}
 	a.set(router.JournalAdoptionStatus{State: router.JournalAdoptionDone, SourceDatabase: a.marker.SourceDatabase})
 	slog.Info("replication: the settlement journal mirror of the former primary is adopted", "dir", filepath.Base(dst))
+	if n, err := pruneAdoptedJournalMirrors(a.base, a.keep, dst); err != nil || n > 0 {
+		slog.Info("replication: older adopted settlement journal mirrors removed", "removed", n, "kept", a.keep, "error", err)
+	}
 	wasHeld := a.dir == replica.JournalMirrorHeldDir(a.base)
 	if a.dir = a.base; !wasHeld {
 		a.loadHeldLocked() // a held mirror is next, blocked
 	}
 	return nil
+}
+
+// journalAdoptedRe matches what follows the mirror directory's name in an
+// adopted mirror's: [.held].adopted.<unix-ts>[-N].
+var journalAdoptedRe = regexp.MustCompile(`^(\.held)?\.adopted\.([0-9]{1,19})(-([0-9]{1,9}))?$`)
+
+// pruneAdoptedJournalMirrors keeps the keep newest adopted mirrors beside
+// base (by the time in their name) and removes the older ones; protect is
+// never removed. Only real directories named as finishLocked names them are
+// candidates: never the live mirror, its held copy, an archive or a
+// discarded mirror. A candidate that still carries an adoption marker, or
+// whose lock another process holds, is kept.
+func pruneAdoptedJournalMirrors(base string, keep int, protect string) (int, error) {
+	if keep < 1 {
+		keep = 1
+	}
+	parent, name := filepath.Dir(base), filepath.Base(base)
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return 0, err
+	}
+	type cand struct {
+		path   string
+		ts, n  int64
+		marked bool
+	}
+	var cands []cand
+	for _, e := range entries {
+		rest, ok := strings.CutPrefix(e.Name(), name)
+		m := journalAdoptedRe.FindStringSubmatch(rest)
+		if !ok || m == nil || e.Type()&os.ModeType != os.ModeDir {
+			continue // a symlink or file is never a candidate
+		}
+		ts, err1 := strconv.ParseInt(m[2], 10, 64)
+		n, err2 := int64(0), error(nil)
+		if m[4] != "" {
+			n, err2 = strconv.ParseInt(m[4], 10, 64)
+		}
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		cands = append(cands, cand{path: filepath.Join(parent, e.Name()), ts: ts, n: n})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].ts != cands[j].ts {
+			return cands[i].ts > cands[j].ts
+		}
+		if cands[i].n != cands[j].n {
+			return cands[i].n > cands[j].n
+		}
+		return cands[i].path > cands[j].path
+	})
+	removed := 0
+	var errs []error
+	for i, c := range cands {
+		if i < keep || c.path == filepath.Clean(protect) {
+			continue
+		}
+		if fi, err := os.Lstat(c.path); err != nil || !fi.IsDir() {
+			continue // replaced since the listing
+		}
+		if marked, err := replica.HasJournalAdoptMarker(c.path); marked || err != nil {
+			continue
+		}
+		lock, err := instance.TryLock(c.path)
+		if err != nil {
+			continue // in use
+		}
+		err = os.RemoveAll(c.path)
+		_ = lock.Unlock()
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		removed++
+	}
+	if removed > 0 {
+		errs = append(errs, syncDir(parent))
+	}
+	return removed, errors.Join(errs...)
 }
 
 // startup runs the bounded pass before the gateway listens.

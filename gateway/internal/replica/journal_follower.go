@@ -1387,6 +1387,9 @@ func (f *JournalFollower) fetchListing(ctx context.Context) ([]JournalSegment, e
 		return nil, fmt.Errorf("%w: unreadable listing", errJournalBadResponse)
 	}
 	seen := make(map[string]bool, len(l.Segments))
+	// Adopter segment names (-adopt) are accepted: a blue/green peer sweep
+	// writes them into an instance's journal, which that instance serves
+	// once it runs again, so refusing them would stop the mirror for hours.
 	for _, seg := range l.Segments {
 		if !journal.ValidSegmentName(seg.Name) || seen[seg.Name] || seg.Size < 0 {
 			f.pullError("bad_listing")

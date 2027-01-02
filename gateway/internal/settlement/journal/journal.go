@@ -62,6 +62,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,6 +114,11 @@ const (
 const (
 	SealSettled    = "settled"
 	SealUsageEvent = "usage_event"
+	// SealRefused seals a media admit the coordinator refused finally: no
+	// hold exists for its request id, so an adopter has nothing to
+	// re-check (ScanOptions.Revalidate). Older binaries read it as any
+	// seal; the record format is unchanged.
+	SealRefused = "refused"
 )
 
 // Filesystem contract.
@@ -243,7 +249,8 @@ type Record struct {
 	MediaOutcome        string `json:"media_outcome,omitempty"`
 	MediaDeliveredUnits int64  `json:"media_delivered_units,omitempty"`
 
-	// Seal payload (kind == KindSeal): SealSettled or SealUsageEvent.
+	// Seal payload (kind == KindSeal): SealSettled, SealUsageEvent or
+	// SealRefused.
 	Result string `json:"result,omitempty"`
 
 	// Quarantine payload (kind == KindQuarantine).
@@ -333,6 +340,8 @@ type Journal struct {
 	maxTotalBytes   int64
 	now             func() time.Time
 	adopter         bool
+	// adopterLimit caps an adopter's seals and quarantines (see append).
+	adopterLimit int64
 
 	mu           sync.Mutex
 	file         fileHandle
@@ -441,6 +450,7 @@ func Open(opts Options) (*Journal, error) {
 		total += f.size
 	}
 	j.totalBytes = total
+	j.adopterLimit = adopterHeadroom(j.maxTotalBytes, total)
 	j.metrics.setBytes(total)
 	j.metrics.setIndexKeys(int64(len(ix.keys)))
 	return j, nil
@@ -503,14 +513,23 @@ func (j *Journal) IsAdopter() bool { return j.adopter }
 
 func (j *Journal) append(rec Record, sync bool) error {
 	// An adopter resolves a journal another instance filled, possibly to its
-	// cap: its seals and quarantines (about one per existing key, none
-	// larger than the effect it resolves) may use a second cap of headroom,
-	// so the journal can drain; past that they are refused like anything
-	// else. New effects stay under the normal cap.
+	// cap or past it (held segments): its seals and quarantines (about one
+	// per existing key) may use one more cap of headroom above what was
+	// there at open, so the journal can drain; past that they are refused
+	// like anything else. New effects stay under the normal cap.
 	if j.adopter && rec.Kind != KindEffect {
-		return j.appendRecordLimit(rec, sync, true, 2*j.maxTotalBytes)
+		return j.appendRecordLimit(rec, sync, true, j.adopterLimit)
 	}
 	return j.appendRecord(rec, sync, true)
+}
+
+// adopterHeadroom is max(2*capBytes, openTotal+capBytes), saturated at
+// math.MaxInt64: the cap has no configured upper bound.
+func adopterHeadroom(capBytes, openTotal int64) int64 {
+	if capBytes > math.MaxInt64/2 || openTotal > math.MaxInt64-capBytes {
+		return math.MaxInt64
+	}
+	return max(2*capBytes, openTotal+capBytes)
 }
 
 // syncActive fsyncs the active segment using the group-commit barrier.
@@ -971,7 +990,8 @@ type ScanOptions struct {
 	// after SealedSince (zero: any time). A seal written in an adopter
 	// segment (IsAdopterSegment) takes the effect out of the list, and so
 	// does, for a media admit, an EffectMediaClose record in any state (the
-	// close decides the hold). A seal only proves that the effect reached
+	// close decides the hold), and a media admit whose every seal is
+	// SealRefused (no hold exists). A seal only proves that the effect reached
 	// the database of the gateway that wrote it; an adopting gateway whose
 	// database copy may lag re-drives these once, idempotently, and its own
 	// seal then lands in an adopter segment. A seal is written after its

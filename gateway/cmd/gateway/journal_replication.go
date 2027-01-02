@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/augstar/macprovider-gateway/internal/replica"
@@ -13,6 +14,30 @@ import (
 // peer channel: "off" (the default) or "on". A primary serves its journal's
 // durable bytes; a standby mirrors them (journal_mirror.go).
 const envJournalReplication = "MACPROVIDER_GATEWAY_JOURNAL_REPLICATION"
+
+// envJournalAdoptedKeep is how many adopted journal mirrors
+// (settlement-journal-replica[.held].adopted.<ts>[-N]) a primary keeps
+// beside the mirror once an adoption finishes, newest first: 1 to
+// journalAdoptedKeepMax, default journalAdoptedKeepDefault.
+const envJournalAdoptedKeep = "MACPROVIDER_GATEWAY_JOURNAL_ADOPTED_KEEP"
+
+const (
+	journalAdoptedKeepDefault = 2
+	journalAdoptedKeepMax     = 16
+)
+
+// parseJournalAdoptedKeep reads envJournalAdoptedKeep; empty is the default.
+func parseJournalAdoptedKeep(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return journalAdoptedKeepDefault, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > journalAdoptedKeepMax {
+		return 0, fmt.Errorf("%s %q: must be 1 to %d", envJournalAdoptedKeep, raw, journalAdoptedKeepMax)
+	}
+	return n, nil
+}
 
 // parseJournalReplication reads envJournalReplication. Empty is off; any value
 // but off or on is refused at startup. on without a replication role is

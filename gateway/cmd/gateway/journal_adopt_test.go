@@ -436,7 +436,10 @@ func TestJournalAdoptMarkerGuards(t *testing.T) {
 		}
 		opts := replicationOptions{Role: roleStandby, Auto: true, JournalReplication: true, Interval: 30 * time.Second}
 		c := newStandbyController(opts, map[string]string{mainDatabase: db}, "op", newStandbyStatus([]string{mainDatabase}, false, "test"))
-		c.journal = newStandbyJournal(opts, db, http.DefaultClient)
+		var err error
+		if c.journal, err = newStandbyJournal(opts, db, http.DefaultClient); err != nil {
+			t.Fatal(err)
+		}
 		t.Cleanup(func() { _ = c.journal.f.Close() })
 		c.adoptPeerGone = true
 		c.noteJournalArchives()
@@ -734,8 +737,8 @@ func TestStandbyStartBlocksStaleAdoptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Also with journal replication off at this start.
-	if j := newStandbyJournal(replicationOptions{Role: roleStandby}, db, http.DefaultClient); j != nil {
-		t.Fatal("journal mirror on with replication off")
+	if j, err := newStandbyJournal(replicationOptions{Role: roleStandby}, db, http.DefaultClient); j != nil || err != nil {
+		t.Fatalf("journal mirror on with replication off, or start refused: %v", err)
 	}
 	for d, want := range map[string]string{live: adoptBlockedStaleMarker, held: adoptBlockedSourceMismatch} {
 		m, _, _ := readJournalAdoptMarker(d, replica.JournalAdoptBlockedFile)
@@ -772,5 +775,260 @@ func TestJournalAdoptRetriedPromoteIsBlocked(t *testing.T) {
 	h.promoteWith(t, `{"dry_run":false,"sync_final":false}`)
 	if m, ok, _ := readJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile); !ok || m.Reason != adoptBlockedPromoteRetried {
 		t.Fatalf("marker %+v ok=%v, want blocked promote_retried", m, ok)
+	}
+}
+
+// Standby start: a stale adopt.pending whose blocked marker cannot be
+// written is still removed; one that can be neither blocked nor removed
+// (an unwritable mirror directory) refuses the standby start, since the
+// next start as primary would adopt it on its own.
+func TestStandbyStartFailsClosedOnAnUnblockableStaleAdoption(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "gateway.db")
+	live := replica.JournalMirrorDir(db)
+	if err := os.MkdirAll(live, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	liveMirror(t, live, "0123456789ab", replica.JournalAdoptPendingFile, "")
+
+	// The blocked write fails: pending is removed anyway.
+	writeStaleBlockedMarker = func(string, string, journalAdoptMarker) error { return errors.New("disk full") }
+	j, err := newStandbyJournal(replicationOptions{Role: roleStandby}, db, http.DefaultClient)
+	writeStaleBlockedMarker = writeJournalAdoptMarker
+	if pending, blocked := markerFiles(live); err != nil || j != nil || pending || blocked {
+		t.Fatalf("blocked write failing: err %v, pending=%v blocked=%v; want pending removed and the start allowed", err, pending, blocked)
+	}
+
+	// Both fail: the start is refused and says so.
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only directory")
+	}
+	liveMirror(t, live, "0123456789ab", replica.JournalAdoptPendingFile, "")
+	if err := os.Chmod(live, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(live, 0o700) })
+	if _, err := newStandbyJournal(replicationOptions{Role: roleStandby}, db, http.DefaultClient); err == nil {
+		t.Fatal("standby journal started with a stale adopt.pending it could neither block nor remove")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // a started standby returns 0 at once; a refused start returns 1
+	o := replicationOptions{Role: roleStandby, Seed: bytes.Repeat([]byte{7}, replica.SeedBytes), PeerURL: "https://127.0.0.1:1", Interval: time.Hour}
+	if code := runStandbyWithControlKeys(ctx, o, map[string]string{mainDatabase: db}, standbyControlKeys{}); code != 1 {
+		t.Fatalf("standby start returned %d, want 1", code)
+	}
+	if pending, blocked := markerFiles(live); !pending || blocked {
+		t.Fatalf("pending=%v blocked=%v: the test did not make both writes fail", pending, blocked)
+	}
+}
+
+// adoptRoute is the promoted gateway's admin route wired to a, as main
+// wires it.
+func (h *adoptHarness) adoptRoute(t *testing.T, a *journalAdopter) func(method, body string) (int, string) {
+	t.Helper()
+	cfg := config.Default()
+	cfg.Auth.KeyHashSecret = "test-key-hash-secret"
+	cfg.Auth.Demo.SigningSecret = "test-demo-secret"
+	cfg.Storage.DBPath = h.db
+	cfg.Coordinator.OperatorKey = "op_secret"
+	store, err := sqlite.Open(context.Background(), h.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	hooks := router.ReplicationFenceHooks{Role: "primary", JournalAdoption: a.status, AdoptJournal: a.trigger, DiscardJournal: a.discard}
+	handler := newGatewayRouter(cfg, store, store, nil, http.DefaultClient, nil, router.WithReplicationFence(hooks)).Handler()
+	return func(method, body string) (int, string) {
+		req := httptest.NewRequest(method, "/admin/replication/adopt-journal", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer op_secret")
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr.Code, rr.Body.String()
+	}
+}
+
+// Through the admin endpoint: a blocked marker naming another database than
+// the mirror is refused (the main database matches the mirror, so only the
+// marker check stands in the way) and changes nothing; the same request
+// adopts once the marker matches.
+func TestJournalAdoptRouteRefusesAMarkerOfAnotherSource(t *testing.T) {
+	h := newAdoptHarness(t)
+	h.promoteWith(t, `{"dry_run":false,"sync_final":false}`) // the peer answers: blocked
+	m, ok, err := readJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile)
+	if err != nil || !ok || m.Reason != adoptBlockedPeerAnswered {
+		t.Fatalf("setup: adopt.blocked %+v ok=%v err=%v", m, ok, err)
+	}
+	other := m
+	other.SourceDatabase = "ffffffffffff"
+	if err := writeJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile, other); err != nil {
+		t.Fatal(err)
+	}
+	a, calls := h.primary(t)
+	if id, err := a.mainID(); err != nil || id != m.SourceDatabase {
+		t.Fatalf("setup: main database %s %v, want the mirror's %s", id, err, m.SourceDatabase)
+	}
+	call := h.adoptRoute(t, a)
+	force := `{"confirm":"` + router.AdoptJournalForceConfirmPhrase + `","force":true}`
+	if code, body := call(http.MethodPost, force); code != http.StatusConflict || !strings.Contains(body, `"journal_mirror_source_mismatch"`) {
+		t.Fatalf("forced adopt with a marker of another database: %d %s", code, body)
+	}
+	if _, err := a.pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := readJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile)
+	if p, b := markerFiles(h.mirror); p || !b || got.SourceDatabase != other.SourceDatabase || got.Reason != adoptBlockedPeerAnswered ||
+		a.status().State != router.JournalAdoptionBlocked || usageRows(t, h.db) != 0 || *calls != 0 {
+		t.Fatalf("after the refusal: pending=%v blocked=%v marker %+v status %+v rows %d calls %d", p, b, got, a.status(), usageRows(t, h.db), *calls)
+	}
+	if err := writeJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile, m); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := call(http.MethodPost, force); code != http.StatusOK {
+		t.Fatalf("forced adopt with a matching marker: %d %s", code, body)
+	}
+	if _, err := a.pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := usageRows(t, h.db); n != int64(len(h.p.keys)) || a.status().State != router.JournalAdoptionDone || *calls != 0 {
+		t.Fatalf("rows %d state %s calls %d, want the adoption done", n, a.status().State, *calls)
+	}
+}
+
+// Finishing an adoption keeps the newest adopted mirrors (live and held
+// ones alike, the new one included) and removes the older ones.
+func TestJournalAdoptFinishKeepsTheNewestAdoptedMirrors(t *testing.T) {
+	h := newAdoptHarness(t)
+	h.p.srv.Close()
+	h.promoteWith(t, `{"dry_run":false,"sync_final":false}`)
+	old := map[string]bool{ // name -> kept
+		h.mirror + journalAdoptedInfix + "100":           false,
+		h.mirror + journalAdoptedInfix + "200":           false,
+		h.mirror + ".held" + journalAdoptedInfix + "300": true,
+	}
+	for d := range old {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "effects-1-1.jsonl"), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, _ := h.primary(t)
+	a.keep = 2
+	a.startup(context.Background())
+	if st := a.status(); st.State != router.JournalAdoptionDone {
+		t.Fatalf("status %+v, want done", st)
+	}
+	for d, kept := range old {
+		if _, err := os.Lstat(d); (err == nil) != kept {
+			t.Fatalf("%s: present=%v, want %v", filepath.Base(d), err == nil, kept)
+		}
+	}
+	var fresh []string
+	for _, d := range adoptedDirs(t, h.mirror) {
+		if _, isOld := old[d]; !isOld {
+			fresh = append(fresh, d)
+		}
+	}
+	if len(fresh) != 1 {
+		t.Fatalf("new adopted mirror %v, want exactly one", fresh)
+	}
+	if res, err := journal.ScanDir(fresh[0]); err != nil || res.Effects != len(h.p.keys) {
+		t.Fatalf("new adopted mirror: %d effects err %v", res.Effects, err)
+	}
+}
+
+// pruneAdoptedJournalMirrors against real directories: only adopted mirrors
+// beyond the newest keep go, never the live or held mirror, an archive, a
+// discarded mirror, a symlink or file, one still marked or one in use.
+func TestPruneAdoptedJournalMirrors(t *testing.T) {
+	parent := t.TempDir()
+	base := filepath.Join(parent, replica.JournalMirrorDirName)
+	mk := func(name string) string {
+		t.Helper()
+		d := filepath.Join(parent, name)
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "effects-1-1.jsonl"), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	n := replica.JournalMirrorDirName
+	keep := []string{
+		mk(n), mk(n + ".held"), mk(n + ".1000"), mk(n + ".discarded.1000"), mk(n + ".held.discarded.1000"),
+		mk(n + ".adopted.900"), mk(n + ".held.adopted.800"), // the newest two
+		mk(n + ".adopted.50"),                             // still marked
+		mk(n + ".adopted.60"),                             // in use
+		mk(n + ".adopted.x70"), mk(n + ".adopted.70.bak"), // not the adopted name
+		mk("other.adopted.10"),
+	}
+	protect := mk(n + ".adopted.5")
+	keep = append(keep, protect)
+	gone := []string{mk(n + ".adopted.700"), mk(n + ".adopted.700-1"), mk(n + ".held.adopted.100")}
+	if err := writeJournalAdoptMarker(filepath.Join(parent, n+".adopted.50"), replica.JournalAdoptBlockedFile, journalAdoptMarker{}); err != nil {
+		t.Fatal(err)
+	}
+	inUse, err := instance.TryLock(filepath.Join(parent, n+".adopted.60"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = inUse.Unlock() }()
+	target := mk("target")
+	keep = append(keep, target)
+	if err := os.Symlink(target, filepath.Join(parent, n+".adopted.40")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, n+".adopted.30"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := pruneAdoptedJournalMirrors(base, 2, protect)
+	if err != nil || removed != len(gone) {
+		t.Fatalf("removed %d err %v, want %d", removed, err, len(gone))
+	}
+	for _, d := range keep {
+		if _, err := os.Stat(filepath.Join(d, "effects-1-1.jsonl")); err != nil {
+			t.Fatalf("%s lost: %v", filepath.Base(d), err)
+		}
+	}
+	for _, d := range gone {
+		if _, err := os.Lstat(d); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s kept: %v", filepath.Base(d), err)
+		}
+	}
+	for _, name := range []string{n + ".adopted.40", n + ".adopted.30"} {
+		if _, err := os.Lstat(filepath.Join(parent, name)); err != nil {
+			t.Fatalf("%s removed: %v", name, err)
+		}
+	}
+}
+
+// A held mirror whose forced adoption resumes after a restart is blocked,
+// with nothing re-driven, when the main database got another identity in
+// between (as after a db-import).
+func TestJournalAdoptHeldResumeBlockedByAnIdentityChange(t *testing.T) {
+	h := newAdoptHarness(t)
+	held := heldAfterRoleFlip(t, h)
+	a, _ := h.primary(t)
+	if st, err := a.trigger(context.Background(), true); err != nil || st.State != router.JournalAdoptionPending || a.dir != held {
+		t.Fatalf("setup: forced trigger on the held mirror %+v %v", st, err)
+	}
+	a.close()
+	if err := os.Remove(h.db + replica.IdentitySuffix); err != nil {
+		t.Fatal(err)
+	}
+	if _, renewed, err := replica.StartGeneration(context.Background(), h.db); err != nil || !renewed {
+		t.Fatalf("setup: identity renewed=%v err=%v", renewed, err)
+	}
+	a, calls := h.primary(t)
+	if st := a.status(); st.State != router.JournalAdoptionPending || a.dir != held {
+		t.Fatalf("status %+v dir %s after restart, want the held adoption resumed", st, filepath.Base(a.dir))
+	}
+	a.startup(context.Background())
+	if st := a.status(); st.State != router.JournalAdoptionBlocked || st.Reason != adoptBlockedSourceMismatch || !st.HeldMirror {
+		t.Fatalf("status %+v, want the held mirror blocked source_mismatch", st)
+	}
+	if p, b := markerFiles(held); p || !b || usageRows(t, h.db) != 0 || *calls != 0 || len(adoptedDirs(t, held)) != 0 {
+		t.Fatalf("pending=%v blocked=%v rows %d calls %d: the held mirror was re-driven into another database", p, b, usageRows(t, h.db), *calls)
 	}
 }

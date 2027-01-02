@@ -606,7 +606,7 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 			s.maybeProbeAccountFundingAsync(validation.AccountID)
 		}
 		if mediaAdmitRefusalIsFinal(berr.coordinatorCode) {
-			s.sealMediaAdmit(validation.AccountID, requestID)
+			s.sealMediaAdmitRefused(validation.AccountID, requestID)
 			s.rememberMediaRefusal(admitReq, berr)
 		}
 		s.countMediaRefusal(validation.AccountID)

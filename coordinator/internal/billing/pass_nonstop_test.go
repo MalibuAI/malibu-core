@@ -334,7 +334,7 @@ func TestPassSoftPacePerTierAndClockHour(t *testing.T) {
 		f := newNonstopFixture(t, tc.tier, config.PassNonstopOff)
 		admit := func(now time.Time) error {
 			return f.store.withImmediateTx(ctx, func(conn *sql.Conn) error {
-				_, err := admitPassCheckTx(ctx, conn, f.store.PassPlanConfig(), nonstopAcct, f.cfg.Model, f.cfg.Model, now)
+				_, err := admitPassCheckTx(ctx, conn, f.store.PassPlanConfig(), nonstopAcct, f.cfg.Model, f.cfg.Model, 0, 0, now)
 				return err
 			})
 		}

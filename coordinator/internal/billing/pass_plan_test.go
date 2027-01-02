@@ -416,7 +416,7 @@ VALUES (?, 'acct_lim', ?, ?, ?, 'prepaid', ?, 1000, 1000, 0, 1000, 2000, 1000000
 		}
 	}
 	err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		_, err := admitPassCheckTx(ctx, conn, cfg, "acct_lim", cfg.Model, cfg.Model, now)
+		_, err := admitPassCheckTx(ctx, conn, cfg, "acct_lim", cfg.Model, cfg.Model, 0, 0, now)
 		return err
 	})
 	if !errors.Is(err, ErrPassSlotsBusy) {
@@ -501,7 +501,7 @@ func TestPassAbusePacingConcurrencyAndRollingCap(t *testing.T) {
 	}
 	// Disabled by default: normal slots stay open.
 	_ = store.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if adm, err := admitPassCheckTx(ctx, conn, store.PassPlanConfig(), "acct_pace", cfg.Model, cfg.Model, now); err != nil || adm.MaxConcurrentSlots != 2 {
+		if adm, err := admitPassCheckTx(ctx, conn, store.PassPlanConfig(), "acct_pace", cfg.Model, cfg.Model, 0, 0, now); err != nil || adm.MaxConcurrentSlots != 2 {
 			t.Fatalf("disabled pacing altered slots: %+v %v", adm, err)
 		}
 		return nil
@@ -513,7 +513,7 @@ func TestPassAbusePacingConcurrencyAndRollingCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = store.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if _, err := admitPassCheckTx(ctx, conn, store.PassPlanConfig(), "acct_pace", cfg.Model, cfg.Model, now); !errors.Is(err, ErrPassSlotsBusy) {
+		if _, err := admitPassCheckTx(ctx, conn, store.PassPlanConfig(), "acct_pace", cfg.Model, cfg.Model, 0, 0, now); !errors.Is(err, ErrPassSlotsBusy) {
 			t.Fatalf("expected ErrPassSlotsBusy, got %v", err)
 		}
 		return nil
@@ -527,7 +527,7 @@ func TestPassAbusePacingConcurrencyAndRollingCap(t *testing.T) {
 	}
 	_ = store.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var pe *PassPaceError
-		if _, err := admitPassCheckTx(ctx, conn, store.PassPlanConfig(), "acct_pace", cfg.Model, cfg.Model, now); !errors.Is(err, ErrPassSlowLanePaced) || !errors.As(err, &pe) {
+		if _, err := admitPassCheckTx(ctx, conn, store.PassPlanConfig(), "acct_pace", cfg.Model, cfg.Model, 0, 0, now); !errors.Is(err, ErrPassSlowLanePaced) || !errors.As(err, &pe) {
 			t.Fatalf("expected PassPaceError, got %v", err)
 		}
 		return nil
@@ -537,7 +537,7 @@ func TestPassAbusePacingConcurrencyAndRollingCap(t *testing.T) {
 	tight.Tiers.Pass.UnitsPerPeriod = 500
 	store.SetPassPlanConfig(tight)
 	_ = store.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if _, err := admitPassCheckTx(ctx, conn, store.PassPlanConfig(), "acct_pace", cfg.Model, cfg.Model, now); !errors.Is(err, ErrPassPeriodCapReached) {
+		if _, err := admitPassCheckTx(ctx, conn, store.PassPlanConfig(), "acct_pace", cfg.Model, cfg.Model, 0, 0, now); !errors.Is(err, ErrPassPeriodCapReached) {
 			t.Fatalf("expected ErrPassPeriodCapReached before slow-lane cap, got %v", err)
 		}
 		return nil

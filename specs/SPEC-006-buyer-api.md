@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.236 (2027-01-02, journal adoption: copied adopter segments re-checked, promote refuses an unblockable stale marker)
+**Version:** 0.9.237 (2027-01-02, offline admit v3: Malibu Pass `offline_class: "pass"`)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.237 (2027-01-02):** `SPEC-006-R030` item 3: offline admit v3 adds `offline_class: "pass"`, enabled strictly from snapshots with `offline_admit_version >= 3` and `pass_applied: true` (deploy Coordinator before Gateway). Tracks per-`(account, key, model)` Pass offline snapshot (`pass_offline_units`, `pass_input_weight_ppm`, `pass_cached_weight_ppm`, `pass_max_concurrent_slots`, `pass_rpm_limit`, `pass_tier`), cleared on `pass_slots_busy`, `pass_slow_lane_paced`, `pass_period_cap_reached`, `pass_rolling_cap_reached`, `402`, revocation, or any non-Pass live admit (including PAYG fallback). During Coordinator outage, admits Pass locally with `offline_bound_credits: 0` inside the nearest-cap remainder, `passEntitledFor`, and the local per-account Pass slot pool (`passOfflineSlots`, counting both online and offline in-flight Pass streams against `max_concurrent_slots`). Writes an fsynced `EffectRoutedOfflineAdmit` record with `offline_class: "pass"` and `offline_bound_credits: 0`; refuses Pass offline on EHBP. Exposes `gateway_routed_offline_class_units{class="pass"}`.
 
 **Change log v0.9.236 (2027-01-02):** The adoption marker lists the adopter segments the mirror held when it was written (`inherited_adopter_segments`, at promote; the forced route adds those present then; marker version unchanged): their seals are re-checked like the former primary's own and count toward the adopter headroom, and the adopter never writes into one; a marker without the field gets, at the first open, every adopter segment present then, recorded in `adopt.pending`. A promote (not a dry run) refuses with `409 journal_adoption_marker_stuck` before anything commits when a stale `adopt.pending` in the mirror can be neither blocked nor removed; a mirror it found marked ends blocked `stale_marker`. `gateway-roll.sh --mode roll|rollback` without `--standby-url` stops before deploying while the primary's adoption is pending. See "Settlement journal adoption".
 
@@ -7106,30 +7108,43 @@ later phases.
 
      *Snapshots.* An admit answer is offline-eligible for one class:
      `prepaid` (no `offline_class`): `offline_eligible: true`, funding
-     `prepaid`, neither `unlimited_applied` nor `free_access_applied`, not a
-     `-free` fleet SKU, positive rates and `prepaid_available_credits`, and,
-     when `wholesale_applied`, `offline_admit_version >= 2` (the member rates
-     in that answer are the ones stored); `unlimited`: `unlimited_applied`
-     on the fast lane, `offline_admit_version >= 2` and
-     `unlimited_offline_units > 0`; `free_access`: a free request answered
-     with `free_access_applied`, bound `0`, `offline_admit_version >= 2` and
-     both `free_access_remaining_requests` and
-     `free_access_global_remaining` above `0`. The gateway stores, with the
-     time: per account the class's numbers (`prepaid_available_credits`;
+     `prepaid`, neither `unlimited_applied`, `pass_applied`, nor
+     `free_access_applied`, not a `-free` fleet SKU, positive rates and
+     `prepaid_available_credits`, and, when `wholesale_applied`,
+     `offline_admit_version >= 2` (the member rates in that answer are the
+     ones stored); `unlimited`: `unlimited_applied` on the fast lane,
+     `offline_admit_version >= 2` and `unlimited_offline_units > 0`; `pass`:
+     `pass_applied`, bound `0`, `offline_admit_version >= 3`,
+     `pass_offline_units > 0`, non-negative input/cached weight PPM, and
+     `pass_max_concurrent_slots > 0` (active, un-paced, non-revoked,
+     non-PAYG-fallback, not a free SKU); `free_access`: a free request
+     answered with `free_access_applied`, bound `0`,
+     `offline_admit_version >= 2` and both `free_access_remaining_requests`
+     and `free_access_global_remaining` above `0`. The gateway stores, with
+     the time: per account the class's numbers (`prepaid_available_credits`;
      `unlimited_offline_units`, `unlimited_input_weight_ppm` and the agents;
+     `pass_offline_units`, `pass_input_weight_ppm`, `pass_cached_weight_ppm`,
+     `pass_max_concurrent_slots`, `pass_rpm_limit` and `pass_tier`;
      `free_access_remaining_requests`), `offline_admit_version` and
      `late_admit_max_credits`; per (account, key) `key_remaining_credits`;
      per (account, key, model) the class and the answer's rates; process-wide
-     `free_access_global_remaining` and, from a v2 answer,
+     `free_access_global_remaining` and, from a v2+ answer,
      `long_context_prefill_tiers`. An answer that is not eligible drops its
-     class's account numbers and the (account, key, model) entry, and a free
-     answer that is not eligible also sets the process-wide free count to
-     `0` until an eligible free answer reports it again. A definite `4xx`
-     refusal drops the account, except `plan_slots_busy` and
-     `plan_slow_lane_paced` (drop only the Unlimited class) and
-     `free_access_daily_limit` and `free_access_global_limit` (drop only the
-     free class; the global limit also sets the free count to `0`); a
-     dropped account keeps its seal totals. A refusal or an answer that is
+     class's account numbers and the (account, key, model) entry; a non-Pass
+     live admit (eligible or ineligible, excluding free access) also scans
+     all keys of the account and clears `pass` entries and the account's Pass
+     snapshot when the model or normalized model matches; an eligible answer
+     with `offline_admit_version < 3` also clears the account's Pass snapshot
+     (rollback safety); and a legacy free answer that is not eligible also
+     sets the process-wide free count to `0` until an eligible free answer
+     reports it again. A definite `4xx` refusal drops the account, except
+     `plan_slots_busy` and `plan_slow_lane_paced` (drop only the Unlimited
+     class), `pass_slots_busy`, `pass_slow_lane_paced`,
+     `pass_period_cap_reached`, and `pass_rolling_cap_reached` (drop only the
+     Pass class), and `free_access_daily_limit` and
+     `free_access_global_limit` (drop only the free class; the global limit
+     also sets the free count to `0`); a dropped account keeps its seal
+     totals. A refusal or an answer that is
      not eligible always applies; an eligible answer older (by send order)
      than one already applied is ignored, as is one whose snapshot (or key entry) was
      replaced in its flight, or that was sent while the account had open
@@ -7184,6 +7199,18 @@ later phases.
        (the coordinator's fast-lane headroom at the last admit), else
        `over_fair_use`. It runs as a fast-lane Unlimited request (no slot is
        taken; agents from the snapshot).
+     - `pass` (v3, `offline_admit_version >= 3`): bound `0`; worst-case fair-use
+       units are `max_output_tokens + ceil(prompt_bound ×
+       max(pass_input_weight_ppm, pass_cached_weight_ppm) / 1e6)`, and the sum
+       over unsealed and sealed-since-snapshot Pass offline holds must stay
+       within `pass_offline_units` (else `over_fair_use`). Requires
+       `passEntitledFor` (without extending its TTL on offline admits) and a
+       free local Pass slot under `pass_max_concurrent_slots` (tracked across
+       both live online and offline Pass requests; else `pass_slots_busy`
+       without writing a journal record). Refused on EHBP. Cleared on
+       `pass_slots_busy`, `pass_slow_lane_paced`, `pass_period_cap_reached`,
+       `pass_rolling_cap_reached`, `402`, revocation, or any non-Pass live
+       admit (including PAYG fallback).
      - `free_access`: bound `0`; one request each; the account's free
        offline holds not yet sealed must stay below
        `free_access_remaining_requests` and the process's below
@@ -7247,8 +7274,9 @@ later phases.
      that hold's owner, or the coordinator's stale-hold reaper at its bound,
      closes it); it seals without a close on `404 account_not_found`, `400
      invalid_request_body` / `invalid_request` (for a zero-bound class
-     record these are retried toward quarantine instead: a coordinator
-     before v2 cannot parse `offline_class`), `409 routed_hold_conflict`,
+     record — `unlimited`, `free_access`, or `pass` — these are retried
+     toward quarantine instead: a coordinator before v2/v3 cannot parse
+     `offline_class`), `409 routed_hold_conflict`,
      `routed_request_already_settled` and `late_admit_not_eligible`; it keeps
      the record and retries on `404 late_admit_disabled` or another `404`
      and on a transport error, `5xx` or `429` (not counted), and on `400

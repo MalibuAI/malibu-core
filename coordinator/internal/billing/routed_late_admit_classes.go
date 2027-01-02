@@ -41,8 +41,8 @@ func (s *Store) lateAdmitZeroBoundTx(ctx context.Context, conn *sql.Conn, in Rou
 	if bal.StripeBlocked() {
 		return notEligible()
 	}
-	unlimitedApplied, freeApplied := 0, 0
-	var freeAccessTier string
+	unlimitedApplied, freeApplied, passApplied := 0, 0, 0
+	var freeAccessTier, passTier string
 	var agents int
 	switch in.OfflineClass {
 	case RoutedOfflineClassUnlimited:
@@ -57,6 +57,18 @@ func (s *Store) lateAdmitZeroBoundTx(ctx context.Context, conn *sql.Conn, in Rou
 			return notEligible()
 		}
 		unlimitedApplied, agents = 1, a
+	case RoutedOfflineClassPass:
+		if s.IsFreeAccessModel(in.Model) {
+			return notEligible()
+		}
+		tier, covered, err := s.passCoversAtTx(ctx, conn, in.AccountID, in.Model, in.NormalizedModel, servedAt)
+		if err != nil {
+			return RoutedHold{}, RoutedLateAdmitOutcomeError, false, err
+		}
+		if !covered {
+			return notEligible()
+		}
+		passApplied, passTier = 1, tier
 	case RoutedOfflineClassFreeAccess:
 		cfg := s.freeAccessConfig()
 		modelCfg, modelOK := cfg.LookupModel(in.Model)
@@ -161,6 +173,11 @@ func (s *Store) lateAdmitZeroBoundTx(ctx context.Context, conn *sql.Conn, in Rou
 	if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractRoutedOffline); err != nil {
 		return RoutedHold{}, RoutedLateAdmitOutcomeError, false, fmt.Errorf("routed billing: compat floor: %w", err)
 	}
+	if passApplied == 1 {
+		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractPassPlan); err != nil {
+			return RoutedHold{}, RoutedLateAdmitOutcomeError, false, fmt.Errorf("routed billing: pass compat floor: %w", err)
+		}
+	}
 	cacheRate := effectiveRoutedCacheRate(in.PromptRatePerMtok, in.PromptCacheHitRatePerMtok)
 	createdAt := in.Now.UTC().Format(time.RFC3339Nano)
 	if _, err := conn.ExecContext(ctx, `
@@ -168,13 +185,13 @@ INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied, unlimited_applied, unlimited_provisional_units, free_access_applied, free_access_tier, free_access_model_counted,
+    wholesale_applied, unlimited_applied, unlimited_provisional_units, pass_applied, pass_tier, free_access_applied, free_access_tier, free_access_model_counted,
     offline, offline_admitted_at, status, created_at
-) VALUES (?, ?, ?, ?, ?, 'prepaid', ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, 1, ?, 'active', ?)`,
+) VALUES (?, ?, ?, ?, ?, 'prepaid', ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?, ?, 1, ?, 'active', ?)`,
 		in.HoldID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, day,
 		in.MaxPromptTokens, in.MaxOutputTokens,
 		in.PromptRatePerMtok, cacheRate, in.CompletionRateMtok, in.GlobalMultiplierPPM,
-		unlimitedApplied, freeApplied, freeAccessTier, freeApplied,
+		unlimitedApplied, passApplied, passTier, freeApplied, freeAccessTier, freeApplied,
 		offlineAdmittedAt, createdAt); err != nil {
 		return RoutedHold{}, RoutedLateAdmitOutcomeError, false, fmt.Errorf("routed billing: insert offline %s hold: %w", in.OfflineClass, err)
 	}
@@ -202,6 +219,8 @@ INSERT INTO routed_holds (
 		GlobalMultiplierPPM:       in.GlobalMultiplierPPM,
 		UnlimitedApplied:          unlimitedApplied == 1,
 		UnlimitedAgents:           agents,
+		PassApplied:               passApplied == 1,
+		PassTier:                  passTier,
 		FreeAccessApplied:         freeApplied == 1,
 		FreeAccessTier:            freeAccessTier,
 		Offline:                   true,

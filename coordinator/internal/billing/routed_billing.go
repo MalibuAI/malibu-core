@@ -340,6 +340,16 @@ type RoutedHold struct {
 	// gateway prices a request's worst-case units with. Not stored.
 	UnlimitedOfflineUnits   int64 `json:"unlimited_offline_units,omitempty"`
 	UnlimitedInputWeightPPM int64 `json:"unlimited_input_weight_ppm,omitempty"`
+	// PassOfflineUnits, PassInputWeightPPM, PassCachedWeightPPM, and
+	// PassMaxConcurrentSlots are the offline snapshot of an offline-eligible
+	// Malibu Pass admit (active, un-paced, non-revoked, non-PAYG-fallback):
+	// the fair-use units left to the nearest active cap (net of open live
+	// holds including this one), the tier's prompt and cached token weights,
+	// and max_concurrent_slots. Not stored.
+	PassOfflineUnits       int64 `json:"pass_offline_units,omitempty"`
+	PassInputWeightPPM     int64 `json:"pass_input_weight_ppm,omitempty"`
+	PassCachedWeightPPM    int64 `json:"pass_cached_weight_ppm,omitempty"`
+	PassMaxConcurrentSlots int   `json:"pass_max_concurrent_slots,omitempty"`
 	// FreeAccessRemainingRequests and FreeAccessGlobalRemaining are the
 	// offline snapshot of an offline-eligible free access admit: the
 	// account's and the global daily free requests left after this one.
@@ -347,8 +357,8 @@ type RoutedHold struct {
 	FreeAccessRemainingRequests int64 `json:"free_access_remaining_requests,omitempty"`
 	FreeAccessGlobalRemaining   int64 `json:"free_access_global_remaining,omitempty"`
 	// OfflineClass is the late-admit class of an offline hold:
-	// RoutedOfflineClassUnlimited or RoutedOfflineClassFreeAccess, "" for a
-	// prepaid one. Not stored (unlimited_applied / free_access_applied are).
+	// RoutedOfflineClassUnlimited, RoutedOfflineClassFreeAccess, or
+	// RoutedOfflineClassPass, "" for a prepaid one. Not stored.
 	OfflineClass string `json:"offline_class,omitempty"`
 	// offlineClockSkew reports that a late admit's offline_admitted_at was
 	// outside the trusted window; not stored.
@@ -1053,7 +1063,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		passFallback := false
 		if !isChild && !unlimitedApplied && !paygOverflow && in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance {
 			var perr error
-			passAdmit, perr = admitPassCheckTx(ctx, conn, s.PassPlanConfig(), in.AccountID, in.Model, in.NormalizedModel, in.Now)
+			passAdmit, perr = admitPassCheckTx(ctx, conn, s.PassPlanConfig(), in.AccountID, in.Model, in.NormalizedModel, in.MaxPromptTokens, in.MaxOutputTokens, in.Now)
 			passPaced = passAdmit.Paced
 			if perr != nil {
 				return perr
@@ -1473,6 +1483,8 @@ INSERT INTO routed_holds (
 		}
 		alertEnqueued = alertEnqueued || ka.alertEnqueued
 		var prepaidAvailableAfter, unlimitedOfflineUnits, unlimitedInputWeightPPM int64
+		var passOfflineUnits, passInputWeightPPM, passCachedWeightPPM int64
+		var passMaxConcurrentSlots int
 		offlineEligible := false
 		if unlimitedApplied && s.routedLateAdmitEnabled.Load() && unlimited.Lane == UnlimitedLaneFast &&
 			unlimited.OfflineUnits > 0 && !prepaidBal.StripeBlocked() {
@@ -1482,6 +1494,17 @@ INSERT INTO routed_holds (
 			offlineEligible = true
 			unlimitedOfflineUnits = unlimited.OfflineUnits
 			unlimitedInputWeightPPM = max(unlimitedCfg.FairUseInputWeightPPM, 0)
+		} else if passApplied && s.routedLateAdmitEnabled.Load() && !passFallback && !passPaced &&
+			passAdmit.OfflineEligible && !prepaidBal.StripeBlocked() {
+			// Malibu Pass (offline_admit_version 3): active, un-paced,
+			// non-revoked, non-PAYG-fallback admits let the gateway serve
+			// covered requests offline within the nearest-cap remainder and
+			// max_concurrent_slots.
+			offlineEligible = true
+			passOfflineUnits = passAdmit.OfflineUnits
+			passInputWeightPPM = passAdmit.InputWeightPPM
+			passCachedWeightPPM = passAdmit.CachedWeightPPM
+			passMaxConcurrentSlots = passAdmit.MaxConcurrentSlots
 		} else if !isChild && prepaidLane && chosenFunding == RoutedFundingPrepaid && !paygOverflow && !passApplied && !passFallback {
 			// An overflow or Pass fallback hold is never offline-eligible:
 			// offline admission must not learn a covered model as a prepaid one.
@@ -1539,6 +1562,10 @@ INSERT INTO routed_holds (
 			KeyRemainingCredits:         ka.remainingAfter(),
 			UnlimitedOfflineUnits:       unlimitedOfflineUnits,
 			UnlimitedInputWeightPPM:     unlimitedInputWeightPPM,
+			PassOfflineUnits:            passOfflineUnits,
+			PassInputWeightPPM:          passInputWeightPPM,
+			PassCachedWeightPPM:         passCachedWeightPPM,
+			PassMaxConcurrentSlots:      passMaxConcurrentSlots,
 			Status:                      "active",
 			CreatedAt:                   createdAt,
 		}
@@ -1632,16 +1659,17 @@ type RoutedLateAdmission struct {
 	OfflineClass string
 }
 
-// Offline late-admit classes (SPEC-005 §2.1d item 6, offline_admit_version 2).
+// Offline late-admit classes (SPEC-005 §2.1d item 6, offline_admit_version 2/3).
 const (
 	RoutedOfflineClassUnlimited  = "unlimited"
 	RoutedOfflineClassFreeAccess = "free_access"
+	RoutedOfflineClassPass       = "pass"
 )
 
 // RoutedOfflineAdmitVersion is the offline admission protocol the admit
-// answer advertises: 2 adds the Unlimited, free access, wholesale and
-// long-context classes and the offline_class late-admit field.
-const RoutedOfflineAdmitVersion = 2
+// answer advertises: 2 adds Unlimited, free access, wholesale and
+// long-context classes; 3 adds Malibu Pass (offline_class "pass").
+const RoutedOfflineAdmitVersion = 3
 
 // RoutedBillingObserver receives routed late-admit and overdraft events
 // after their transaction commits (metrics). Methods must not block.
@@ -1785,6 +1813,14 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 			return invalid("offline_class free_access requires free_access and no video input")
 		}
 		zeroBoundClass = true
+	case RoutedOfflineClassPass:
+		if in.FreeAccess || in.VideoPricingMode != "" {
+			return invalid("offline_class pass is a text request without free_access")
+		}
+		if in.OfflineBoundCredits != 0 {
+			return invalid("offline_class pass requires offline_bound_credits == 0")
+		}
+		zeroBoundClass = true
 	default:
 		return invalid("unknown offline_class")
 	}
@@ -1920,6 +1956,14 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 			outcome = RoutedLateAdmitOutcomeConflict
 			return fmt.Errorf("%w: request_id belongs to a media job", ErrRoutedHoldConflict)
 		}
+		// Card-only Pass subscribers may have no prepaid balance, promo row,
+		// or linked wallet (AdmitRoutedHold skips prepaidKnownTx for Pass);
+		// passCoversAtTx verifies their active Pass subscription directly.
+		if in.OfflineClass == RoutedOfflineClassPass {
+			var zerr error
+			out, outcome, alertEnqueued, zerr = s.lateAdmitZeroBoundTx(ctx, conn, in, day, servedAt, offlineAdmittedAt, clockSkew)
+			return zerr
+		}
 		known, err := prepaidKnownTx(ctx, conn, in.AccountID)
 		if err != nil {
 			return err
@@ -1950,7 +1994,7 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 				outcome = RoutedLateAdmitOutcomeNotEligible
 				return ErrRoutedLateAdmitNotEligible
 			}
-			passAdmit, perr := admitPassCheckTx(ctx, conn, s.PassPlanConfig(), in.AccountID, in.Model, in.NormalizedModel, in.Now)
+			passAdmit, perr := admitPassCheckTx(ctx, conn, s.PassPlanConfig(), in.AccountID, in.Model, in.NormalizedModel, in.MaxPromptTokens, in.MaxOutputTokens, in.Now)
 			var passCapErr *PassCapError
 			var passPaceErr *PassPaceError
 			switch {

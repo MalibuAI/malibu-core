@@ -31,6 +31,10 @@ import (
 //     worst-case fair-use units of the account's offline requests stays
 //     within the allowance the coordinator reported as left, and the local
 //     Unlimited slot limit still applies at dispatch;
+//   - pass (v3, active un-paced non-PAYG-fallback): zero credits; the sum of
+//     the worst-case fair-use units of the account's offline requests stays
+//     within the nearest active cap remainder the coordinator reported, and
+//     the local Pass slot limit (max_concurrent_slots) applies before write;
 //   - free_access (v2): zero credits; the account's and this process's
 //     offline free requests stay within the daily requests the coordinator
 //     reported as left.
@@ -54,12 +58,17 @@ const (
 	routedOfflineClassPrepaid    = ""
 	routedOfflineClassUnlimited  = "unlimited"
 	routedOfflineClassFreeAccess = "free_access"
+	routedOfflineClassPass       = "pass"
 )
 
 // routedOfflineAdmitV2 is the offline admit protocol that adds the
-// Unlimited, free access, wholesale and long-context classes; the gateway
-// uses them only from a snapshot whose coordinator advertised it.
-const routedOfflineAdmitV2 = 2
+// Unlimited, free access, wholesale and long-context classes;
+// routedOfflineAdmitV3 adds Malibu Pass (offline_class: "pass"). The gateway
+// uses each class only from a snapshot whose coordinator advertised it.
+const (
+	routedOfflineAdmitV2 = 2
+	routedOfflineAdmitV3 = 3
+)
 
 // routedLateAdmitRequest is the late-admit body: the admit request plus the
 // offline record.
@@ -67,7 +76,7 @@ type routedLateAdmitRequest struct {
 	routedBillingAdmitRequest
 	OfflineBoundCredits int64  `json:"offline_bound_credits"`
 	OfflineAdmittedAt   string `json:"offline_admitted_at"`
-	// OfflineClass is "unlimited" or "free_access" for the zero-bound
+	// OfflineClass is "unlimited", "free_access", or "pass" for the zero-bound
 	// classes (offline_bound_credits 0); omitted for prepaid, so an older
 	// coordinator still accepts a prepaid record.
 	OfflineClass string `json:"offline_class,omitempty"`
@@ -115,6 +124,15 @@ type routedOfflineSnapshot struct {
 	unlimitedWeightPPM int64
 	unlimitedAgents    int
 
+	// Pass class (v3): zero passAt means none.
+	passAt              time.Time
+	passUnits           int64
+	passInputWeightPPM  int64
+	passCachedWeightPPM int64
+	passMaxSlots        int
+	passRPM             int
+	passTier            string
+
 	// Free access class (v2): zero freeAt means none.
 	freeAt        time.Time
 	freeRemaining int64
@@ -122,8 +140,8 @@ type routedOfflineSnapshot struct {
 	// sealed* is what holds sealed since the class snapshot's request was
 	// sent spent (a snapshot may predate their late admit); cum* the
 	// monotonic totals the next answer's mark is taken from.
-	sealedPrepaid, sealedUnlimited, sealedFree int64
-	cumPrepaid, cumUnlimited, cumFree          int64
+	sealedPrepaid, sealedUnlimited, sealedFree, sealedPass int64
+	cumPrepaid, cumUnlimited, cumFree, cumPass             int64
 	// applied is the send sequence of the newest answer applied.
 	applied uint64
 
@@ -295,8 +313,10 @@ func (st *routedOfflineAdmitState) clearOnRefusal(accountID, code string, now ti
 		if snap != nil {
 			snap.unlimitedAt = time.Time{}
 		}
-	case "pass_slots_busy", "pass_slow_lane_paced":
-		// Pass is not cached in the offline snapshot; leave unrelated entries intact.
+	case "pass_slots_busy", "pass_slow_lane_paced", "pass_period_cap_reached", "pass_rolling_cap_reached":
+		if snap != nil {
+			snap.passAt = time.Time{}
+		}
 	case "free_access_requires_subscription":
 		if snap != nil {
 			snap.freeAt = time.Time{}
@@ -311,7 +331,7 @@ func (st *routedOfflineAdmitState) clearOnRefusal(accountID, code string, now ti
 	default:
 		// The object stays: its seal totals must outlive the refusal.
 		if snap != nil {
-			snap.prepaidAt, snap.unlimitedAt, snap.freeAt = time.Time{}, time.Time{}, time.Time{}
+			snap.prepaidAt, snap.unlimitedAt, snap.freeAt, snap.passAt = time.Time{}, time.Time{}, time.Time{}, time.Time{}
 			for _, ks := range snap.keys {
 				ks.models, ks.remaining = make(map[string]routedOfflineModelSnap), nil
 			}
@@ -338,7 +358,7 @@ func routedOfflineRecordHold(rec journal.Record, source string, gen uint64) (rou
 		h.keyID = body.KeyID
 	}
 	switch rec.RoutedOfflineClass {
-	case routedOfflineClassUnlimited, routedOfflineClassFreeAccess:
+	case routedOfflineClassUnlimited, routedOfflineClassFreeAccess, routedOfflineClassPass:
 		h.class, h.units = rec.RoutedOfflineClass, max(rec.RoutedOfflineUnits, 1)
 		return h, true
 	case routedOfflineClassPrepaid:
@@ -463,6 +483,9 @@ func (st *routedOfflineAdmitState) noteSealedLocked(h routedOfflineHold) {
 	case routedOfflineClassUnlimited:
 		snap.sealedUnlimited += h.units
 		snap.cumUnlimited += h.units
+	case routedOfflineClassPass:
+		snap.sealedPass += h.units
+		snap.cumPass += h.units
 	case routedOfflineClassFreeAccess:
 		snap.sealedFree += h.units
 		snap.cumFree += h.units
@@ -489,12 +512,12 @@ func (st *routedOfflineAdmitState) releaseSealedHold(holdID string) {
 
 // routedOfflineSealMark is the seal totals when an admit request is sent.
 type routedOfflineSealMark struct {
-	snap                     *routedOfflineSnapshot
-	ks                       *routedOfflineKeySnapshot
-	prepaid, unlimited, free int64
-	key, freeGlobal          int64
-	seq                      uint64
-	open                     bool
+	snap                           *routedOfflineSnapshot
+	ks                             *routedOfflineKeySnapshot
+	prepaid, unlimited, free, pass int64
+	key, freeGlobal                int64
+	seq                            uint64
+	open                           bool
 }
 
 // staleLocked reports an answer that must not change the account's snapshot:
@@ -529,7 +552,7 @@ func (st *routedOfflineAdmitState) sealMark(accountID, keyID string) routedOffli
 	st.sendSeq++
 	m := routedOfflineSealMark{freeGlobal: st.freeGlobalCum, seq: st.sendSeq, open: st.openCount[accountID] > 0}
 	if snap := st.snapshots[accountID]; snap != nil {
-		m.snap, m.prepaid, m.unlimited, m.free = snap, snap.cumPrepaid, snap.cumUnlimited, snap.cumFree
+		m.snap, m.prepaid, m.unlimited, m.free, m.pass = snap, snap.cumPrepaid, snap.cumUnlimited, snap.cumFree, snap.cumPass
 		if ks := snap.keys[keyID]; ks != nil {
 			m.ks, m.key = ks, ks.cum
 		}
@@ -746,6 +769,7 @@ func routedOfflineAdmitClass(req routedBillingAdmitRequest, resp routedBillingAd
 		return "", false
 	}
 	v2 := resp.OfflineAdmitVersion >= routedOfflineAdmitV2
+	v3 := resp.OfflineAdmitVersion >= routedOfflineAdmitV3
 	switch {
 	case resp.FreeAccessApplied:
 		return routedOfflineClassFreeAccess, v2 && req.FreeAccess && resp.BoundCredits == 0 &&
@@ -755,6 +779,11 @@ func routedOfflineAdmitClass(req routedBillingAdmitRequest, resp routedBillingAd
 	case resp.UnlimitedApplied:
 		return routedOfflineClassUnlimited, v2 && resp.UnlimitedLane == unlimitedLaneFast &&
 			resp.UnlimitedOfflineUnits > 0 && resp.UnlimitedInputWeightPPM >= 0 &&
+			!routedOfflineFreeSKU(req.Model, resp.NormalizedModel)
+	case resp.PassApplied:
+		return routedOfflineClassPass, v3 && resp.BoundCredits == 0 &&
+			resp.PassOfflineUnits > 0 && resp.PassInputWeightPPM >= 0 &&
+			resp.PassCachedWeightPPM >= 0 && resp.PassMaxConcurrentSlots > 0 &&
 			!routedOfflineFreeSKU(req.Model, resp.NormalizedModel)
 	}
 	return routedOfflineClassPrepaid, !routedOfflineFreeSKU(req.Model, resp.NormalizedModel) &&
@@ -768,6 +797,31 @@ func routedOfflineAdmitClass(req routedBillingAdmitRequest, resp routedBillingAd
 // (key, model) entry.
 func (s *Server) observeRoutedAdmitForOffline(req routedBillingAdmitRequest, resp routedBillingAdmitResponse, err *routedBillingHTTPError) {
 	s.observeRoutedAdmitForOfflineSince(req, resp, err, nil)
+}
+
+// clearPassSnapshotMatching clears the account-wide Pass offline snapshot and
+// every cached Pass entry across all keys that matches model or normalizedModel
+// (alias-safe), so a non-Pass live admit (such as PAYG fallback or post-revoke
+// prepaid) on any key or alias immediately stops offline Pass admission.
+func clearPassSnapshotMatching(snap *routedOfflineSnapshot, model, normalizedModel string) {
+	if snap == nil {
+		return
+	}
+	matched := false
+	for _, ks := range snap.keys {
+		for m, entry := range ks.models {
+			if entry.class != routedOfflineClassPass {
+				continue
+			}
+			if m == model || (normalizedModel != "" && entry.rates.normalizedModel == normalizedModel) {
+				delete(ks.models, m)
+				matched = true
+			}
+		}
+	}
+	if matched {
+		snap.passAt = time.Time{}
+	}
 }
 
 // observeRoutedAdmitForOfflineSince keeps the seals noted after mark.
@@ -854,8 +908,13 @@ func (s *Server) observeRoutedAdmitForOfflineSince(req routedBillingAdmitRequest
 			snap.freeAt = time.Time{}
 		case resp.UnlimitedApplied:
 			snap.unlimitedAt = time.Time{}
+		case resp.PassApplied:
+			snap.passAt = time.Time{}
 		default:
 			snap.prepaidAt = time.Time{}
+		}
+		if !resp.PassApplied && !resp.FreeAccessApplied && !req.FreeAccess {
+			clearPassSnapshotMatching(snap, req.Model, resp.NormalizedModel)
 		}
 		if ks := snap.keys[req.KeyID]; ks != nil {
 			delete(ks.models, req.Model)
@@ -894,6 +953,12 @@ func (s *Server) observeRoutedAdmitForOfflineSince(req routedBillingAdmitRequest
 		snap.applied = mark.seq
 	}
 	snap.version = resp.OfflineAdmitVersion
+	if snap.version < routedOfflineAdmitV3 {
+		// Coordinator rollback (v3 -> v2): drop any cached Pass snapshot so
+		// the gateway never mints offline_class="pass" records against a v2
+		// coordinator.
+		snap.passAt = time.Time{}
+	}
 	snap.lateAdmitMaxCredits = resp.LateAdmitMaxCredits
 	switch class {
 	case routedOfflineClassUnlimited:
@@ -902,6 +967,15 @@ func (s *Server) observeRoutedAdmitForOfflineSince(req routedBillingAdmitRequest
 		snap.unlimitedUnits = resp.UnlimitedOfflineUnits
 		snap.unlimitedWeightPPM = resp.UnlimitedInputWeightPPM
 		snap.unlimitedAgents = resp.UnlimitedAgents
+	case routedOfflineClassPass:
+		snap.passAt = now
+		snap.sealedPass = since(snap.cumPass, markOr(mark).pass, markOr(mark).snap == snap)
+		snap.passUnits = resp.PassOfflineUnits
+		snap.passInputWeightPPM = resp.PassInputWeightPPM
+		snap.passCachedWeightPPM = resp.PassCachedWeightPPM
+		snap.passMaxSlots = resp.PassMaxConcurrentSlots
+		snap.passRPM = resp.PassRPM
+		snap.passTier = resp.PassTier
 	case routedOfflineClassFreeAccess:
 		snap.freeAt = now
 		snap.sealedFree = since(snap.cumFree, markOr(mark).free, markOr(mark).snap == snap)
@@ -945,6 +1019,9 @@ func (s *Server) observeRoutedAdmitForOfflineSince(req routedBillingAdmitRequest
 		if len(ks.models) >= routedOfflineMaxModelsPerKey {
 			return
 		}
+	}
+	if class != routedOfflineClassPass {
+		clearPassSnapshotMatching(snap, req.Model, resp.NormalizedModel)
 	}
 	ks.models[req.Model] = routedOfflineModelSnap{at: now, class: class, rates: routedOfflineRates{
 		normalizedModel: resp.NormalizedModel,
@@ -1089,6 +1166,8 @@ func (s *Server) tryRoutedOfflineAdmit(req routedBillingAdmitRequest, admitErr *
 		return at.IsZero() || now.Sub(at) > maxAge || now.Before(at.Add(-time.Minute))
 	}
 
+	passEntitled := s.passEntitledFor(req.AccountID, req.Model)
+
 	st.mu.Lock()
 	refuseLocked := func(reason string) (routedBillingAdmitResponse, bool) {
 		st.countOutcomeLocked("refused_" + reason)
@@ -1119,7 +1198,8 @@ func (s *Server) tryRoutedOfflineAdmit(req routedBillingAdmitRequest, admitErr *
 		return refuseLocked("stale_snapshot")
 	}
 	if req.FreeAccess != (entry.class == routedOfflineClassFreeAccess) ||
-		(req.offlineNoUnlimited && entry.class == routedOfflineClassUnlimited) {
+		(req.offlineNoUnlimited && entry.class == routedOfflineClassUnlimited) ||
+		(req.offlineNoPass && entry.class == routedOfflineClassPass) {
 		return refuseLocked("model_not_eligible")
 	}
 	if entry.class != routedOfflineClassFreeAccess && routedOfflineFreeSKU(req.Model, entry.rates.normalizedModel) {
@@ -1184,6 +1264,31 @@ func (s *Server) tryRoutedOfflineAdmit(req routedBillingAdmitRequest, admitErr *
 			return refuseLocked("over_fair_use")
 		}
 		hold.units, capCredits = units, snap.unlimitedUnits
+	case routedOfflineClassPass:
+		if snap.version < routedOfflineAdmitV3 {
+			return refuseLocked("model_not_eligible")
+		}
+		if stale(snap.passAt) {
+			return refuseLocked("stale_snapshot")
+		}
+		if !passEntitled {
+			return refuseLocked("pass_not_entitled")
+		}
+		if snap.passMaxSlots <= 0 {
+			return refuseLocked("model_not_eligible")
+		}
+		weightPPM := max(snap.passInputWeightPPM, snap.passCachedWeightPPM)
+		units, ok := routedOfflineUnlimitedUnits(req.MaxPromptTokensBound, req.MaxOutputTokensBound, weightPPM)
+		if !ok || units <= 0 {
+			return refuseLocked("bound_invalid")
+		}
+		// Saturating check against int64 underflow on sealed/open sums.
+		used := st.units[routedOfflineUnitKey{req.AccountID, routedOfflineClassPass}]
+		left := snap.passUnits - snap.sealedPass
+		if snap.sealedPass >= snap.passUnits || used >= left || units > left-used {
+			return refuseLocked("over_fair_use")
+		}
+		hold.units, capCredits = units, snap.passUnits
 	case routedOfflineClassFreeAccess:
 		// Per process, like every outage cap: each gateway colour admits
 		// within its own snapshot, so together they may serve up to one
@@ -1216,10 +1321,23 @@ func (s *Server) tryRoutedOfflineAdmit(req routedBillingAdmitRequest, admitErr *
 		return refuseLocked("total_open_holds")
 	}
 	agents := snap.unlimitedAgents
+	passMaxSlots := snap.passMaxSlots
+	passRPM := snap.passRPM
+	passTier := snap.passTier
 	// Reserve the exposure before the journal write so two concurrent
 	// requests can never both fit into the same headroom.
 	st.addHoldLocked(req.HoldID, hold)
 	st.mu.Unlock()
+
+	var passSlotRelease func()
+	if hold.class == routedOfflineClassPass {
+		var slotOK bool
+		passSlotRelease, slotOK = s.passSlots.tryAcquire(req.AccountID, passMaxSlots)
+		if !slotOK {
+			st.releaseHold(req.HoldID)
+			return refuse("pass_slots_busy")
+		}
+	}
 
 	admittedAt := now.UTC()
 	lateClass := hold.class
@@ -1248,6 +1366,9 @@ func (s *Server) tryRoutedOfflineAdmit(req routedBillingAdmitRequest, admitErr *
 		})
 	}
 	if err != nil {
+		if passSlotRelease != nil {
+			passSlotRelease()
+		}
 		st.releaseHold(req.HoldID)
 		st.countOutcome("refused_journal_write_failed")
 		slog.Error("routed offline admit journal write failed; refusing the request",
@@ -1288,6 +1409,11 @@ func (s *Server) tryRoutedOfflineAdmit(req routedBillingAdmitRequest, admitErr *
 		out.UnlimitedApplied = true
 		out.UnlimitedAgents = agents
 		out.UnlimitedLane = unlimitedLaneFast
+	case routedOfflineClassPass:
+		out.PassApplied = true
+		out.PassTier = passTier
+		out.PassRPM = passRPM
+		out.offlinePassSlotRelease = passSlotRelease
 	case routedOfflineClassFreeAccess:
 		out.FreeAccessApplied = true
 	}
@@ -1857,7 +1983,11 @@ func (s *Server) routedOfflinePrometheus() string {
 		replays[k] = v
 	}
 	total, holds, overdraftCloses, overdraftSum := st.total, len(st.holds), st.overdraftCloses, st.overdraftSum
-	classUnits := map[string]int64{routedOfflineClassUnlimited: st.classTotal[routedOfflineClassUnlimited], routedOfflineClassFreeAccess: st.classTotal[routedOfflineClassFreeAccess]}
+	classUnits := map[string]int64{
+		routedOfflineClassUnlimited:  st.classTotal[routedOfflineClassUnlimited],
+		routedOfflineClassFreeAccess: st.classTotal[routedOfflineClassFreeAccess],
+		routedOfflineClassPass:       st.classTotal[routedOfflineClassPass],
+	}
 	drain := st.drain
 	stoppedPass := make(map[string]int64, len(drain.stoppedPass))
 	for k, v := range drain.stoppedPass {
@@ -1883,8 +2013,8 @@ func (s *Server) routedOfflinePrometheus() string {
 	fmt.Fprintf(&b, "# HELP gateway_routed_offline_holds Offline-admitted routed holds not yet sealed (this process).\n# TYPE gateway_routed_offline_holds gauge\ngateway_routed_offline_holds %d\n", holds)
 	fmt.Fprintf(&b, "# HELP gateway_routed_offline_overdraft_closes_total Offline hold closes the coordinator answered with overdraft_credits > 0.\n# TYPE gateway_routed_offline_overdraft_closes_total counter\ngateway_routed_offline_overdraft_closes_total %d\n", overdraftCloses)
 	fmt.Fprintf(&b, "# HELP gateway_routed_offline_overdraft_credits_total Sum of overdraft_credits returned on offline hold closes.\n# TYPE gateway_routed_offline_overdraft_credits_total counter\ngateway_routed_offline_overdraft_credits_total %d\n", overdraftSum)
-	fmt.Fprintf(&b, "# HELP gateway_routed_offline_class_units Units of zero-bound offline holds not yet sealed (this process): worst-case fair-use units for unlimited, requests for free_access.\n# TYPE gateway_routed_offline_class_units gauge\n")
-	for _, c := range []string{routedOfflineClassFreeAccess, routedOfflineClassUnlimited} {
+	fmt.Fprintf(&b, "# HELP gateway_routed_offline_class_units Units of zero-bound offline holds not yet sealed (this process): worst-case fair-use units for unlimited and pass, requests for free_access.\n# TYPE gateway_routed_offline_class_units gauge\n")
+	for _, c := range []string{routedOfflineClassFreeAccess, routedOfflineClassPass, routedOfflineClassUnlimited} {
 		fmt.Fprintf(&b, "gateway_routed_offline_class_units{class=%q} %d\n", c, classUnits[c])
 	}
 	fmt.Fprintf(&b, "# HELP gateway_routed_offline_replay_pending Offline admit records still unsealed after the last replay pass.\n# TYPE gateway_routed_offline_replay_pending gauge\ngateway_routed_offline_replay_pending %d\n", max(drain.pending-drain.settled, 0))

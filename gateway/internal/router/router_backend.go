@@ -1351,10 +1351,11 @@ func (s *Server) coordinatorServesModel(ctx context.Context, model string) (bool
 }
 
 type routedBillingAdmitRequest struct {
-	// offlineNoUnlimited (never sent) marks a lane that cannot serve
-	// Unlimited (EHBP): offline admit refuses the unlimited class for it
-	// before reserving anything.
+	// offlineNoUnlimited / offlineNoPass (never sent) mark a lane that cannot
+	// serve Unlimited or Malibu Pass (EHBP): offline admit refuses those
+	// classes for it before reserving anything.
 	offlineNoUnlimited bool
+	offlineNoPass      bool
 
 	HoldID               string `json:"hold_id,omitempty"`
 	AccountID            string `json:"account_id"`
@@ -1465,20 +1466,27 @@ type routedBillingAdmitResponse struct {
 	OfflineEligible         bool   `json:"offline_eligible,omitempty"`
 	PrepaidAvailableCredits int64  `json:"prepaid_available_credits,omitempty"`
 	KeyRemainingCredits     *int64 `json:"key_remaining_credits,omitempty"`
-	// The rest of an offline admit v2 snapshot (sent with offline_eligible):
+	// The rest of an offline admit v2/v3 snapshot (sent with offline_eligible):
 	// protocol version, per-hold late-admit cap, long-context prefill tiers
-	// (nil when not reported), Unlimited headroom and prompt weight, free
-	// access requests left.
+	// (nil when not reported), Unlimited headroom and prompt weight, Pass
+	// headroom, weights, and slot limit, free access requests left.
 	OfflineAdmitVersion         int                  `json:"offline_admit_version,omitempty"`
 	LateAdmitMaxCredits         int64                `json:"late_admit_max_credits,omitempty"`
 	LongContextPrefillTiers     *[]routedOfflineTier `json:"long_context_prefill_tiers,omitempty"`
 	UnlimitedOfflineUnits       int64                `json:"unlimited_offline_units,omitempty"`
 	UnlimitedInputWeightPPM     int64                `json:"unlimited_input_weight_ppm,omitempty"`
+	PassOfflineUnits            int64                `json:"pass_offline_units,omitempty"`
+	PassInputWeightPPM          int64                `json:"pass_input_weight_ppm,omitempty"`
+	PassCachedWeightPPM         int64                `json:"pass_cached_weight_ppm,omitempty"`
+	PassMaxConcurrentSlots      int                  `json:"pass_max_concurrent_slots,omitempty"`
 	FreeAccessRemainingRequests int64                `json:"free_access_remaining_requests,omitempty"`
 	FreeAccessGlobalRemaining   int64                `json:"free_access_global_remaining,omitempty"`
 	// Offline marks a hold this gateway admitted offline. Set only locally
 	// by tryRoutedOfflineAdmit, never decoded from a coordinator answer.
 	Offline bool `json:"-"`
+	// offlinePassSlotRelease releases the local Pass slot reserved by an
+	// offline Pass admit (unexported, never decoded from JSON).
+	offlinePassSlotRelease func()
 }
 
 // ptrInt64 returns a pointer to a copy of v.
@@ -4773,6 +4781,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if !admitReq.ChildKey {
 			if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, refusal); ok {
+				if offlineResp.offlinePassSlotRelease != nil {
+					defer offlineResp.offlinePassSlotRelease()
+				}
 				admitResp, admitErr = offlineResp, nil
 			} else {
 				s.journalAmbiguousAdmitCancel(admitReq, admitErr)
@@ -5261,16 +5272,25 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		r = r.WithContext(withUnlimitedTrafficClass(r.Context()))
 	} else {
 		if admitResp.PassApplied {
+			if !admitResp.Offline {
+				// Track live online Pass streams against max_concurrent_slots so
+				// a subsequent coordinator outage cannot push total concurrency
+				// past the tier ceiling. Offline Pass admits already acquired
+				// their slot in tryRoutedOfflineAdmit.
+				releasePassSlot := s.passSlots.track(subject.AccountID)
+				defer releasePassSlot()
+			}
 			if releaseProbe != nil {
 				// Release the pre-admit probe immediately once Pass is confirmed
 				// while keeping the global/model slot held for the stream lifetime.
 				// Coordinator admitPassCheckTx is the sole replica-safe authority
-				// for Pass max_concurrent_slots (enforced under BEGIN IMMEDIATE
-				// across active pass_applied=1 holds before payg_fallback and caps;
-				// Pass holds are never offline-eligible).
+				// for Pass max_concurrent_slots online; during an outage,
+				// tryRoutedOfflineAdmit enforces the snapshot's slot limit locally.
 				releaseProbe()
 			}
-			s.notePassAdmit(subject.AccountID, modelCfg.ID, true)
+			if !admitResp.Offline {
+				s.notePassAdmit(subject.AccountID, modelCfg.ID, true)
+			}
 			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
 			// Omit X-RateLimit-*-Requests until coordinator reports authoritative
 			// Pass slot limit/remaining rather than emitting a clamped accountConc (e.g. 2).

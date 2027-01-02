@@ -93,7 +93,7 @@ func planInventoryCoordinator() []planCase {
 			sql:  `SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units FROM routed_holds WHERE account_id = ? AND unlimited_applied = 1 AND status = 'active' AND offline = 0`,
 			want: []string{"(account_id=? AND status=?)"}},
 		{name: "pass admit open holds", class: "hot", src: "pass_plan.go",
-			sql:  `SELECT max_prompt_tokens, max_output_tokens FROM routed_holds WHERE account_id = ? AND status = 'active' AND pass_applied = 1 LIMIT ?`,
+			sql:  `SELECT max_prompt_tokens, max_output_tokens FROM routed_holds WHERE account_id = ? AND status = 'active' AND pass_applied = 1 AND offline = 0 LIMIT ?`,
 			want: []string{"(account_id=?"}},
 		{name: "routed offline USDC held", class: "hot", src: "routed_billing.go",
 			sql:  `SELECT COALESCE(SUM(MAX(rh.bound_credits - COALESCE(pch.bound_credits, 0), 0)), 0) FROM routed_holds rh LEFT JOIN promo_credit_holds pch ON pch.account_id = rh.account_id AND pch.request_id = rh.request_id AND pch.source_type = 'routed' AND pch.status <> 'charged' WHERE rh.account_id = ? AND rh.funding = 'prepaid' AND rh.status = 'active' AND rh.offline = 1`,

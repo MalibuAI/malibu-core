@@ -1,6 +1,6 @@
 # SPEC-055 - FLOP Pioneer Leaderboard and Isolated Partner Campaign
 
-**Version:** 0.1.3
+**Version:** 0.1.4
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/49
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
 {
   "spec_id": "SPEC-055",
   "title": "FLOP Pioneer Leaderboard and Isolated Partner Campaign",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "path": "specs/SPEC-055-flop-pioneer-leaderboard.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -30,6 +30,8 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
   }
 }
 ```
+
+**Change log v0.1.4 (2027-01-02):** Retire duplicate `gateway/cmd/flop-bridge` and `gateway/internal/flopbridge` from `malibu-core`; `MalibuAI/malibu-flop-bridge` is now the canonical bridge repository. The `X-Malibu-Flop-Proof` HMAC contract and `POST /internal/flop/bridge-telemetry` Coordinator ingestion contract remain anchored in `malibu-core`.
 
 **Change log v0.1.3 (2026-12-29):** R005: document `flop-bridge` pooled `max_concurrency`, serialized single-wallet spends, `/healthz` `max_concurrency`, and `429` `server_busy` OpenAI saturation envelope.
 
@@ -52,7 +54,7 @@ leaderboard under `SPEC-017 §11b`.
   partner-campaign accounting units. They MUST NOT mint, alter, or convert into
   `SPEC-021` `MALIBU` emission ledger entries or `SPEC-022` settlement credits.
 - **Golden-path boundary (`ADR-001..004`):** `coordinator/internal/flop/**` and
-  `gateway/internal/flopbridge/**` sit outside `golden/registry.json` (`bridge-telemetry`
+  `MalibuAI/malibu-flop-bridge` sit outside `golden/registry.json` (`bridge-telemetry`
   touches `0` credits/`0` ledger rows; `routed-execution` only reads `BillingReadDB`).
 - **Database role isolation:** Postgres migration `036_flop_partner_campaign.up.sql`
   creates dedicated role `flop_campaign_writer` (`NOLOGIN`), revokes all
@@ -171,7 +173,7 @@ HMAC-SHA256 `VerifyBridgeProof` (`15m` window, `60s` `executed_at` skew, migrati
 039 indexes; `GatewayServiceToken` rejected). `withFlopCampaign` fails closed (`404`)
 unless independent `MALIBU_FLOP_TELEMETRY_TOKEN` is set on direct loopback
 `listen.internal_port`. `SPEC-055` is authoritative (`CONFORMANCE.json` `pending`,
-`not-deployed`). `flop-bridge` (`bridge_telemetry_url`) posts proofs asynchronously
+`not-deployed`). `flop-bridge` (canonically in `MalibuAI/malibu-flop-bridge`, configured via `bridge_telemetry_url`) posts proofs asynchronously
 (lossy on full `cap=256` queue, 2-attempt retry; `/healthz` `telemetry_dropped`);
 when `session.pool.enabled` is active, `flop-bridge` runs up to
 `session.pool.max_concurrency` (`<= max_sessions`) concurrent off-chain turns

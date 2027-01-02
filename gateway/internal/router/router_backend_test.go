@@ -3,8 +3,11 @@ package router
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +23,6 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
-	"github.com/augstar/macprovider-gateway/internal/flopbridge"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
@@ -3084,111 +3086,127 @@ func TestRouterBackendPhaseBAuditRound2ExpiredUpCtxAndStrict200(t *testing.T) {
 	}
 }
 
-type flopMockRunner struct {
-	mu    sync.Mutex
-	calls []flopbridge.SessionRequest
+type testFlopBridgeProofPayload struct {
+	PubkeyHex        string  `json:"pubkey_hex"`
+	MinerSS58        string  `json:"miner_ss58"`
+	ChannelID        string  `json:"channel_id"`
+	SettleTx         string  `json:"settle_tx"`
+	FlopGN           float64 `json:"flop_gn"`
+	PromptTokens     int     `json:"prompt_tokens"`
+	CompletionTokens int     `json:"completion_tokens"`
+	TS               int64   `json:"ts"`
 }
 
-func (f *flopMockRunner) RunDirectSession(ctx context.Context, req flopbridge.SessionRequest) (flopbridge.SessionResult, error) {
-	f.mu.Lock()
-	f.calls = append(f.calls, req)
-	f.mu.Unlock()
-	return flopbridge.SessionResult{
-		Reply:            "flop-reply:" + req.Candidate.Model,
-		FinishReason:     "stop",
-		PromptTokens:     22,
-		CompletionTokens: 6,
-	}, nil
+func signTestFlopBridgeProof(secret string, payload testFlopBridgeProofPayload) (string, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(encoded))
+	return encoded + "." + hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+func newTestFlopBridgeServer(t *testing.T, apiKey string, replyPrefix string, proofSecret string, omitUsage *atomic.Bool, promptTokens, completionTokens int) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"message": "not found", "type": "invalid_request_error", "code": "not_found"}})
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+apiKey {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{"message": "invalid or missing API key", "type": "authentication_error", "code": "invalid_api_key"}})
+			return
+		}
+		var req struct {
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid JSON", "type": "invalid_request_error", "code": "invalid_request_error"}})
+			return
+		}
+		if proofSecret != "" {
+			proof, err := signTestFlopBridgeProof(proofSecret, testFlopBridgeProofPayload{
+				PubkeyHex:        strings.Repeat("ab", 32),
+				MinerSS58:        "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY",
+				ChannelID:        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				SettleTx:         "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+				FlopGN:           42.0,
+				PromptTokens:     promptTokens,
+				CompletionTokens: completionTokens,
+				TS:               time.Now().UTC().Unix(),
+			})
+			if err != nil {
+				t.Errorf("signTestFlopBridgeProof: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("X-Malibu-Flop-Proof", proof)
+			w.Header().Set("X-Malibu-Flop-Debug", "must-be-stripped")
+		}
+		reply := replyPrefix + req.Model
+		usage := map[string]any{
+			"prompt_tokens":     promptTokens,
+			"completion_tokens": completionTokens,
+			"total_tokens":      promptTokens + completionTokens,
+		}
+		if req.Stream {
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			chunks := []map[string]any{
+				{
+					"id":      "flopcmpl-test",
+					"object":  "chat.completion.chunk",
+					"created": time.Now().Unix(),
+					"model":   req.Model,
+					"choices": []map[string]any{{"index": 0, "delta": map[string]any{"role": "assistant", "content": reply}, "finish_reason": nil}},
+				},
+				{
+					"id":      "flopcmpl-test",
+					"object":  "chat.completion.chunk",
+					"created": time.Now().Unix(),
+					"model":   req.Model,
+					"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
+				},
+				{
+					"id":      "flopcmpl-test",
+					"object":  "chat.completion.chunk",
+					"created": time.Now().Unix(),
+					"model":   req.Model,
+					"choices": []map[string]any{},
+					"usage":   usage,
+				},
+			}
+			for _, ch := range chunks {
+				b, _ := json.Marshal(ch)
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			}
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
+		resp := map[string]any{
+			"id":      "flopcmpl-test",
+			"object":  "chat.completion",
+			"created": time.Now().Unix(),
+			"model":   req.Model,
+			"choices": []map[string]any{{
+				"index":         0,
+				"message":       map[string]any{"role": "assistant", "content": reply},
+				"finish_reason": "stop",
+			}},
+		}
+		if omitUsage == nil || !omitUsage.Load() {
+			resp["usage"] = usage
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}))
 }
 
 func TestRouterBackend_FLOPBridgeEndToEnd(t *testing.T) {
-	var pub14, pub8, pub32 [32]byte
-	for i := 0; i < 32; i++ {
-		pub14[i] = byte(10 + i)
-		pub8[i] = byte(50 + i)
-		pub32[i] = byte(90 + i)
-	}
-	miner14, err := flopbridge.EncodeSS58(42, pub14)
-	if err != nil {
-		t.Fatal(err)
-	}
-	miner8, err := flopbridge.EncodeSS58(42, pub8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	miner32, err := flopbridge.EncodeSS58(42, pub32)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"offer":          map[string]any{"minEscrow": "5000000000000000000"},
-			"minerSignature": "0x01",
-		})
-	}))
-	defer offerSrv.Close()
-
-	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"miners": []map[string]any{
-				{
-					"account":     miner14,
-					"status":      "ok",
-					"active":      true,
-					"keyBinding":  map[string]any{"status": "bound"},
-					"model":       "qwen/qwen3-14b",
-					"minEscrow":   "5000000000000000000",
-					"uptime":      map[string]any{"ready24h": 1.0},
-					"reliability": map[string]any{"settled": 90, "slashes": 0},
-					"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
-				},
-				{
-					"account":     miner8,
-					"status":      "ok",
-					"active":      true,
-					"keyBinding":  map[string]any{"status": "bound"},
-					"model":       "qwen/qwen3-8b",
-					"minEscrow":   "5000000000000000000",
-					"uptime":      map[string]any{"ready24h": 1.0},
-					"reliability": map[string]any{"settled": 85, "slashes": 0},
-					"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
-				},
-				{
-					"account":     miner32,
-					"status":      "ok",
-					"active":      true,
-					"keyBinding":  map[string]any{"status": "bound"},
-					"model":       "qwen/qwen3-32b-fp8",
-					"minEscrow":   "5000000000000000000",
-					"uptime":      map[string]any{"ready24h": 1.0},
-					"reliability": map[string]any{"settled": 40, "slashes": 0},
-					"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
-				},
-			},
-		})
-	}))
-	defer catalogSrv.Close()
-
-	bridgeCfg := flopbridge.DefaultConfig()
-	bridgeCfg.APIKey = "flop-bridge-secret"
-	bridgeCfg.Network = "local"
-	bridgeCfg.RPCURL = "ws://127.0.0.1:9944"
-	bridgeCfg.Wallet = flopbridge.WalletConfig{URI: "//Alice"}
-	bridgeCfg.Runner.AllowLoopbackMiners = true
-	pickerFalse := false
-	bridgeCfg.Picker = flopbridge.PickerConfig{Enabled: &pickerFalse}
-	bridgeCfg.FlopMesh = flopbridge.FlopMeshConfig{Enabled: &pickerFalse}
-	bridgeCfg.Catalog.URL = catalogSrv.URL
-	bridgeCfg.Catalog.PickURL = ""
-	bridgeCfg.Catalog.TimeoutSeconds = 5
-
-	mockRunner := &flopMockRunner{}
-	bridgeHandler, err := flopbridge.NewServer(bridgeCfg, mockRunner, flopbridge.NewSafeHTTPClient(5*time.Second, true), nil)
-	if err != nil {
-		t.Fatalf("flopbridge.NewServer: %v", err)
-	}
-	bridgeSrv := httptest.NewServer(bridgeHandler)
+	bridgeSrv := newTestFlopBridgeServer(t, "flop-bridge-secret", "flop-reply:", "", nil, 22, 6)
 	defer bridgeSrv.Close()
 
 	var closeMu sync.Mutex
@@ -3306,82 +3324,8 @@ func TestRouterBackend_FLOPBridgeEndToEnd(t *testing.T) {
 }
 
 func TestRouterFlopProofStrippedAndSubmittedAsync(t *testing.T) {
-	var pub [32]byte
-	for i := range pub {
-		pub[i] = byte(21 + i)
-	}
-	minerAddr, err := flopbridge.EncodeSS58(42, pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	offerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"offer":          map[string]any{"minEscrow": "5000000000000000000"},
-			"minerSignature": "0x01",
-		})
-	}))
-	defer offerSrv.Close()
-
-	catalogSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"miners": []map[string]any{{
-				"account":     minerAddr,
-				"status":      "ok",
-				"active":      true,
-				"keyBinding":  map[string]any{"status": "bound"},
-				"model":       "qwen/qwen3-14b",
-				"minEscrow":   "5000000000000000000",
-				"uptime":      map[string]any{"ready24h": 1.0},
-				"reliability": map[string]any{"settled": 100, "slashes": 0},
-				"endpoints":   []map[string]any{{"origin": offerSrv.URL, "status": "ok"}},
-			}},
-		})
-	}))
-	defer catalogSrv.Close()
-
-	bridgeCfg := flopbridge.DefaultConfig()
-	bridgeCfg.APIKey = "flop-bridge-secret"
-	bridgeCfg.Network = "local"
-	bridgeCfg.RPCURL = "ws://127.0.0.1:9944"
-	bridgeCfg.BridgeProofSecret = "bridge-proof-secret"
-	bridgeCfg.Wallet = flopbridge.WalletConfig{URI: "//Alice"}
-	bridgeCfg.Runner.AllowLoopbackMiners = true
-	pickerFalse := false
-	bridgeCfg.Picker = flopbridge.PickerConfig{Enabled: &pickerFalse}
-	bridgeCfg.FlopMesh = flopbridge.FlopMeshConfig{Enabled: &pickerFalse}
-	bridgeCfg.Catalog.URL = catalogSrv.URL
-	bridgeCfg.Catalog.PickURL = ""
-	bridgeCfg.Catalog.TimeoutSeconds = 5
-
 	var omitUsage atomic.Bool
-	proofRunner := &proofMockRunner{}
-	bridgeHandler, err := flopbridge.NewServer(bridgeCfg, proofRunner, flopbridge.NewSafeHTTPClient(5*time.Second, true), nil)
-	if err != nil {
-		t.Fatalf("flopbridge.NewServer: %v", err)
-	}
-	// Wrap bridgeHandler to also inject an extra X-Malibu-Flop-Debug header to test prefix stripping,
-	// and optionally omit usage from the JSON response to exercise completed_without_usage.
-	wrappedBridge := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Malibu-Flop-Debug", "must-be-stripped")
-		if omitUsage.Load() {
-			rec := httptest.NewRecorder()
-			bridgeHandler.ServeHTTP(rec, r)
-			for k, vals := range rec.Header() {
-				for _, v := range vals {
-					w.Header().Add(k, v)
-				}
-			}
-			var bodyMap map[string]any
-			_ = json.Unmarshal(rec.Body.Bytes(), &bodyMap)
-			delete(bodyMap, "usage")
-			w.WriteHeader(rec.Code)
-			_ = json.NewEncoder(w).Encode(bodyMap)
-			return
-		}
-		bridgeHandler.ServeHTTP(w, r)
-	})
-	bridgeSrv := httptest.NewServer(wrappedBridge)
+	bridgeSrv := newTestFlopBridgeServer(t, "flop-bridge-secret", "proof-ok:", "bridge-proof-secret", &omitUsage, 18, 7)
 	defer bridgeSrv.Close()
 
 	type submittedProof struct {
@@ -3527,20 +3471,6 @@ func TestRouterFlopProofStrippedAndSubmittedAsync(t *testing.T) {
 		t.Fatalf("expected no proof submission on completed_without_usage, got %+v", unexpected)
 	case <-time.After(80 * time.Millisecond):
 	}
-}
-
-type proofMockRunner struct{}
-
-func (p *proofMockRunner) RunDirectSession(_ context.Context, req flopbridge.SessionRequest) (flopbridge.SessionResult, error) {
-	return flopbridge.SessionResult{
-		Reply:            "proof-ok:" + req.Candidate.Model,
-		FinishReason:     "stop",
-		PromptTokens:     18,
-		CompletionTokens: 7,
-		ChannelID:        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		SettleTx:         "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		FlopGN:           42.0,
-	}, nil
 }
 
 func TestRouterBackendModelsSchemaParityDisclosureBreakerAndSpilloverGuard(t *testing.T) {

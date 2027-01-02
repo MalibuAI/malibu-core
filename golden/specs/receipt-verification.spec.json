@@ -1,5 +1,6 @@
 {
   "id": "receipt-verification",
+  "settlement_quarantine_recheck_queue_note": "Settlement quarantine recheck queue (#355 P1.5 follow-up, billing-settlement settlement_quarantine_watermark_note): applying a verified receipt's re-priced credits to a credit row also inserts that credit into ledger_settlement_quarantine_recheck (when at or below the settlement quarantine watermark) in the same transaction, so the next settlement run rechecks its split. No receipt verification, pricing or quarantine decision changes.",
   "name": "Receipt Verification & Settlement Verdict Finality",
   "spec_version": "1.0.6",
   "description": "Models strict whitespace-free base64 receipt parsing, cryptographic signature verification (including Catalog v2 multi-format signed variants under a logical model_id and generalized verified NVIDIA loopback settlement for llamacpp_loopback/vllm_loopback/sglang_loopback under GGUFFileV1/GGUFSplitManifestV1/SafetensorsManifestV1, #38 P1-P2), and monotonic terminal finality of settlement_receipt_verdicts (none -> pending -> verified | zero_settled | quarantined). Exit codes of other verify CLI commands (for example tee PARTIAL = 3) are outside this model.",

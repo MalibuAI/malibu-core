@@ -1020,6 +1020,9 @@ type MigrationKeyState struct {
 	IndexName      string   `json:"index_name"`
 	IndexPresent   bool     `json:"index_present"`
 	State          string   `json:"state"`
+	// Error is set, with State "unknown", when reading this key's schema
+	// failed (#355 P1.5 follow-up).
+	Error string `json:"error,omitempty"`
 }
 
 // MigrationStatus is the aggregate migration state across every
@@ -1028,6 +1031,8 @@ type MigrationKeyState struct {
 //   - "indexed" only if EVERY key is indexed.
 //   - "unindexed" otherwise (columns present everywhere; one or more
 //     indexes still missing).
+//   - "unknown" when no key is legacy and a key's schema could not be read
+//     (#355 P1.5 follow-up); deploy tooling rejects it and fails closed.
 //
 // SPEC-002 v1.5.1 R-2 names "legacy" | "unindexed" | "indexed" as the
 // canonical migration_state enum; tooling MUST use these strings rather
@@ -1101,16 +1106,23 @@ var migrationKeyDefs = []struct {
 // and MUST report the "unindexed" state distinctly rather than falling
 // back to fuzzy match.
 func (s *Store) MigrationState(ctx context.Context) (MigrationStatus, error) {
-	cols, err := s.columns(ctx)
-	if err != nil {
-		return MigrationStatus{}, err
-	}
+	// #355 P1.5 follow-up: a schema read error marks the keys it touches unknown
+	// (with the error) instead of failing the whole report; the aggregate
+	// is then unknown unless a key is legacy.
+	cols, colsErr := s.columns(ctx)
 	out := MigrationStatus{Aggregate: "indexed"}
 	for _, def := range migrationKeyDefs {
 		ks := MigrationKeyState{
 			Key:         def.Key,
 			ColumnNames: append([]string{}, def.Columns...),
 			IndexName:   def.IndexName,
+		}
+		if colsErr != nil {
+			ks.State = "unknown"
+			ks.Error = "request_log table_info: " + colsErr.Error()
+			out.Keys = append(out.Keys, ks)
+			out.Aggregate = FoldMigrationState(out.Aggregate, ks.State)
+			continue
 		}
 		ks.ColumnsPresent = true
 		for _, c := range def.Columns {
@@ -1126,9 +1138,11 @@ func (s *Store) MigrationState(ctx context.Context) (MigrationStatus, error) {
 		case sql.ErrNoRows:
 			ks.IndexPresent = false
 		default:
-			return MigrationStatus{}, err
+			ks.State = "unknown"
+			ks.Error = "check index " + def.IndexName + ": " + err.Error()
 		}
 		switch {
+		case ks.State == "unknown":
 		case !ks.ColumnsPresent:
 			ks.State = "legacy"
 		case !ks.IndexPresent:
@@ -1137,14 +1151,36 @@ func (s *Store) MigrationState(ctx context.Context) (MigrationStatus, error) {
 			ks.State = "indexed"
 		}
 		out.Keys = append(out.Keys, ks)
-		switch {
-		case ks.State == "legacy":
-			out.Aggregate = "legacy"
-		case ks.State == "unindexed" && out.Aggregate != "legacy":
-			out.Aggregate = "unindexed"
-		}
+		out.Aggregate = FoldMigrationState(out.Aggregate, ks.State)
 	}
 	return out, nil
+}
+
+// FoldMigrationState folds one key's state into an aggregate: legacy if any
+// key is legacy, else unknown if any key could not be read, else unindexed
+// if any key is unindexed, else indexed.
+func FoldMigrationState(aggregate, key string) string {
+	rank := func(state string) int {
+		switch state {
+		case "legacy":
+			return 3
+		case "unknown":
+			return 2
+		case "unindexed":
+			return 1
+		case "indexed":
+			return 0
+		default:
+			return 2
+		}
+	}
+	if rank(key) > rank(aggregate) {
+		if rank(key) == 2 {
+			return "unknown"
+		}
+		return key
+	}
+	return aggregate
 }
 
 func (s *Store) indexPresent(ctx context.Context, name string) (bool, error) {

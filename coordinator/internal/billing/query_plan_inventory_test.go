@@ -21,10 +21,11 @@ import (
 // until it is listed.
 
 var planSmallTables = map[string]string{
-	"subscription_ban_signals":  "cards and sign-in hashes of active bans only",
-	"plan_lock_signals":         "cards and sign-in hashes of active non-renewals only",
-	"ledger_settlement_windows": "one row per settlement cadence window (weekly)",
-	"allowance_process_leases":  "one row per coordinator process epoch",
+	"subscription_ban_signals":             "cards and sign-in hashes of active bans only",
+	"plan_lock_signals":                    "cards and sign-in hashes of active non-renewals only",
+	"ledger_settlement_windows":            "one row per settlement cadence window (weekly)",
+	"allowance_process_leases":             "one row per coordinator process epoch",
+	"ledger_settlement_quarantine_recheck": "credits below the settlement quarantine watermark written since the last settlement run; each run empties it",
 }
 
 var planBoundedIndexes = map[string]string{
@@ -269,17 +270,30 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 			want:    []string{"(request_id=? AND attempt_n=?)"}},
 
 		// --- periodic: settlement run (settlement.go) ---
-		// TODO(#355 follow-up: settlement quarantine watermark): the two
-		// RunSettlement quarantine UPDATEs search idx_lrc_quarantine by
-		// (quarantined = 0, ts_utc < window end), re-checking every unsettled
-		// credit before the window end inside the settlement's write
-		// transaction. Most credits stay unsettled, so no index on settled = 0
-		// narrows it; bounding it needs a checked-through watermark in the
-		// settlement run (formally modelled), not an index.
-		{name: "settlement conflicting id quarantine", class: "periodic", src: "settlement.go",
-			srcText: "`\nUPDATE ledger_request_credits\n   SET quarantined = 1,\n       quarantine_reason = COALESCE(quarantine_reason, 'conflicting_settlement_id'),\n       updated_at_utc = ?\n WHERE `+sqliteTimeBefore(\"ts_utc\")+`\n   AND settled = 0\n   AND settlement_id IS NOT NULL\n   AND quarantined = 0`"},
-		{name: "settlement operator split quarantine", class: "periodic", src: "settlement.go",
-			srcText: "`\nUPDATE ledger_request_credits\n   SET quarantined = 1,\n       quarantine_reason = COALESCE(quarantine_reason, 'operator_split_mismatch'),\n       updated_at_utc = ?\n WHERE `+sqliteTimeBefore(\"ts_utc\")+`\n   AND settled = 0\n   AND settlement_id IS NULL\n   AND quarantined = 0\n   AND (\n       (\n           SELECT COUNT(*)\n             FROM ledger_operator_credits\n            WHERE request_credit_id = ledger_request_credits.id\n       ) != 1\n       OR (\n           SELECT COALESCE(SUM(operator_credits), 0)\n             FROM ledger_operator_credits\n            WHERE request_credit_id = ledger_request_credits.id\n       ) + provider_credits != gross_credits\n   )`"},
+		// The two quarantine sweeps walk the rowid range above the
+		// persisted checked-through watermark (#355 P1.5 follow-up), never idx_lrc_quarantine,
+		// which holds every unquarantined credit before the window end.
+		{name: "settlement quarantine watermark read", class: "periodic", sql: settlementQuarantineWatermarkReadSQL,
+			want: []string{"ledger_settlement_quarantine_watermark USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "settlement conflicting id quarantine", class: "periodic", sql: settlementQuarantineConflictingSQL,
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid>?)"}},
+		{name: "settlement operator split quarantine", class: "periodic", src: "code", sql: settlementQuarantineSplitSQL,
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid>?)"}},
+		{name: "settlement quarantine watermark blocker", class: "periodic", sql: settlementQuarantineBlockerSQL,
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid>?)"}},
+		{name: "settlement quarantine max credit", class: "periodic", sql: settlementQuarantineMaxCreditSQL},
+		{name: "settlement quarantine blocker ts", class: "periodic", sql: settlementQuarantineBlockerTSSQL,
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "settlement quarantine recheck conflicting", class: "periodic", sql: settlementQuarantineRecheckConflictingSQL,
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "settlement quarantine recheck split", class: "periodic", src: "code", sql: settlementQuarantineRecheckSplitSQL,
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "settlement quarantine recheck clear", class: "periodic", sql: settlementQuarantineRecheckClearSQL},
+		{name: "settlement quarantine recheck queue by credit", class: "hot", src: "code", sql: queueSettlementQuarantineRecheckSQL + `lrc.id = ?`,
+			want: []string{"SEARCH lrc USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "settlement quarantine recheck queue void releases", class: "periodic", src: "code", sql: queueSettlementQuarantineRecheckSQL + `lrc.id IN (SELECT request_credit_id FROM ledger_payout_void_releases WHERE payout_id = ?)`,
+			want: []string{"SEARCH lrc USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "settlement quarantine watermark write", class: "periodic", sql: settlementQuarantineWatermarkWriteSQL},
 		{name: "settlement missed window probe", class: "periodic", src: "settlement.go",
 			sql: `SELECT (SELECT MIN(ts_utc) FROM ledger_request_credits WHERE ts_utc < ?), (SELECT MIN(window_end_utc) FROM ledger_settlement_windows WHERE cadence_days = ?)`},
 		// --- periodic: prepaid hold charging (prepaid.go) ---
@@ -983,7 +997,9 @@ UPDATE ledger_request_credits
        )
    )
    AND settled = 0`,
-		"payout source credits":                      `SELECT lrc.id FROM ledger_request_credits lrc WHERE lrc.provider_id = ? AND lrc.settled = 1 AND lrc.settlement_id = ?`,
+		"payout source credits": `SELECT lrc.id FROM ledger_request_credits lrc WHERE lrc.provider_id = ? AND lrc.settled = 1 AND lrc.settlement_id = ?`,
+		// payout.go source re-check void: queues the credits it unlinks.
+		"payout void recheck queue":                  queueSettlementQuarantineRecheckSQL + `lrc.settlement_id = ? AND lrc.settled = 0 AND lrc.quarantined = 0`,
 		"ledger rollup abandoned card-funded payout": ledgerRollupAbandonedCardSQL,
 		"ledger rollup abandoned payout span":        ledgerRollupAbandonedSpanSQL,
 	} {

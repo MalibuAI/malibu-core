@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -399,5 +400,111 @@ func TestMigrateIndexesLedgerIndexesOnlyOnRequest(t *testing.T) {
 	agg, _, operator = check()
 	if agg != "indexed" || operator["ledger_credits_settlement_request"] != "indexed" {
 		t.Fatalf("after --ledger-indexes migration_state=%q operator_keys=%+v", agg, operator)
+	}
+}
+
+// #355 P1.5 follow-up: --ledger-indexes skips a legacy ledger_request_credits that
+// has no settlement_id column, as --check reports it, instead of exiting 1.
+func TestMigrateIndexesLedgerIndexesSkipsLegacyLedger(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "coordinator.db")
+	configPath := filepath.Join(dir, "coordinator.yaml")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open seed db: %v", err)
+	}
+	for _, ddl := range []string{
+		`CREATE TABLE request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT NOT NULL, request_id TEXT NOT NULL, external_request_id TEXT, account_id TEXT, model TEXT NOT NULL)`,
+		`CREATE TABLE ledger_request_credits (id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL, ts_utc TEXT NOT NULL, settled INTEGER NOT NULL DEFAULT 0)`,
+	} {
+		if _, err := db.ExecContext(context.Background(), ddl); err != nil {
+			t.Fatalf("seed schema: %v", err)
+		}
+	}
+	_ = db.Close()
+	if err := os.WriteFile(configPath, []byte("auth:\n  operator_key: 0123456789abcdefABCDEFghijklmnop\n  gateway_service_token: fedcba9876543210PONMLKJIHGFEDCBA\nstorage:\n  db_path: "+dbPath+"\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if rc := runMigrateIndexesIO([]string{"--config", configPath, "--ledger-indexes"}, &stdout, &stderr); rc != 0 {
+		t.Fatalf("--ledger-indexes on a legacy ledger rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "skipped ledger_credits_settlement_request") {
+		t.Fatalf("--ledger-indexes did not report the skipped legacy key: stderr=%s", stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if rc := runMigrateIndexesIO([]string{"--config", configPath, "--check", "--format", "json"}, &stdout, &stderr); rc != 0 {
+		t.Fatalf("check rc=%d stderr=%s", rc, stderr.String())
+	}
+	var out struct {
+		MigrationState string `json:"migration_state"`
+		OperatorKeys   []struct {
+			Key          string `json:"key"`
+			State        string `json:"state"`
+			IndexPresent bool   `json:"index_present"`
+		} `json:"operator_keys"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("decode json: %v\nstdout=%s", err, stdout.String())
+	}
+	if out.MigrationState != "indexed" {
+		t.Fatalf("migration_state=%q want indexed (the request_log and rollup keys were built): %s", out.MigrationState, stdout.String())
+	}
+	if len(out.OperatorKeys) != 1 || out.OperatorKeys[0].State != "legacy" || out.OperatorKeys[0].IndexPresent {
+		t.Fatalf("operator_keys=%+v want one legacy key without its index", out.OperatorKeys)
+	}
+}
+
+// #355 P1.5 follow-up: a key whose schema cannot be read is reported as unknown, and
+// --check still prints every other key.
+func TestMigrateIndexesCheckReportsUnreadableKeyAsUnknown(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "coordinator.db")
+	configPath := filepath.Join(dir, "coordinator.yaml")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open seed db: %v", err)
+	}
+	for _, ddl := range []string{
+		`CREATE TABLE request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT NOT NULL, request_id TEXT NOT NULL, external_request_id TEXT, account_id TEXT, model TEXT NOT NULL)`,
+		// A table whose schema cannot be read: a virtual table of a module
+		// that does not exist, written straight into the schema.
+		`PRAGMA writable_schema = ON`,
+		`INSERT INTO sqlite_master (type, name, tbl_name, rootpage, sql) VALUES ('table', 'ledger_request_credits', 'ledger_request_credits', 0, 'CREATE VIRTUAL TABLE ledger_request_credits USING no_such_module()')`,
+		`PRAGMA writable_schema = OFF`,
+	} {
+		if _, err := db.ExecContext(context.Background(), ddl); err != nil {
+			t.Fatalf("seed schema: %v", err)
+		}
+	}
+	_ = db.Close()
+	if err := os.WriteFile(configPath, []byte("auth:\n  operator_key: 0123456789abcdefABCDEFghijklmnop\n  gateway_service_token: fedcba9876543210PONMLKJIHGFEDCBA\nstorage:\n  db_path: "+dbPath+"\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if rc := runMigrateIndexesIO([]string{"--config", configPath, "--check", "--format", "json"}, &stdout, &stderr); rc != 0 {
+		t.Fatalf("check rc=%d stderr=%s", rc, stderr.String())
+	}
+	var out struct {
+		MigrationState string `json:"migration_state"`
+		Keys           []struct {
+			Key   string `json:"key"`
+			State string `json:"state"`
+		} `json:"keys"`
+		OperatorKeys []struct {
+			Key   string `json:"key"`
+			State string `json:"state"`
+			Error string `json:"error"`
+		} `json:"operator_keys"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("decode json: %v\nstdout=%s", err, stdout.String())
+	}
+	if out.MigrationState != "unindexed" || len(out.Keys) == 0 {
+		t.Fatalf("migration_state=%q keys=%d: the readable request_log keys must still be reported: %s", out.MigrationState, len(out.Keys), stdout.String())
+	}
+	if len(out.OperatorKeys) != 1 || out.OperatorKeys[0].Key != "ledger_credits_settlement_request" || out.OperatorKeys[0].State != "unknown" || out.OperatorKeys[0].Error == "" {
+		t.Fatalf("operator_keys=%+v want the ledger key unknown with its error", out.OperatorKeys)
 	}
 }

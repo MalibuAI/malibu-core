@@ -94,6 +94,8 @@ class _MockPrimary(http.server.ThreadingHTTPServer):
     journal_quarantined = 0
     last_auth = ""
     prepare_fails = False
+    # "" / "before" (refused before the fence) / "draining" (refused fenced)
+    adoption_pending = ""
     last_body = b""
     # Bearer values accepted per route class; tests narrow these.
     control_auth = frozenset({"Bearer op-secret-token"})
@@ -149,6 +151,21 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
         if self.path == "/admin/replication/fence":
             if self.server.prepare_fails and b"skip_full_hash" not in self.server.last_body:
                 self._reply(409, {"error": {"code": "replication_fence_prepare_failed"}})
+                return
+            if self.server.adoption_pending:
+                fenced = self.server.adoption_pending == "draining"
+                self.server.fenced = self.server.fenced or fenced
+                self._reply(409, {
+                    "ok": False,
+                    "error": "journal_adoption_pending",
+                    "fenced": self.server.fenced,
+                    "drained": False,
+                    "journal_pending": 4,
+                    "journal_quarantined": 0,
+                    "journal_malformed": 0,
+                    "journal_torn_tails": 0,
+                    "journal_adoption": {"state": "pending", "unsealed": 3, "revalidate_remaining": 1, "quarantined": 0, "source_database": "0123456789ab"},
+                })
                 return
             if self.server.journal_quarantined:
                 self.server.fenced = True
@@ -286,6 +303,33 @@ class GatewayRollScriptTest(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("WARNING: gateway: not tracked", ok.stderr)
             self.assertEqual(json.loads(srv.last_body), {"drain_timeout_seconds": 45, "skip_full_hash": True})
+
+    def test_fence_refused_while_a_journal_adoption_is_pending(self) -> None:
+        """409 journal_adoption_pending is not a fence of this run when the
+        primary reports itself unfenced, and is one when it reports fenced."""
+        srv, url = self._start_primary()
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "op.key"
+            key_file.write_text("op-secret-token\n", encoding="utf-8")
+            cmd = ["bash", str(SCRIPT), "--mode", "fence", "--primary-instance-url", url,
+                   "--primary-operator-key-file", str(key_file), "--allow-transition-key"]
+
+            srv.adoption_pending = "before"
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=self._lock_env())
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("journal_adoption_pending); it is NOT fenced and still serves", proc.stderr)
+            self.assertIn("journal_adoption: state='pending', unsealed=3, revalidate_remaining=1, quarantined=0", proc.stderr)
+            self.assertNotIn("remains FENCED", proc.stderr)
+            self.assertNotIn("POST /admin/replication/fence returned HTTP 409", proc.stderr)
+            self.assertFalse(srv.fenced)
+
+            srv.adoption_pending = "draining"
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=self._lock_env())
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("(journal_adoption_pending) and did not report itself unfenced", proc.stderr)
+            self.assertIn("primary remains FENCED", proc.stderr)
+            self.assertNotIn("it is NOT fenced", proc.stderr)
+            self.assertTrue(srv.fenced)
 
     def test_deploy_standby_stages_outside_deploy_tee_and_caps_marker_ttl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -851,7 +895,11 @@ cat > /dev/null
     def test_roll_without_the_emergency_flag_is_refused_before_any_deploy(self) -> None:
         self._zero_ssh_roll(rotate_keys=False, gate="none")
 
-    def _zero_ssh_roll(self, rotate_keys: bool, standby_refuses_control: bool = False, gate: str = "bypass") -> None:
+    def test_zero_ssh_roll_warns_about_held_journal_mirrors(self) -> None:
+        self._zero_ssh_roll(rotate_keys=False, held_mirrors=True)
+
+    def _zero_ssh_roll(self, rotate_keys: bool, standby_refuses_control: bool = False, gate: str = "bypass",
+                       held_mirrors: bool = False) -> None:
         """With rotate_keys, an instance accepts the single key until it is
         redeployed and only the scoped keys afterwards. With
         standby_refuses_control, the standby already holds scoped keys, takes
@@ -946,6 +994,7 @@ cat > /dev/null
                                 "journal_malformed": 0,
                                 "journal_torn_tails": 0,
                                 "sources": old_gens if t == "a" else new_gens,
+                                **({"journal_adoption": {"state": "none", "held_mirror": True}} if held_mirrors else {}),
                             })
                             return
                         self._reply(200, {
@@ -958,6 +1007,7 @@ cat > /dev/null
                                 "gateway": {"verified": True, "stopped": False},
                                 "seller": {"verified": True, "stopped": False},
                             },
+                            **({"journal_replica": {"held_for_adoption": True, "held_source_database": "0123456789ab"}} if held_mirrors else {}),
                         })
                         return
                     self._reply(404, {})
@@ -1128,6 +1178,14 @@ fi
                 return
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             self.assertEqual(events, ["fence_a", "promote_b_dry", "promote_b_live", "demote_a"])
+            held_primary = "WARNING: primary holds a settlement journal mirror kept while it was a standby"
+            held_standby = "WARNING: standby holds a settlement journal mirror awaiting adoption (held_source_database='0123456789ab')"
+            if held_mirrors:
+                self.assertIn(held_primary, proc.stderr)
+                self.assertIn(held_standby, proc.stderr)
+            else:
+                self.assertNotIn(held_primary, proc.stderr)
+                self.assertNotIn(held_standby, proc.stderr)
             self.assertEqual(
                 event_log.read_text(encoding="utf-8").splitlines(),
                 ["deploy_standby_b", "deploy_prod_b", "deploy_standby_a"],

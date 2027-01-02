@@ -71,6 +71,14 @@ type journalAdoptMarker struct {
 	// effect is re-checked.
 	DBWatermark             *time.Time `json:"db_watermark,omitempty"`
 	RevalidateMarginSeconds int64      `json:"revalidate_margin_seconds,omitempty"`
+	// The mirror as the promotion left it, after its final pull (absent in
+	// markers written before these fields and in operator-written ones):
+	// bytes the primary served that the mirror lacked, seconds since it last
+	// had every byte (absent: it never caught up), the follower's last error
+	// code.
+	MirrorLagBytes   *int64 `json:"mirror_lag_bytes,omitempty"`
+	MirrorLagSeconds *int64 `json:"mirror_lag_seconds,omitempty"`
+	MirrorLastError  string `json:"mirror_last_error,omitempty"`
 }
 
 // sealedSince is the seal time from which settle effects are re-checked.
@@ -252,6 +260,12 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, ret
 		m.SourceDatabase = src.DatabaseID
 	}
 	m.DBWatermark = c.journalDBWatermark(m.SourceDatabase)
+	fst := c.journal.f.Status()
+	m.MirrorLagBytes, m.MirrorLastError = &fst.LagBytes, fst.LastError
+	if !fst.CaughtUpAt.IsZero() {
+		lag := max(int64(m.PromotedAt.Sub(fst.CaughtUpAt)/time.Second), 0)
+		m.MirrorLagSeconds = &lag
+	}
 	mainID, _, idErr := replica.ParseGeneration(main.Identity.String())
 	archives, archErr := replica.CountJournalArchives(dir)
 	stale, staleErr := replica.HasJournalAdoptMarker(dir)
@@ -288,7 +302,8 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, ret
 		slog.Error("CRITICAL replication standby: journal adoption marker not written; use POST /admin/replication/adopt-journal", "error", err)
 		return
 	}
-	slog.Warn("replication standby: settlement journal mirror marked for the new primary", "marker", name, "reason", m.Reason, "watermark_known", m.DBWatermark != nil)
+	slog.Warn("replication standby: settlement journal mirror marked for the new primary", "marker", name, "reason", m.Reason, "watermark_known", m.DBWatermark != nil,
+		"mirror_lag_bytes", fst.LagBytes, "mirror_last_error", fst.LastError)
 }
 
 // writeStaleBlockedMarker writes the adopt.blocked of a stale pending
@@ -364,6 +379,8 @@ type journalAdopter struct {
 	j      *journal.Journal
 	st     atomic.Pointer[router.JournalAdoptionStatus]
 	kick   chan struct{}
+	// passFailures counts failed passes of pending adoptions since start.
+	passFailures atomic.Uint64
 }
 
 func newJournalAdopter(cfg config.Config, o replicationOptions, mainDBPath string) *journalAdopter {
@@ -393,12 +410,22 @@ func newJournalAdopter(cfg config.Config, o replicationOptions, mainDBPath strin
 	return a
 }
 
-// set publishes st, noting a held mirror beside the one st describes.
+// set publishes st, noting a held mirror beside the one st describes and,
+// but for state none, what the marker of a.marker recorded at the promotion.
+// Callers set a.marker first (they hold a.mu, or nothing runs yet).
 func (a *journalAdopter) set(st router.JournalAdoptionStatus) {
 	if held := replica.JournalMirrorHeldDir(a.base); a.base != "" {
 		if _, err := os.Lstat(held); err == nil {
 			st.HeldMirror = true
 		}
+	}
+	st.PromotedAt, st.PromoteMirrorLagBytes, st.PromoteMirrorLagSeconds, st.PromoteMirrorLastError = nil, nil, nil, ""
+	if m := a.marker; st.State != router.JournalAdoptionNone {
+		if !m.PromotedAt.IsZero() {
+			t := m.PromotedAt
+			st.PromotedAt = &t
+		}
+		st.PromoteMirrorLagBytes, st.PromoteMirrorLagSeconds, st.PromoteMirrorLastError = m.MirrorLagBytes, m.MirrorLagSeconds, m.MirrorLastError
 	}
 	a.st.Store(&st)
 }
@@ -592,8 +619,69 @@ func (a *journalAdopter) failed(err error) error {
 	if st := a.status(); err != nil && st.State == router.JournalAdoptionPending {
 		st.LastError = "adoption_pass_failed" // the callers log the detail
 		a.set(st)
+		a.passFailures.Add(1)
 	}
 	return err
+}
+
+// journalAdoptMetricReasons are the blocked reasons a metric label names;
+// any other (a marker written by hand) is "other".
+var journalAdoptMetricReasons = map[string]bool{
+	adoptBlockedPeerAnswered: true, adoptBlockedNotAutomatic: true, adoptBlockedSourceUnknown: true,
+	adoptBlockedSourceMismatch: true, adoptBlockedPlannedMark: true, adoptBlockedArchived: true,
+	adoptBlockedUnreadable: true, adoptBlockedHeld: true, adoptBlockedStaleMarker: true,
+	adoptBlockedPromoteRetried: true,
+}
+
+// metrics formats the adoption's Prometheus series (a primary with journal
+// replication on; nothing otherwise). It reads only the published status.
+func (a *journalAdopter) metrics(b *strings.Builder, now time.Time) {
+	if a == nil || !a.enabled {
+		return
+	}
+	st := a.status()
+	b.WriteString("# HELP gateway_settlement_journal_adoption_state State of the adoption of a former primary's settlement journal mirror (1 = current state).\n")
+	b.WriteString("# TYPE gateway_settlement_journal_adoption_state gauge\n")
+	for _, state := range []string{router.JournalAdoptionNone, router.JournalAdoptionBlocked, router.JournalAdoptionPending, router.JournalAdoptionDone} {
+		v := 0
+		if st.State == state {
+			v = 1
+		}
+		fmt.Fprintf(b, "gateway_settlement_journal_adoption_state{state=%q} %d\n", state, v)
+	}
+	b.WriteString("# HELP gateway_settlement_journal_adoption_blocked Why the adoption is blocked (1 while blocked, by reason).\n")
+	b.WriteString("# TYPE gateway_settlement_journal_adoption_blocked gauge\n")
+	if st.State == router.JournalAdoptionBlocked {
+		reason := st.Reason
+		if !journalAdoptMetricReasons[reason] {
+			reason = "other"
+		}
+		fmt.Fprintf(b, "gateway_settlement_journal_adoption_blocked{reason=%q} 1\n", reason)
+	}
+	b.WriteString("# HELP gateway_settlement_journal_adoption_unsealed Unsealed effects left in the adopted mirror after the last pass.\n")
+	b.WriteString("# TYPE gateway_settlement_journal_adoption_unsealed gauge\n")
+	fmt.Fprintf(b, "gateway_settlement_journal_adoption_unsealed %d\n", st.Unsealed)
+	b.WriteString("# HELP gateway_settlement_journal_adoption_revalidate_remaining Sealed effects of the adopted mirror still to re-check after the last pass.\n")
+	b.WriteString("# TYPE gateway_settlement_journal_adoption_revalidate_remaining gauge\n")
+	fmt.Fprintf(b, "gateway_settlement_journal_adoption_revalidate_remaining %d\n", st.RevalidateRemaining)
+	b.WriteString("# HELP gateway_settlement_journal_adoption_quarantined Quarantined effects in the adopted mirror; they keep the adoption pending.\n")
+	b.WriteString("# TYPE gateway_settlement_journal_adoption_quarantined gauge\n")
+	fmt.Fprintf(b, "gateway_settlement_journal_adoption_quarantined %d\n", st.Quarantined)
+	b.WriteString("# HELP gateway_settlement_journal_adoption_age_seconds Seconds since the promotion that marked the mirror, while its adoption is pending or blocked.\n")
+	b.WriteString("# TYPE gateway_settlement_journal_adoption_age_seconds gauge\n")
+	if (st.State == router.JournalAdoptionPending || st.State == router.JournalAdoptionBlocked) && st.PromotedAt != nil {
+		fmt.Fprintf(b, "gateway_settlement_journal_adoption_age_seconds %.3f\n", max(now.Sub(*st.PromotedAt).Seconds(), 0))
+	}
+	b.WriteString("# HELP gateway_settlement_journal_adoption_held_mirror A mirror held while this gateway was a standby waits beside the live one (1).\n")
+	b.WriteString("# TYPE gateway_settlement_journal_adoption_held_mirror gauge\n")
+	held := 0
+	if st.HeldMirror {
+		held = 1
+	}
+	fmt.Fprintf(b, "gateway_settlement_journal_adoption_held_mirror %d\n", held)
+	b.WriteString("# HELP gateway_settlement_journal_adoption_pass_failures_total Failed passes of a pending adoption since start.\n")
+	b.WriteString("# TYPE gateway_settlement_journal_adoption_pass_failures_total counter\n")
+	fmt.Fprintf(b, "gateway_settlement_journal_adoption_pass_failures_total %d\n", a.passFailures.Load())
 }
 
 // finishLocked renames the mirror to <dir>.adopted.<ts>, then drops its

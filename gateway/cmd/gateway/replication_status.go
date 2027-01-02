@@ -357,7 +357,7 @@ func (s *standbyStatus) handler() http.Handler {
 
 // primaryReplicationMetrics formats Prometheus gauges for a replication primary
 // (exposed only on operator-authorized /admin/metrics or loopback /metrics).
-func primaryReplicationMetrics(sources map[string]*replica.Source) string {
+func primaryReplicationMetrics(sources map[string]*replica.Source, adopter *journalAdopter, now time.Time) string {
 	names := make([]string, 0, len(sources))
 	for name := range sources {
 		names = append(names, name)
@@ -422,5 +422,6 @@ func primaryReplicationMetrics(sources map[string]*replica.Source) string {
 		fmt.Fprintf(&b, "gateway_replication_source_snapshot_open_seconds{db=%q} %.3f\n", name, ts.SnapshotLast.Seconds())
 		fmt.Fprintf(&b, "gateway_replication_source_snapshot_open_max_seconds{db=%q} %.3f\n", name, ts.SnapshotLongest.Seconds())
 	}
+	adopter.metrics(&b, now)
 	return b.String()
 }

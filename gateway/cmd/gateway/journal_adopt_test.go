@@ -532,6 +532,18 @@ func TestJournalAdoptMarkerGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("mirror_never_caught_up", func(t *testing.T) {
+		c, mirror, main := newCtrl(t) // the follower never ran
+		c.writeJournalAdoption(main, false)
+		raw, err := os.ReadFile(filepath.Join(mirror, replica.JournalAdoptPendingFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s := string(raw); !strings.Contains(s, `"mirror_lag_bytes":0`) || strings.Contains(s, "mirror_lag_seconds") || strings.Contains(s, "mirror_last_error") {
+			t.Fatalf("adopt.pending %s, want mirror_lag_bytes 0 and no lag seconds for a mirror that never caught up", s)
+		}
+	})
+
 	t.Run("archives_never_adopted", func(t *testing.T) {
 		c, mirror, _ := newCtrl(t)
 		archive := mirror + ".1767225600"

@@ -576,7 +576,7 @@ func main() {
 		}
 		routerOpts = append(routerOpts,
 			router.WithReplicationMetrics(func() string {
-				return primaryReplicationMetrics(replSources)
+				return primaryReplicationMetrics(replSources, adopter, time.Now())
 			}),
 			router.WithReplicationFence(fenceHooks),
 		)

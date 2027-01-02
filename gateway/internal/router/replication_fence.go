@@ -435,6 +435,9 @@ func (s *Server) writeFenceConflict(w http.ResponseWriter, code string, warnings
 	if len(warnings) > 0 {
 		resp["warnings"] = warnings
 	}
+	if s.replicationFence.hooks.JournalAdoption != nil {
+		resp["journal_adoption"] = s.journalAdoption()
+	}
 	writeJSON(w, http.StatusConflict, resp)
 }
 

@@ -1492,6 +1492,15 @@ for k in ("journal_pending", "journal_quarantined", "journal_malformed", "journa
     v = d.get(k)
     if v is not None and (type(v) is not int or v != 0):
         print(f"[gateway-roll] WARNING: primary {k}={v!r} before roll", file=sys.stderr)
+ja = d.get("journal_adoption")
+if isinstance(ja, dict):
+    state = ja.get("state")
+    if state == "pending":
+        print(f"[gateway-roll] WARNING: primary journal_adoption is pending (unsealed={ja.get('unsealed')!r}, revalidate_remaining={ja.get('revalidate_remaining')!r}, quarantined={ja.get('quarantined')!r}); a fence is refused with journal_adoption_pending until it is done", file=sys.stderr)
+    elif state == "blocked":
+        print(f"[gateway-roll] WARNING: primary journal_adoption is blocked (reason={ja.get('reason')!r}): a former primary's journal mirror waits for an operator to adopt or discard it", file=sys.stderr)
+    if ja.get("held_mirror") is True:
+        print("[gateway-roll] WARNING: primary holds a settlement journal mirror kept while it was a standby; adopt or discard it (docs/runbooks/gateway-journal-adoption.md)", file=sys.stderr)
 if save_to:
     sources = d.get("sources")
     if not isinstance(sources, dict) or not sources:
@@ -1517,6 +1526,9 @@ with open(path, encoding="utf-8") as f:
     d = json.load(f)
 if d.get("ok") is not True or d.get("role") != "standby":
     raise SystemExit(f"unexpected standby status: ok={d.get('ok')!r} role={d.get('role')!r}")
+jr = d.get("journal_replica")
+if isinstance(jr, dict) and jr.get("held_for_adoption") is True:
+    print(f"[gateway-roll] WARNING: standby holds a settlement journal mirror awaiting adoption (held_source_database={jr.get('held_source_database')!r}); while it is held, a live mirror marked for adoption too cannot be set aside and the standby then mirrors nothing (last_error adoption_held) until it is primary and an operator adopts or discards the held one (docs/runbooks/gateway-journal-adoption.md)", file=sys.stderr)
 if mode_req == "false":
     print("[gateway-roll] standby alive (role=standby)")
     raise SystemExit(0)
@@ -1812,7 +1824,21 @@ if isinstance(d, dict):
     print(f"[gateway-roll] fence HTTP {code} details: {summary}", file=sys.stderr)
     for w in d.get("warnings") or []:
         print(f"[gateway-roll] WARNING: {w}", file=sys.stderr)
+    ja = d.get("journal_adoption")
+    if isinstance(ja, dict):
+        fields = ("state", "reason", "unsealed", "revalidate_remaining", "quarantined", "held_mirror", "last_error")
+        summary = ", ".join(f"{k}={ja.get(k)!r}" for k in fields if k in ja)
+        print(f"[gateway-roll] fence HTTP {code} journal_adoption: {summary}", file=sys.stderr)
 PY
+    if [[ "$code" == "409" ]] && grep -q '"journal_adoption_pending"' "$resp_file"; then
+      # Refused before the fence (fenced=false) or while draining (fenced=true):
+      # what the primary reports decides, not this run's attempt.
+      if python3 -B -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1], encoding="utf-8")).get("fenced") is False else 1)' "$resp_file" 2>/dev/null; then
+        fenced_this_run=false
+        die "the primary has not finished adopting the former primary's settlement journal (journal_adoption_pending); it is NOT fenced and still serves. Wait until journal_adoption.state in its /admin/replication/status is done (docs/runbooks/gateway-journal-adoption.md), then roll again"
+      fi
+      die "the primary has not finished adopting the former primary's settlement journal (journal_adoption_pending) and did not report itself unfenced. Check /admin/replication/status; once journal_adoption.state is done fence again, or unfence it (docs/runbooks/gateway-journal-adoption.md)"
+    fi
     if [[ "$code" == "409" ]] && grep -q '"replication_fence_prepare_failed"' "$resp_file"; then
       fenced_this_run=false
       die "the primary could not hash its databases before fencing; it is NOT fenced and still serves. Retry, or use --skip-full-hash"

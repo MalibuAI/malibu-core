@@ -29,9 +29,12 @@ const (
 	tronRPCMaxBodyBytes = 2 << 20 // 2 MiB cap per FullNode response
 	tronRPCTimeout      = 10 * time.Second
 
-	// Providers limit requests per second and refuse everything for a few
-	// seconds once that is passed. Spaced requests stay below it.
-	tronRPCRequestGap   = 350 * time.Millisecond
+	// Providers enforce credit-per-second caps and suspend queries for a few
+	// seconds once exceeded. TRC-20 account listing calls cost 200 credits
+	// against a 500 credits/s cap (max 2 calls/s), so 600ms spacing keeps at
+	// most 2 calls inside any 1s window with jitter margin while staying well
+	// within tronSubmitTimeout (8s) and tronSubmitMaxWait (4s).
+	tronRPCRequestGap   = 600 * time.Millisecond
 	tronRPCDefaultPause = 5 * time.Second
 	tronRPCMaxPause     = time.Minute
 )

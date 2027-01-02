@@ -1803,12 +1803,35 @@ func TestTronRPCClient_SpacesRequestsAndWaitsOutARefusal(t *testing.T) {
 		_, _ = w.Write([]byte(`{"block_header":{"raw_data":{"number":1}}}`))
 	}))
 	t.Cleanup(srv.Close)
+	if tronRPCRequestGap != 600*time.Millisecond {
+		t.Fatalf("tronRPCRequestGap = %v, want 600ms", tronRPCRequestGap)
+	}
 	client := newHTTPTronRPCClient(TronRPCEndpointConfig{URL: srv.URL})
 	if client.pace.gap != tronRPCRequestGap {
 		t.Fatalf("gap = %v, want %v", client.pace.gap, tronRPCRequestGap)
 	}
-	client.pace.gap = 60 * time.Millisecond
+	// Three consecutive requests on the default client pacing must span at
+	// least 2*tronRPCRequestGap (> 1s) so 3 calls cannot land in a single 1s
+	// rate-limit window.
 	began := time.Now()
+	for range 3 {
+		if _, err := client.GetNowBlock(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	took := time.Since(began)
+	mu.Lock()
+	gotStarts := slices.Clone(starts)
+	starts = nil
+	mu.Unlock()
+	if took < 2*tronRPCRequestGap || took <= time.Second {
+		t.Fatalf("3 default-paced requests took %v, want at least %v (> 1s)", took, 2*tronRPCRequestGap)
+	}
+	if len(gotStarts) != 3 || gotStarts[2].Sub(gotStarts[0]) <= time.Second {
+		t.Fatalf("3 default-paced requests hit server at %v, want span > 1s", gotStarts)
+	}
+	client.pace.gap = 60 * time.Millisecond
+	began = time.Now()
 	var wg sync.WaitGroup
 	for range 5 {
 		wg.Go(func() { _, _ = client.GetNowBlock(context.Background()) })

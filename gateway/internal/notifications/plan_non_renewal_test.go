@@ -239,3 +239,36 @@ func TestPlanNonRenewalThenEnded(t *testing.T) {
 		}
 	}
 }
+
+// A Pass that ran nonstop again gets its own text, and nobody gets both.
+func TestPlanNonRenewalNonstopText(t *testing.T) {
+	ctx, cfg := context.Background(), config.DefaultNotificationsConfig()
+	cfg.Enabled = true
+	base := PlanNonRenewalNotice{AccountID: "acct_ok", Tier: "pass", Mode: "period_end", PeriodEndUTC: "2027-02-03T04:05:00Z", LockedAtUTC: "2027-01-08T01:00:00Z", Source: "operator"}
+	nonstop, banned := base, base
+	nonstop.ID, nonstop.Reason = 1, "nonstop_use"
+	banned.ID, banned.Reason, banned.Banned = 2, "nonstop_use", true
+	base.ID = 3
+	notices := []PlanNonRenewalNotice{nonstop, banned, base}
+	fetch := func(_ context.Context, afterID int64, limit int) ([]PlanNonRenewalNotice, error) {
+		page := notices[min(int(afterID), len(notices)):]
+		return page[:min(limit, len(page))], nil
+	}
+	lookup := func(context.Context, string) (PaymentRecipient, error) {
+		return PaymentRecipient{Email: "buyer@example.com", Eligible: true}, nil
+	}
+	st, snd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{}
+	r, err := NewPlanNonRenewalRunner(cfg, st, snd, fetch, lookup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.SetClock(func() time.Time { return time.Date(2027, 1, 8, 2, 0, 0, 0, time.UTC) }, func(context.Context, time.Duration) error { return nil })
+	if res, err := r.RunOnce(ctx); err != nil || res.Sent != 3 {
+		t.Fatalf("run %+v %v", res, err)
+	}
+	for i, want := range []bool{true, false, false} {
+		if got := strings.Contains(snd.msgs[i].Text, "It happened again"); got != want {
+			t.Errorf("message %d: nonstop text %v, want %v", i, got, want)
+		}
+	}
+}

@@ -29,8 +29,10 @@ import (
 const lockCountsSQL = `(matched_ban_id + matched_lock_id = 0 OR ` + banMatchingOnSQL + `)`
 
 // matchingLockSQL is an active non-renewal without a ban, decided by an operator
-// for this account: the only kind of lock that matches other accounts.
-const matchingLockSQL = `l.released_at_utc = '' AND l.source = 'operator' AND l.ban_id = 0 AND l.matched_ban_id = 0 AND l.matched_lock_id = 0`
+// for this account: the only kind of lock that matches other accounts. Nobody
+// decided a lock of the nonstop rule, so it stays on its own account.
+const matchingLockSQL = `l.released_at_utc = '' AND l.source = 'operator' AND l.ban_id = 0 AND l.matched_ban_id = 0 AND l.matched_lock_id = 0
+   AND NOT ` + nonstopLockSQL + `l.id)`
 
 const planLockMatchSchema = `
 CREATE TABLE IF NOT EXISTS plan_lock_signals (
@@ -86,6 +88,12 @@ func (s *Store) ensurePlanLockMatchTables(ctx context.Context) error {
 	})
 }
 
+// banLockKindSQL leaves out a lock k of the nonstop rule whose Pass does not run
+// any more when the ban came: the ban did not stop that Pass, the rule did.
+const banLockKindSQL = `NOT EXISTS (SELECT 1 FROM pass_nonstop_non_renewals nn WHERE nn.lock_id > 0 AND nn.lock_id = k.id
+      AND NOT EXISTS (SELECT 1 FROM pass_subscriptions kp WHERE kp.stripe_subscription_id = nn.stripe_subscription_id 
+        AND (kp.status IN (` + passLiveStatusSQL + `) OR kp.canceled_at_ms >= (SELECT CAST(strftime('%s', kb.banned_at_utc) AS INTEGER) * 1000 FROM subscription_bans kb WHERE kb.id = b.id))))`
+
 // Candidates for a lock: account_id, plan, ban_id, lock_id.
 // Non-renewal candidates intentionally do not exclude already-banned accounts:
 // the ban takes precedence while active, and the non-renewal lock persists if
@@ -97,7 +105,7 @@ const (
 SELECT m.account_id, k.plan, m.ban_id, 0 AS lock_id
   FROM subscription_bans b INDEXED BY idx_subscription_bans_active
   CROSS JOIN plan_renewal_locks k INDEXED BY idx_plan_renewal_locks_operator
-    ON k.account_id = b.account_id AND k.released_at_utc = '' AND k.source = 'operator' AND k.matched_ban_id = 0 AND k.matched_lock_id = 0
+    ON k.account_id = b.account_id AND k.released_at_utc = '' AND k.source = 'operator' AND k.matched_ban_id = 0 AND k.matched_lock_id = 0 AND ` + banLockKindSQL + `
   CROSS JOIN subscription_ban_matches m
     ON m.ban_id = b.id AND m.released_at_utc = ''
  WHERE b.released_at_utc = ''
@@ -107,7 +115,7 @@ SELECT m.account_id, k.plan, m.ban_id, 0 AS lock_id
 SELECT m.account_id, k.plan, m.ban_id, 0 AS lock_id
   FROM subscription_bans b INDEXED BY idx_subscription_bans_active
   CROSS JOIN plan_renewal_locks k INDEXED BY idx_plan_renewal_locks_operator
-    ON k.account_id = b.account_id AND k.released_at_utc = '' AND k.source = 'operator' AND k.matched_ban_id = 0 AND k.matched_lock_id = 0
+    ON k.account_id = b.account_id AND k.released_at_utc = '' AND k.source = 'operator' AND k.matched_ban_id = 0 AND k.matched_lock_id = 0 AND ` + banLockKindSQL + `
   CROSS JOIN subscription_ban_matches m
     ON m.ban_id = b.id AND m.released_at_utc = ''
  WHERE b.account_id = ?3 AND b.released_at_utc = ''
@@ -255,7 +263,8 @@ UPDATE plan_renewal_locks INDEXED BY idx_plan_renewal_locks_active SET released_
  WHERE released_at_utc = '' AND (
    (matched_ban_id > 0 AND NOT EXISTS (SELECT 1 FROM subscription_ban_matches m JOIN subscription_bans b ON b.id = m.ban_id
      WHERE m.ban_id = plan_renewal_locks.matched_ban_id AND m.account_id = plan_renewal_locks.account_id AND m.released_at_utc = '' AND b.released_at_utc = ''))
-   OR (matched_lock_id > 0 AND EXISTS (SELECT 1 FROM plan_renewal_locks o WHERE o.id = plan_renewal_locks.matched_lock_id AND o.released_at_utc <> '')))`
+   OR (matched_lock_id > 0 AND EXISTS (SELECT 1 FROM plan_renewal_locks o WHERE o.id = plan_renewal_locks.matched_lock_id AND o.released_at_utc <> ''))
+   OR (matched_lock_id > 0 AND ` + nonstopLockSQL + `plan_renewal_locks.matched_lock_id)))`
 
 // releaseMatchLocksTx releases the locks whose match, ban or original lock is
 // released, and forgets the cards and sign-ins that no lock needs.

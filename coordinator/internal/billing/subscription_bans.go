@@ -245,7 +245,13 @@ func (s *Store) RefusePlan(ctx context.Context, accountID, plan, note string, no
 		if err := noBanQ(ctx, conn, accountID); err != nil {
 			return err
 		}
-		res, err := conn.ExecContext(ctx, refusePlanSQL, accountID, plan, note, now.UTC().Format(time.RFC3339Nano))
+		at := now.UTC().Format(time.RFC3339Nano)
+		if plan == RenewalLockPlanPass {
+			if err := replaceNonstopLockTx(ctx, conn, accountID, at); err != nil {
+				return err
+			}
+		}
+		res, err := conn.ExecContext(ctx, refusePlanSQL, accountID, plan, note, at)
 		if err != nil {
 			return fmt.Errorf("subscription refusal: %w", err)
 		}

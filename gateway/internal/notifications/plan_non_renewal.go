@@ -23,6 +23,10 @@ const (
 // plan that runs to PeriodEndUTC.
 const planEndedMode = "now"
 
+// planNonRenewalNonstop is the Reason of a Pass that ran nonstop again after
+// the customer was warned.
+const planNonRenewalNonstop = "nonstop_use"
+
 // planLockedByOperator is the Source of a plan that the customer cannot buy
 // again. After an "automatic" non-renewal they can.
 const planLockedByOperator = "operator"
@@ -39,6 +43,7 @@ type PlanNonRenewalNotice struct {
 	LockedAtUTC  string `json:"locked_at_utc"`
 	Banned       bool   `json:"subscriptions_banned"` // the account can start no plan
 	Source       string `json:"source"`               // "" from an older coordinator
+	Reason       string `json:"reason"`               // planNonRenewalNonstop, or "" for any other
 }
 
 // PlanNonRenewalFetcher loads a page of notices with ID > afterID.
@@ -107,6 +112,10 @@ func NewPlanNonRenewalRunner(cfg config.NotificationsConfig, store PaymentEmailS
 		when, err := time.Parse(time.RFC3339, at)
 		if err != nil || (!ended && !when.After(r.now())) {
 			return "", "", "", "", false
+		}
+		if n.Reason == planNonRenewalNonstop && !ended && !n.Banned {
+			subject, htmlBody, textBody := RenderPassNonstopNonRenewal(when)
+			return storage.EmailTemplatePlanNonRenewal, subject, htmlBody, textBody, true
 		}
 		subject, htmlBody, textBody, ok := RenderPlanNonRenewal(ev.Tier, when, ended, n.Banned, n.Source == planLockedByOperator)
 		return storage.EmailTemplatePlanNonRenewal, subject, htmlBody, textBody, ok

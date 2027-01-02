@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -453,6 +454,25 @@ func TestFetchPassNonstopNotices(t *testing.T) {
 	want := notifications.PassNonstopNotice{ID: 7, AccountID: "acct_1", Tier: "pass_plus", SlowedAtUTC: "2026-11-03T01:00:00Z", PaygFallback: true}
 	if err != nil || len(got) != 1 || got[0] != want || gotURL != "/internal/plans/pass-nonstop-notices?after_id=3&limit=100" {
 		t.Fatalf("notices=%+v url=%q err=%v", got, gotURL, err)
+	}
+}
+
+func TestReportPassNonstopWarning(t *testing.T) {
+	var got string
+	status := http.StatusOK
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, _ := io.ReadAll(r.Body)
+		got = r.Method + " " + r.URL.RequestURI() + " " + string(body)
+		return responseWithBody(status, http.Header{}, `{}`), nil
+	})}
+	_, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))
+	if err := s.reportPassNonstopWarning(context.Background(), 7); err != nil || got != `POST /internal/plans/pass-nonstop-notices {"id":7}` {
+		t.Fatalf("%q %v", got, err)
+	}
+	status = http.StatusServiceUnavailable
+	if err := s.reportPassNonstopWarning(context.Background(), 7); err == nil {
+		t.Fatal("a failed report must be repeated")
 	}
 }
 

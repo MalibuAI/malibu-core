@@ -26,6 +26,9 @@ func startPassNonstopJob(ctx context.Context, p passNonstopRunner, idle moneySQL
 	startStaleHoldReaper(ctx, "pass nonstop job", passNonstopInterval, func(runCtx context.Context, now time.Time) (int, error) {
 		run, err := p.RunPassNonstop(runCtx, now)
 		for _, d := range run.Decisions {
+			if d.NonRenewal != "" {
+				sub.Warn().Str("account_id", d.AccountID).Str("tier", d.Tier).Str("non_renewal", d.NonRenewal).Msg("pass nonstop second detection")
+			}
 			sub.Info().Str("account_id", d.AccountID).Str("tier", d.Tier).
 				Str("day", time.UnixMilli(d.DayStartMs).UTC().Format(time.DateOnly)).
 				Bool("dry_run", d.DryRun).Str("action", d.Action).

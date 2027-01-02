@@ -290,10 +290,7 @@ func (s *Service) stopPass(ctx context.Context, accountID, subID string, atOnce 
 	if !ok {
 		return ErrPassCardUnavailable
 	}
-	v, _ := s.passStopLocks.LoadOrStore(accountID, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
-	mu.Lock()
-	defer mu.Unlock()
+	defer s.lockPassStop(accountID)()
 	if stillStopped != nil {
 		active, err := stillStopped(ctx, subID)
 		if err != nil || !active {
@@ -334,6 +331,94 @@ func (s *Service) stopPass(ctx context.Context, accountID, subID string, atOnce 
 	}
 	if err := s.voidOpenUnlimitedInvoices(ctx, st.ID); err != nil {
 		return err
+	}
+	return s.syncPassSubscription(ctx, ps, st)
+}
+
+// passUndoStore is the billing.Store surface of an undone nonstop non-renewal.
+type passUndoStore interface {
+	UndoPassNonstopNonRenewal(ctx context.Context, accountID string, exemptUntil time.Time, note string, now time.Time) (billing.PassNonRenewalUndo, error)
+	RecordPassRenewalRestored(ctx context.Context, id int64, now time.Time) error
+	RecordPassRenewalDeclined(ctx context.Context, subID string) error
+}
+
+var _ passUndoStore = (*billing.Store)(nil)
+
+// ErrPassNotResumable: the undo is saved, but this Pass cannot renew again.
+var ErrPassNotResumable = errors.New("prepaid: pass renewal cannot be turned back on")
+
+// lockPassStop keeps changes of the account's Pass renewal apart in this process.
+func (s *Service) lockPassStop(accountID string) (unlock func()) {
+	v, _ := s.passStopLocks.LoadOrStore(strings.TrimSpace(accountID), &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// UndoPassNonstopNonRenewal lifts a non-renewal by the nonstop rule and turns
+// renewal back on in Stripe if it was on before the decision. The ledger is
+// written first and stays when Stripe fails: repeating the call finishes it.
+func (s *Service) UndoPassNonstopNonRenewal(ctx context.Context, accountID string, exemptUntil time.Time, note string) (changed bool, err error) {
+	us, ok := s.store.(passUndoStore)
+	if !ok {
+		return false, ErrRenewalLockStoreUnavailable
+	}
+	// Held from the ledger to Stripe, so a stop or a cancel by the customer comes
+	// either before the undo, which then sees it, or after it and wins.
+	defer s.lockPassStop(accountID)()
+	undo, err := us.UndoPassNonstopNonRenewal(ctx, accountID, exemptUntil, note, s.now().UTC())
+	if err == nil && undo.Ended {
+		err = ErrPassNotResumable
+	}
+	if err != nil || !undo.TurnRenewalOn {
+		return undo.Changed, err
+	}
+	stripeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), planStopCap)
+	defer cancel()
+	if err := s.resumePass(stripeCtx, accountID, undo.SubscriptionID); err != nil {
+		return undo.Changed, err
+	}
+	return undo.Changed, us.RecordPassRenewalRestored(stripeCtx, undo.ID, s.now().UTC())
+}
+
+// resumePass clears cancel_at_period_end on a paid, running Pass. The caller
+// holds lockPassStop, so a stop that comes later turns renewal off again.
+func (s *Service) resumePass(ctx context.Context, accountID, subID string) error {
+	ps, ss, ok := s.passCard()
+	ls, lok := s.store.(renewalLockStore)
+	if !ok || !lok || ss == nil {
+		return ErrPassCardUnavailable
+	}
+	// A later charge must be one that the account may make.
+	bal, err := s.store.PrepaidBalanceFor(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	if bal.StripeBlocked() {
+		return fmt.Errorf("%w: %w", ErrPassNotResumable, billing.ErrStripeAccountFrozen)
+	}
+	if err := ss.CardPaymentsAllowed(ctx, accountID); errors.Is(err, billing.ErrStripeAccountFrozen) || errors.Is(err, billing.ErrStripeCardsDisabled) {
+		return fmt.Errorf("%w: %w", ErrPassNotResumable, err)
+	} else if err != nil {
+		return err
+	}
+	st, err := s.stripeClient.RetrieveSubscription(ctx, subID)
+	if err != nil {
+		return fmt.Errorf("%w: retrieve pass subscription: %v", ErrStripeUpstream, err)
+	}
+	if acct, _, ok := passSubscriptionAccount(st); !ok || acct != accountID {
+		return fmt.Errorf("prepaid: pass subscription %s does not belong to account %s", subID, accountID)
+	}
+	if st.Status != "active" || (st.CancelAt > 0 && (!st.CancelAtPeriodEnd || st.CancelAt != st.CurrentPeriodEnd)) {
+		return ErrPassNotResumable
+	}
+	if err := ls.PlanRenewalAllowed(ctx, accountID, billing.RenewalLockPlanPass, subID); err != nil {
+		return err
+	}
+	if st.CancelAtPeriodEnd {
+		if st, err = s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, subID, false); err != nil {
+			return fmt.Errorf("%w: resume pass: %v", ErrStripeUpstream, err)
+		}
 	}
 	return s.syncPassSubscription(ctx, ps, st)
 }

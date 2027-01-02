@@ -91,6 +91,11 @@ func TestPassPlanDefaultsAndValidation(t *testing.T) {
 		{"nonstop without a minimum usage for a tier", func(p *PassPlanConfig) {
 			p.AbusePacing.Nonstop = PassNonstopConfig{Mode: PassNonstopEnforce, MinRequestsPerHour: 2, MinActiveHours: 4, ConsecutiveDays: 2, MinUnitsPerDay: PassUnitsByTier{Pass: 1}, ReleaseDays: 2, RepeatWindowDays: 9}
 		}},
+		{"unknown non-renewal mode", func(p *PassPlanConfig) { p.AbusePacing.Nonstop.NonRenewal.Mode = "on" }},
+		{"non-renewal without dates", func(p *PassPlanConfig) { p.AbusePacing.Nonstop.NonRenewal.Mode = PassNonstopDryRun }},
+		{"non-renewal dates in the wrong order", func(p *PassPlanConfig) {
+			p.AbusePacing.Nonstop.NonRenewal = PassNonstopNonRenewalConfig{Mode: PassNonstopEnforce, TermsFrom: "2026-11-05T00:00:00Z", EarlierPassesFrom: "2026-11-04T00:00:00Z"}
+		}},
 		{"nonstop without limits", func(p *PassPlanConfig) { p.AbusePacing.Nonstop.Mode = PassNonstopDryRun }},
 		{"nonstop rolling limit over window", func(p *PassPlanConfig) {
 			p.AbusePacing.Nonstop = PassNonstopConfig{Mode: PassNonstopEnforce, MinRequestsPerHour: 2, MinActiveHours: 4, ConsecutiveDays: 2, MinUnitsPerDay: PassUnitsByTier{Pass: 1, PassPlus: 1}, ReleaseDays: 2, RepeatWindowDays: 9, RollingHours: 5, RollingMinActiveHours: 6}

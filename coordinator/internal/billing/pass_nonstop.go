@@ -15,8 +15,9 @@ import (
 // Nonstop use of a Pass (SPEC-005 §2.1l). Once per closed UTC day the rule
 // looks at how many hours each live Pass was in use. Nonstop days in a row move
 // the Pass to the soft pace; calm days in a row move it back. The rule only
-// ever sets soft or undoes its own soft: it never sets deep, never stops a
-// renewal, never revokes and never refunds.
+// ever sets soft or undoes its own soft: it never sets deep, never revokes and
+// never refunds. A second detection after a warning can stop the renewal
+// (pass_nonstop_non_renewal.go).
 
 const (
 	passPaceSourceNonstop  = "nonstop"
@@ -106,7 +107,7 @@ BEFORE DELETE ON pass_nonstop_exemptions BEGIN SELECT RAISE(ABORT, 'pass_nonstop
 `
 
 func (s *Store) ensurePassNonstopTables(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, passNonstopSchema); err != nil {
+	if _, err := s.db.ExecContext(ctx, passNonstopSchema+passNonstopNonRenewalSchema); err != nil {
 		return fmt.Errorf("pass nonstop schema: %w", err)
 	}
 	return nil
@@ -188,6 +189,7 @@ type PassNonstopDecision struct {
 	Units              int64
 	RollingActiveHours int // most active hours in any rolling window that ends on the day
 	RollingMatch       bool
+	NonRenewal         string // what a repeat means for the renewal, see PassNonstopRenewal*
 }
 
 // PassNonstopRun reports one call of RunPassNonstop.
@@ -414,6 +416,7 @@ type passPaceState struct {
 	changedMs     int64  // time of the account's newest pace change
 	exemptUntilMs int64
 	recentSlow    bool // the rule already slowed the account inside the repeat window
+	stopped       bool // the rule decided not to renew this Pass
 }
 
 func decidePassNonstop(n config.PassNonstopConfig, use passNonstopUse, st passPaceState, day int64) string {
@@ -431,7 +434,8 @@ func decidePassNonstop(n config.PassNonstopConfig, use passNonstopUse, st passPa
 	}
 	switch st.pace {
 	case PassAbusePaceSoft:
-		if st.source == passPaceSourceNonstop && min(use.calmDays, daysSince(changed)) >= n.ReleaseDays {
+		// A Pass that the rule does not renew stays slow until it ends.
+		if !st.stopped && st.source == passPaceSourceNonstop && min(use.calmDays, daysSince(changed)) >= n.ReleaseDays {
 			return PassNonstopActionRelease
 		}
 	case PassAbusePaceNone:
@@ -459,7 +463,7 @@ SELECT source, created_at_ms, stripe_subscription_id, to_pace FROM pass_pace_eve
 SELECT until_ms FROM pass_nonstop_exemptions WHERE account_id = ? ORDER BY id DESC LIMIT 1`
 	passNonstopRecentSQL = `
 SELECT EXISTS(SELECT 1 FROM pass_pace_events
- WHERE account_id = ? AND source = 'nonstop' AND +created_at_ms > ? AND to_pace = 'soft')`
+ WHERE account_id = ?1 AND source = 'nonstop' AND +created_at_ms > ?2 AND to_pace = 'soft' AND id > (` + passNonstopUndoneSQL + `?1))`
 	passNonstopSeenSQL = `SELECT EXISTS(SELECT 1 FROM pass_nonstop_days WHERE account_id = ? AND day_start_ms = ?)`
 )
 
@@ -498,6 +502,11 @@ func (s *Store) evaluatePassNonstop(ctx context.Context, cfg config.PassPlanConf
 		if err != nil || !active || sub.ID != rowID {
 			return err
 		}
+		// Stripe can announce the next period before its payment is booked.
+		booked, err := hasRow(ctx, conn, "pass nonstop period", passPeriodBookedSQL, sub.StripeSubscriptionID, sub.CurrentPeriodStartMs)
+		if err != nil || !booked {
+			return err
+		}
 		use := summarizePassHours(n, n.MinUnitsPerDay.For(sub.Tier), cfg.AbusePacing.SoftPaceFor(sub.Tier), hours)
 		st := passPaceState{pace: strings.ToLower(strings.TrimSpace(sub.AbusePaceTier))}
 		if st.source, st.changedMs, err = passPaceOwnerQ(ctx, conn, sub); err != nil {
@@ -507,6 +516,9 @@ func (s *Store) evaluatePassNonstop(ctx context.Context, cfg config.PassPlanConf
 			return fmt.Errorf("pass nonstop: exemption: %w", err)
 		}
 		if st.recentSlow, err = hasRow(ctx, conn, "pass nonstop repeat", passNonstopRecentSQL, accountID, nowMs-int64(n.RepeatWindowDays)*passDayMs); err != nil {
+			return err
+		}
+		if st.stopped, err = hasRow(ctx, conn, "pass nonstop non-renewal", passNonstopStoppedSQL, accountID, sub.StripeSubscriptionID); err != nil {
 			return err
 		}
 		d = use.PassNonstopDecision
@@ -533,8 +545,14 @@ ON CONFLICT(account_id, day_start_ms) DO NOTHING`,
 		}
 		dayName := time.UnixMilli(day).UTC().Format(time.DateOnly)
 		switch d.Action {
-		case PassNonstopActionSlow, PassNonstopActionRepeat:
-			return changePassPaceTx(ctx, conn, sub, PassAbusePaceSoft, passPaceSourceNonstop, "nonstop use up to "+dayName, d.Action == PassNonstopActionRepeat, now)
+		case PassNonstopActionSlow:
+			return changePassPaceTx(ctx, conn, sub, PassAbusePaceSoft, passPaceSourceNonstop, "nonstop use up to "+dayName, false, now)
+		case PassNonstopActionRepeat:
+			if err := changePassPaceTx(ctx, conn, sub, PassAbusePaceSoft, passPaceSourceNonstop, "nonstop use up to "+dayName, true, now); err != nil {
+				return err
+			}
+			d.NonRenewal, err = decidePassNonRenewalTx(ctx, conn, n, sub, day, now)
+			return err
 		case PassNonstopActionRelease:
 			return changePassPaceTx(ctx, conn, sub, PassAbusePaceNone, passPaceSourceNonstop, "regular use up to "+dayName, false, now)
 		}
@@ -576,14 +594,20 @@ type PassNonstopNotice struct {
 	ReleaseDays     int `json:"release_days"`
 }
 
-// A repeat is not listed: a person decides what the customer is told then. A
-// Pass that is back at its normal pace, or whose pace somebody else has taken
-// over since, is not listed either.
-const passNonstopNoticesSQL = `
+// The email is the warning that a non-renewal needs, so a repeat is listed too
+// when no warning of the account inside the repeat window (?5, in ms) is on
+// record as sent. A Pass that is back at its normal pace, or whose pace somebody
+// else has taken over since, is not listed, and neither is one that the account's
+// plan lock already stops.
+var passNonstopNoticesSQL = `
 SELECT e.id, e.account_id, p.tier, e.created_at_ms, p.payg_fallback
   FROM pass_pace_events e
   JOIN pass_subscriptions p ON p.stripe_subscription_id = e.stripe_subscription_id
- WHERE e.source = 'nonstop' AND e.to_pace = 'soft' AND e.is_repeat = 0
+ WHERE e.source = 'nonstop' AND e.to_pace = 'soft'
+   AND NOT EXISTS (SELECT 1 FROM pass_pace_events w JOIN pass_nonstop_warnings s ON s.event_id = w.id
+        WHERE w.account_id = e.account_id AND w.id <= e.id AND w.created_at_ms > e.created_at_ms - ?5
+          AND w.id > ` + passWarningsFromSQL("e.account_id") + `)
+   AND NOT EXISTS (SELECT 1 FROM plan_renewal_locks l WHERE l.account_id = e.account_id AND l.plan = 'pass' AND l.source = 'operator' AND l.released_at_utc = '' AND ` + lockCountsSQL + `)
    AND e.created_at_ms > ?1 AND +e.id > ?2
    AND p.abuse_pace_tier = 'soft' AND p.status IN (` + passLiveStatusSQL + `) AND p.current_period_end_ms > ?3
    AND NOT EXISTS (SELECT 1 FROM pass_pace_events l WHERE l.stripe_subscription_id = e.stripe_subscription_id AND l.id > e.id)
@@ -601,7 +625,7 @@ func (s *Store) ListPassNonstopNotices(ctx context.Context, afterID int64, limit
 		return out, nil
 	}
 	now = utcNow(now)
-	rows, err := s.reader().QueryContext(ctx, passNonstopNoticesSQL, now.Add(-passNonstopNoticeMaxAge).UnixMilli(), afterID, now.UnixMilli(), limit)
+	rows, err := s.reader().QueryContext(ctx, passNonstopNoticesSQL, now.Add(-passNonstopNoticeMaxAge).UnixMilli(), afterID, now.UnixMilli(), limit, int64(cfg.AbusePacing.Nonstop.RepeatWindowDays)*passDayMs)
 	if err != nil {
 		return nil, fmt.Errorf("pass nonstop: notices: %w", err)
 	}

@@ -140,6 +140,8 @@ func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billi
 	mux.Handle(plansapi.AdminPassRevokePath, passAdmin)
 	mux.Handle(plansapi.AdminPassPacePath, passAdmin)
 	mux.Handle(plansapi.AdminPassNonstopExemptionPath, passAdmin)
+	mux.Handle(plansapi.AdminPassNonstopNonRenewalsPath, passAdmin)
+	mux.Handle(plansapi.AdminPassNonstopUndoPath, passAdmin)
 	mux.Handle(plansapi.AdminUnlimitedGrantPath, plansapi.NewUnlimitedGrantHandler(deps))
 	mux.Handle(plansapi.AdminCreditGrantPath, plansapi.NewCreditGrantHandler(deps))
 	freeze := plansapi.NewAccountFreezeHandler(deps)

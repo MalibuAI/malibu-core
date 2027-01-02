@@ -30,6 +30,14 @@ func (s stubRenewalLocker) LockPlanRenewal(ctx context.Context, accountID, plan,
 	return s.store.RefusePlan(ctx, accountID, plan, note, s.now)
 }
 
+func (s stubRenewalLocker) UndoPassNonstopNonRenewal(ctx context.Context, accountID string, exemptUntil time.Time, note string) (bool, error) {
+	if s.err != nil {
+		return true, s.err
+	}
+	out, err := s.store.UndoPassNonstopNonRenewal(ctx, accountID, exemptUntil, note, time.Now())
+	return out.Changed, err
+}
+
 func (s stubRenewalLocker) BanSubscriptions(ctx context.Context, accountID, _, note string) (bool, error) {
 	if s.err != nil {
 		return false, s.err

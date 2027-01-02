@@ -205,8 +205,9 @@ func TestPassNonstopReleaseAndRepeat(t *testing.T) {
 	f.want(5, "none", "none")
 	f.use(6, 6, 50)
 	f.want(6, "slow_repeat", "soft")
-	if len(f.notices(6)) != 0 {
-		t.Fatal("a repeat waits for a person")
+	// No email was reported as sent for the first time, so the repeat warns.
+	if n := f.notices(6); len(n) != 1 {
+		t.Fatalf("an unwarned repeat must be mailed: %+v", n)
 	}
 	// Released again; past the repeat window it counts as a first time.
 	f.want(7, "none", "soft")

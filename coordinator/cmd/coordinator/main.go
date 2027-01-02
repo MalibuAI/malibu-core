@@ -1938,15 +1938,20 @@ func runCoordinator() (exitCode int) {
 	// Gateway /internal/* routes: see internal_listener.go and
 	// docs/runbooks/coordinator-internal-listener.md.
 	logGatewayInternalRouting(logger, cfg)
+	httpBaseCtx, cancelHTTPRequests := context.WithCancel(context.Background())
+	defer cancelHTTPRequests()
 	var internalHTTP *http.Server
 	internalAddr := ""
 	if cfg.Listen.InternalPort > 0 {
 		internalAddr = listenAddress(strings.TrimSpace(cfg.Listen.InternalBindAddress), cfg.Listen.InternalPort)
 		internalHTTP = newHTTPServer(internalAddr, newGatewayInternalHandler(buyerHandler, gwInternalMetrics.requests))
+		setServerBaseContext(internalHTTP, httpBaseCtx)
 	}
 	providerPublic, buyerPublic := publicListenerHandlers(cfg.Listen, providerMux, buyerHandler, gwInternalMetrics.requests)
 	providerHTTP := newHTTPServer(providerAddr, providerPublic)
 	buyerHTTP := newHTTPServer(buyerAddr, buyerPublic)
+	setServerBaseContext(providerHTTP, httpBaseCtx)
+	setServerBaseContext(buyerHTTP, httpBaseCtx)
 	errs := make(chan error, 3)
 
 	startRouteSnapshotJournalMirror(shutdownCtx, billingStore, moneySQLiteActivity, logger)
@@ -2193,21 +2198,58 @@ func runCoordinator() (exitCode int) {
 				stopCancel()
 			}
 			wsServer.DrainAll("coordinator shutdown")
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
-			if err := shutdownHTTPServer(ctx, buyerHTTP, "buyer", logger); err != nil {
-				exitCode = 1
-			}
-			if internalHTTP != nil {
-				if err := shutdownHTTPServer(ctx, internalHTTP, "internal", logger); err != nil {
-					exitCode = 1
+			httpCtx, httpCancel := context.WithTimeout(context.Background(), timeout)
+			defer httpCancel()
+			// Drain all HTTP listeners concurrently so one slow listener never
+			// starves the others. After a short grace window (protecting quick
+			// in-flight billing writes), cancel the shared HTTP BaseContext so
+			// long-lived streaming handlers cancel upstream relays, settle, and
+			// return cleanly before the hard deadline.
+			httpGrace := httpDrainGrace(timeout)
+			var httpDrained atomic.Bool
+			cancelTimer := time.AfterFunc(httpGrace, func() {
+				if httpDrained.Load() {
+					return
 				}
+				logger.Info().Dur("grace", httpGrace).Msg("http drain grace elapsed; cancelling remaining in-flight request contexts")
+				cancelHTTPRequests()
+			})
+			var httpWG sync.WaitGroup
+			var httpFailed atomic.Bool
+			httpWG.Add(1)
+			go func() {
+				defer httpWG.Done()
+				if err := shutdownHTTPServer(httpCtx, buyerHTTP, "buyer", logger); err != nil {
+					httpFailed.Store(true)
+				}
+			}()
+			if internalHTTP != nil {
+				httpWG.Add(1)
+				go func() {
+					defer httpWG.Done()
+					if err := shutdownHTTPServer(httpCtx, internalHTTP, "internal", logger); err != nil {
+						httpFailed.Store(true)
+					}
+				}()
 			}
-			if err := shutdownHTTPServer(ctx, providerHTTP, "provider", logger); err != nil {
+			httpWG.Add(1)
+			go func() {
+				defer httpWG.Done()
+				if err := shutdownHTTPServer(httpCtx, providerHTTP, "provider", logger); err != nil {
+					httpFailed.Store(true)
+				}
+			}()
+			httpWG.Wait()
+			httpDrained.Store(true)
+			cancelTimer.Stop()
+			cancelHTTPRequests()
+			if httpFailed.Load() {
 				exitCode = 1
 			}
 			if drainPacedRefusals != nil {
-				drainPacedRefusals(ctx)
+				pacedCtx, pacedCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				drainPacedRefusals(pacedCtx)
+				pacedCancel()
 			}
 			wsServer.CloseAllProviderSessions("coordinator shutdown")
 			wsServer.WaitProviderConnections(2 * time.Second)
@@ -2222,20 +2264,18 @@ func runCoordinator() (exitCode int) {
 			// 2026-06-11 code-audit caught this). The sender's emitter
 			// has its own shutdownCtx guard so late sends drop silently
 			// with a WARN.
-			select {
-			case <-swapDrained:
-			case <-ctx.Done():
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), postHTTPShutdownTimeout)
+			defer cleanupCancel()
+			if !waitChanOrContext(swapDrained, cleanupCtx) {
 				logger.Warn().Msg("swap audit drain timed out at shutdown")
 			}
-			select {
-			case <-receiptRotationDrained:
-			case <-ctx.Done():
+			if !waitChanOrContext(receiptRotationDrained, cleanupCtx) {
 				logger.Warn().Msg("receipt rotation audit drain timed out at shutdown")
 			}
 			outboxFlushCtx, outboxFlushCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			flushSettlementReceiptAuditOutbox(outboxFlushCtx)
 			outboxFlushCancel()
-			if !reloads.wait(ctx) {
+			if !reloads.wait(cleanupCtx) {
 				logger.Warn().Str("event", "coordinator_shutdown_reload_abandoned").Msg("a SIGHUP reload was still running at the shutdown deadline; exiting without it (SQLite rolls back its uncommitted transaction)")
 			}
 			logger.Info().Msg("coordinator shutdown complete")

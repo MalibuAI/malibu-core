@@ -856,3 +856,182 @@ func TestMediaBillingCryptoOnlyHeadroomPreservedUnderConcurrentNonCryptoSettle(t
 		t.Fatalf("low balance on historical stripe account = %v, want ErrMediaInsufficientPrepaid", err)
 	}
 }
+
+func TestMediaBillingResellerIsolation(t *testing.T) {
+	store := openMediaTestStore(t)
+	ctx := context.Background()
+	now := mediaTestNow
+	day := now.Format("2006-01-02")
+
+	// Non-crypto_only model ("img-model", 40 credits/image) MUST still enforce
+	// full crypto-only USDC + key-attribution reseller isolation.
+	promoReseller := "acct-reseller-media-promo"
+	if _, err := store.UpsertResellerAccount(ctx, ResellerAccountInput{AccountID: promoReseller, Note: "promo media test"}, now); err != nil {
+		t.Fatalf("UpsertResellerAccount promo: %v", err)
+	}
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := grantPromoCreditsTx(ctx, conn, promoReseller, "admin_grant", 5_000, "rm-promo-1", "{}", now)
+		return err
+	}); err != nil {
+		t.Fatalf("grant promo: %v", err)
+	}
+	seedAllowanceGrant(t, store, promoReseller, day, 5_000)
+
+	// Unattributed call (empty KeyID) fails closed with ErrChildKeyForbidden.
+	if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: promoReseller, RequestID: "rm-unattrib", Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingAuto, KeyID: "", Now: now,
+	}); !errors.Is(err, ErrChildKeyForbidden) {
+		t.Fatalf("unattributed reseller media hold = %v, want ErrChildKeyForbidden", err)
+	}
+
+	// Attributed reseller call with ONLY promo + stake allowance (zero crypto USDC)
+	// must be rejected (fails on pre-fix path where non-crypto_only spent promo/allowance).
+	for _, funding := range []string{RoutedFundingAuto, RoutedFundingPrepaid, RoutedFundingAllowance} {
+		if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+			AccountID: promoReseller, RequestID: "rm-promo-" + funding, Model: "img-model", Kind: "image",
+			Size: "1024x1024", Quality: "standard", Units: 1, Funding: funding, KeyID: "key_child_rm1", Now: now,
+		}); !errors.Is(err, ErrMediaCryptoFundingRequired) {
+			t.Fatalf("promo-only reseller (%s) = %v, want ErrMediaCryptoFundingRequired", funding, err)
+		}
+	}
+
+	// Confirm no media hold or promo hold was persisted.
+	var holdCount, promoHoldCount int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM media_holds WHERE account_id = ?`, promoReseller).Scan(&holdCount); err != nil || holdCount != 0 {
+		t.Fatalf("expected 0 media_holds for rejected reseller, got %d (err=%v)", holdCount, err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM promo_credit_holds WHERE account_id = ?`, promoReseller).Scan(&promoHoldCount); err != nil || promoHoldCount != 0 {
+		t.Fatalf("expected 0 promo_credit_holds for rejected reseller, got %d (err=%v)", promoHoldCount, err)
+	}
+
+	// Orphan account with an is_reseller_child=1 key (no reseller_accounts row) fails closed.
+	orphanAcct := "acct-orphan-media-child"
+	orphanBudget := int64(5_000)
+	if _, _, err := store.UpdateKeyBudget(ctx, orphanAcct, "key_orphan_m1", KeyBudgetUpdate{
+		SetBudgetCredits:   true,
+		BudgetCredits:      &orphanBudget,
+		SetIsResellerChild: true,
+		IsResellerChild:    true,
+	}, nil, now); err != nil {
+		t.Fatalf("seed orphan child key: %v", err)
+	}
+	seedPrepaidAccount(t, store, orphanAcct, 5_000)
+	if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: orphanAcct, RequestID: "rm-orphan-unattrib", Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingAuto, KeyID: "", Now: now,
+	}); !errors.Is(err, ErrChildKeyForbidden) {
+		t.Fatalf("orphan unattributed media hold = %v, want ErrChildKeyForbidden", err)
+	}
+	if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: orphanAcct, RequestID: "rm-orphan-keyed", Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingAuto, KeyID: "key_orphan_m1", Now: now,
+	}); !errors.Is(err, ErrResellerNotApproved) {
+		t.Fatalf("orphan keyed media hold = %v, want ErrResellerNotApproved", err)
+	}
+
+	// Active reseller with crypto USDC + Stripe + promo credits:
+	// succeeds ONLY against crypto USDC, sets crypto_only=1, leaves promo untouched,
+	// and refuses to overflow into Stripe credits.
+	mixedReseller := "acct-reseller-media-mixed"
+	if _, err := store.UpsertResellerAccount(ctx, ResellerAccountInput{AccountID: mixedReseller, Note: "mixed media test"}, now); err != nil {
+		t.Fatalf("UpsertResellerAccount mixed: %v", err)
+	}
+	seedPrepaidAccount(t, store, mixedReseller, 50) // 50 credits of crypto deposit
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET paid_credits = paid_credits + 5000 WHERE account_id = ?`, mixedReseller); err != nil {
+		t.Fatalf("seed non-crypto balance: %v", err)
+	}
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := grantPromoCreditsTx(ctx, conn, mixedReseller, "admin_grant", 500, "rm-mixed-promo", "{}", now)
+		return err
+	}); err != nil {
+		t.Fatalf("grant mixed promo: %v", err)
+	}
+	childBudget := int64(5_000)
+	if _, _, err := store.UpdateKeyBudget(ctx, mixedReseller, "key_child_rm_ok", KeyBudgetUpdate{
+		SetBudgetCredits:   true,
+		BudgetCredits:      &childBudget,
+		SetIsResellerChild: true,
+		IsResellerChild:    true,
+	}, nil, now); err != nil {
+		t.Fatalf("seed child key: %v", err)
+	}
+
+	// Explicit allowance must fail closed.
+	if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: mixedReseller, RequestID: "rm-mixed-allow", Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingAllowance, KeyID: "key_child_rm_ok", Now: now,
+	}); !errors.Is(err, ErrMediaCryptoFundingRequired) {
+		t.Fatalf("mixed reseller explicit allowance = %v, want ErrMediaCryptoFundingRequired", err)
+	}
+
+	// First 40-credit hold succeeds from 50 crypto headroom with crypto_only=1 and no promo hold.
+	h, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: mixedReseller, RequestID: "rm-mixed-ok", Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingAuto, KeyID: "key_child_rm_ok", Now: now,
+	})
+	if err != nil {
+		t.Fatalf("mixed reseller crypto hold failed: %v", err)
+	}
+	if !h.CryptoOnly || h.Funding != RoutedFundingPrepaid || h.KeyID != "key_child_rm_ok" {
+		t.Fatalf("unexpected reseller media hold invariants: %+v", h)
+	}
+	var dbCryptoOnly int
+	if err := store.db.QueryRowContext(ctx, `SELECT crypto_only FROM media_holds WHERE hold_id = ?`, h.HoldID).Scan(&dbCryptoOnly); err != nil || dbCryptoOnly != 1 {
+		t.Fatalf("persisted media_holds.crypto_only = %d (err=%v), want 1", dbCryptoOnly, err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM promo_credit_holds WHERE account_id = ?`, mixedReseller).Scan(&promoHoldCount); err != nil || promoHoldCount != 0 {
+		t.Fatalf("expected 0 promo_credit_holds for active reseller hold, got %d (err=%v)", promoHoldCount, err)
+	}
+
+	// Second 40-credit hold must be refused (only 10 crypto headroom left, even with 5000 non-crypto + 500 promo).
+	if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: mixedReseller, RequestID: "rm-mixed-overflow", Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingAuto, KeyID: "key_child_rm_ok", Now: now,
+	}); !errors.Is(err, ErrMediaCryptoFundingRequired) {
+		t.Fatalf("reseller overflow into non-crypto/promo = %v, want ErrMediaCryptoFundingRequired", err)
+	}
+
+	// Settle succeeded: promo untouched, crypto headroom drops from 50 to 10.
+	mc, err := store.CloseMediaHold(ctx, MediaCloseInput{HoldID: h.HoldID, Outcome: MediaOutcomeSucceeded, DeliveredUnits: 1, Now: now})
+	if err != nil || mc.GrossCredits != 40 {
+		t.Fatalf("CloseMediaHold reseller = %+v, %v", mc, err)
+	}
+	var headroom int64
+	if err := store.db.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, mixedReseller).Scan(&headroom); err != nil || headroom != 10 {
+		t.Fatalf("crypto headroom after settle = %d (err=%v), want 10", headroom, err)
+	}
+	if b := mustBalance(t, store, mixedReseller); b.PromoAvailable() != 500 || b.PromoSpent != 0 {
+		t.Fatalf("promo balance touched by reseller media settle: %+v", b)
+	}
+	var keySpent int64
+	if err := store.db.QueryRowContext(ctx, `SELECT spent_credits FROM prepaid_key_budgets WHERE account_id = ? AND key_id = ?`, mixedReseller, "key_child_rm_ok").Scan(&keySpent); err != nil || keySpent != 40 {
+		t.Fatalf("child key spent_credits after media settle = %d (err=%v), want 40", keySpent, err)
+	}
+
+	// Suspended reseller is rejected with ErrResellerNotApproved even with remaining crypto headroom.
+	if _, err := store.SetResellerAccountStatus(ctx, mixedReseller, ResellerStatusSuspended, "audit suspend", now); err != nil {
+		t.Fatalf("suspend reseller: %v", err)
+	}
+	if _, err := store.BeginPrepaidPayment(ctx, PrepaidPayment{
+		Payer: "0xrm2", Nonce: "0xnonce-rm-2", AccountID: mixedReseller, PayTo: "0xto",
+		AmountCredits: 100, FromBlock: 1, ValidBefore: now.Add(time.Hour).Unix(),
+	}, now); err != nil {
+		t.Fatalf("BeginPrepaidPayment suspended: %v", err)
+	}
+	if err := store.CreditPrepaidPayment(ctx, "0xrm2", "0xnonce-rm-2", "0xtxrm2", now); err != nil {
+		t.Fatalf("CreditPrepaidPayment suspended: %v", err)
+	}
+	if _, err := store.AdmitMediaHold(ctx, MediaHoldAdmission{
+		AccountID: mixedReseller, RequestID: "rm-mixed-suspended", Model: "img-model", Kind: "image",
+		Size: "1024x1024", Quality: "standard", Units: 1, Funding: RoutedFundingAuto, KeyID: "key_child_rm_ok", Now: now,
+	}); !errors.Is(err, ErrResellerNotApproved) {
+		t.Fatalf("suspended reseller media hold = %v, want ErrResellerNotApproved", err)
+	}
+
+	// Compat floor raised to at least billingCompatContractCryptoOnlyMedia.
+	var floor int64
+	if err := store.db.QueryRowContext(ctx, `SELECT contract FROM billing_compat_floor WHERE id = 1`).Scan(&floor); err != nil || floor < billingCompatContractCryptoOnlyMedia {
+		t.Fatalf("compat floor after reseller media hold = %d (err=%v), want >= %d", floor, err, billingCompatContractCryptoOnlyMedia)
+	}
+}

@@ -130,6 +130,10 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient prepaid balance")
 		case errors.Is(err, billing.ErrMediaCryptoFundingRequired):
 			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "crypto_funding_required", "This model requires a crypto-funded prepaid balance; card-funded and promo credits cannot be used")
+		case errors.Is(err, billing.ErrChildKeyForbidden):
+			writeError(w, http.StatusForbidden, "permission_error", "child_key_forbidden", "This operation is not allowed for reseller child keys")
+		case errors.Is(err, billing.ErrResellerNotApproved):
+			writeError(w, http.StatusForbidden, "permission_error", "reseller_suspended", "This reseller account is not active")
 		case errors.Is(err, billing.ErrKeyModelNotAllowed):
 			writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", billing.KeyModelNotAllowedMessage)
 		case errors.Is(err, billing.ErrKeyBudgetExceeded):

@@ -830,3 +830,35 @@ func TestPartnerRetiredCodeAttributesOncePerSubscription(t *testing.T) {
 		t.Fatal("first touch through the retired code did not win")
 	}
 }
+
+func TestPartnerCreateRejectsClosedAccount(t *testing.T) {
+	s, ctx, now := pSetup(t)
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	for _, tc := range []struct {
+		name, acct, code, erasedAt string
+	}{
+		{"erased", "acct_closed_p", "closedco", stamp},
+		{"pending_erasure", "acct_pending_p", "pendingco", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := s.db.ExecContext(ctx, `INSERT INTO account_closures (account_id, closed_at_utc, erased_at_utc) VALUES (?, ?, ?)`, tc.acct, stamp, tc.erasedAt); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.CreatePartner(ctx, Partner{
+				Code:                tc.code,
+				AccountID:           tc.acct,
+				UnlimitedShareBps:   2000,
+				AttributionTermDays: 365,
+				Enabled:             true,
+			}, now); !errors.Is(err, ErrPartnerAccountClosed) {
+				t.Fatalf("CreatePartner on %s account = %v, want ErrPartnerAccountClosed", tc.name, err)
+			}
+			if got := uQ(t, s, `SELECT COUNT(*) FROM partners WHERE account_id='`+tc.acct+`' OR code='`+tc.code+`'`); got != 0 {
+				t.Fatalf("expected 0 partners rows for %s account, got %d", tc.name, got)
+			}
+			if got := uQ(t, s, `SELECT COUNT(*) FROM affiliate_profiles WHERE account_id='`+tc.acct+`' OR code='`+tc.code+`'`); got != 0 {
+				t.Fatalf("expected 0 affiliate_profiles rows for %s account, got %d", tc.name, got)
+			}
+		})
+	}
+}

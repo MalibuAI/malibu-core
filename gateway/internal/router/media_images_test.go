@@ -943,6 +943,25 @@ func TestImageRestrictedModelAndSafetyAndCryptoOnly(t *testing.T) {
 		t.Fatalf("partner allowed generation = %d %s", okRec.Code, okRec.Body.String())
 	}
 
+	// Coordinator reseller isolation refusals map cleanly to HTTP 403 and are final in the journal.
+	for _, code := range []string{"child_key_forbidden", "reseller_suspended"} {
+		if !mediaAdmitRefusalIsFinal(code) {
+			t.Fatalf("mediaAdmitRefusalIsFinal(%q) = false, want true", code)
+		}
+		rig.admitFn = func(a mediaBillingAdmitRequest, attempt int) (int, any) {
+			return http.StatusForbidden, map[string]any{"error": map[string]string{"code": code, "message": code}}
+		}
+		rReq := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"partner/uncensored-img","prompt":"reseller check"}`))
+		rReq.Header.Set("Content-Type", "application/json")
+		rReq.Header.Set("Authorization", "Bearer "+partnerKey)
+		rRec := httptest.NewRecorder()
+		rig.h.ServeHTTP(rRec, rReq)
+		if rRec.Code != http.StatusForbidden {
+			t.Fatalf("%s status = %d (%s), want 403", code, rRec.Code, rRec.Body.String())
+		}
+		assertErrorCode(t, rRec.Body.String(), code)
+	}
+
 	// Coordinator crypto_funding_required maps cleanly to HTTP 402 crypto_funding_required.
 	rig.admitFn = func(a mediaBillingAdmitRequest, attempt int) (int, any) {
 		return http.StatusPaymentRequired, map[string]any{"error": map[string]string{"code": "crypto_funding_required", "message": "crypto required"}}

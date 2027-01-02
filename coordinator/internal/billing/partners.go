@@ -80,6 +80,7 @@ const (
 
 var (
 	ErrPartnerInvalid       = errors.New("partner: invalid input")
+	ErrPartnerAccountClosed = errors.New("partner: account is closed")
 	ErrPartnerNotFound      = errors.New("partner: not found")
 	ErrPartnerExists        = errors.New("partner: code or account already has a partner record")
 	ErrPartnerCodeTaken     = errors.New("partner: code is held by another account")
@@ -180,6 +181,11 @@ func createPartnerTx(ctx context.Context, conn *sql.Conn, in Partner, now time.T
 	in.AccountID, in.Notes = strings.TrimSpace(in.AccountID), strings.TrimSpace(in.Notes)
 	if err != nil || !unlimitedAccountIDPattern.MatchString(in.AccountID) || !validPartnerTerms(in.UnlimitedShareBps, in.AttributionTermDays, in.Notes) {
 		return Partner{}, ErrPartnerInvalid
+	}
+	if closed, err := accountClosedQ(ctx, conn, in.AccountID); err != nil {
+		return Partner{}, err
+	} else if closed {
+		return Partner{}, ErrPartnerAccountClosed
 	}
 	stamp := utcNow(now).Format(time.RFC3339Nano)
 	if dup, err := hasRow(ctx, conn, "partner dup", `SELECT EXISTS(SELECT 1 FROM partners WHERE code=?1 OR account_id=?2)`, code, in.AccountID); err != nil {

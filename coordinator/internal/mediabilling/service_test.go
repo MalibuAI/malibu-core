@@ -178,4 +178,27 @@ func TestMediaBillingServiceAdmitCloseList(t *testing.T) {
 	if rec.Code != http.StatusPaymentRequired || errCode(body) != "crypto_funding_required" {
 		t.Fatalf("crypto_only admit = %d %v, want 402 crypto_funding_required", rec.Code, body)
 	}
+
+	// Reseller isolation errors map to 403 child_key_forbidden / reseller_suspended.
+	billingStore := svc.store.(*billing.Store)
+	now := svc.now()
+	if _, err := billingStore.UpsertResellerAccount(context.Background(), billing.ResellerAccountInput{
+		AccountID: "acct-reseller-svc", Status: billing.ResellerStatusSuspended, Note: "svc test",
+	}, now); err != nil {
+		t.Fatalf("UpsertResellerAccount: %v", err)
+	}
+	rec, body = do(t, svc, http.MethodPost, Prefix+"admit", testToken, map[string]any{
+		"account_id": "acct-reseller-svc", "request_id": "img-reseller-unattrib", "model": "img-model",
+		"kind": "image", "size": "1024x1024", "quality": "standard", "units": 1,
+	})
+	if rec.Code != http.StatusForbidden || errCode(body) != "child_key_forbidden" {
+		t.Fatalf("unattributed reseller admit = %d %v, want 403 child_key_forbidden", rec.Code, body)
+	}
+	rec, body = do(t, svc, http.MethodPost, Prefix+"admit", testToken, map[string]any{
+		"account_id": "acct-reseller-svc", "request_id": "img-reseller-suspended", "model": "img-model",
+		"kind": "image", "size": "1024x1024", "quality": "standard", "units": 1, "key_id": "key_reseller_1",
+	})
+	if rec.Code != http.StatusForbidden || errCode(body) != "reseller_suspended" {
+		t.Fatalf("suspended reseller admit = %d %v, want 403 reseller_suspended", rec.Code, body)
+	}
 }

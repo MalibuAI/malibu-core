@@ -156,6 +156,8 @@ func (h *PartnersAdminHandler) fail(w http.ResponseWriter, err error, op string)
 	case errors.Is(err, billing.ErrPartnerInvalid):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_partner",
 			"Invalid partner input: code 3-32 of [a-z0-9_-] (not a generated mb<hex> code), share 0-5000 bps, term 1-1095 days, notes up to 500 chars, month YYYY-MM, reference 1-128 safe chars")
+	case errors.Is(err, billing.ErrPartnerAccountClosed):
+		writeError(w, http.StatusConflict, "invalid_request_error", "account_closed", "That account is closed")
 	case errors.Is(err, billing.ErrPartnerApplicationInvalid):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_application",
 			"Invalid application input: decided_by 1-64 of [A-Za-z0-9 _.@-], note up to 500 chars, status accepted|in_review|approved|rejected, before a positive id")

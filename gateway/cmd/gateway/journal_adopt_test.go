@@ -254,10 +254,50 @@ func TestJournalAdoptPendingMirrorOfAnotherMainDatabaseBlocks(t *testing.T) {
 		if err != nil || len(res.Unsealed) != len(h.p.keys) {
 			t.Fatalf("start %d: mirror unsealed %d err %v, want all %d effects untouched", restart, len(res.Unsealed), err, len(h.p.keys))
 		}
+		lock, err := instance.TryLock(h.mirror)
+		if err != nil {
+			t.Fatalf("start %d: mirror lock kept after the block: %v", restart, err)
+		}
+		_ = lock.Unlock()
 		if _, err := a.trigger(context.Background(), true); !isAdoptRefusal(err, "journal_mirror_not_adoptable") {
 			t.Fatalf("start %d: forced trigger: %v", restart, err)
 		}
 		a.close()
+	}
+}
+
+// An unreadable main database identity adopts nothing and blocks nothing:
+// the adoption stays pending and goes on once the identity reads again.
+// A promoted database keeps its id through the primary's StartGeneration.
+func TestJournalAdoptUnreadableMainIdentityRetries(t *testing.T) {
+	h := newAdoptHarness(t)
+	h.p.srv.Close()
+	h.promoteWith(t, `{"dry_run":false,"sync_final":false}`)
+	if _, renewed, err := replica.StartGeneration(context.Background(), h.db); err != nil || renewed {
+		t.Fatalf("setup: the promoted identity was renewed=%v err=%v", renewed, err)
+	}
+	a, calls := h.primary(t)
+	realID := a.mainID
+	a.mainID = func() (string, error) { return "", errors.New("identity unreadable") }
+	a.startup(context.Background())
+	if st := a.status(); st.State != router.JournalAdoptionPending || st.LastError != "adoption_pass_failed" {
+		t.Fatalf("status %+v, want pending with last_error", st)
+	}
+	if n := usageRows(t, h.db); n != 0 || *calls != 0 {
+		t.Fatalf("usage rows %d, coordinator calls %d with the identity unreadable", n, *calls)
+	}
+	if pending, blocked := markerFiles(h.mirror); !pending || blocked {
+		t.Fatalf("markers pending=%v blocked=%v, want adopt.pending kept", pending, blocked)
+	}
+	lock, err := instance.TryLock(h.mirror)
+	if err != nil {
+		t.Fatalf("mirror lock kept after the failed pass: %v", err)
+	}
+	_ = lock.Unlock()
+	a.mainID = realID
+	a.startup(context.Background())
+	if n := usageRows(t, h.db); a.status().State != router.JournalAdoptionDone || n != int64(len(h.p.keys)) || *calls != 0 {
+		t.Fatalf("state %s rows %d calls %d, want done with one row per effect", a.status().State, n, *calls)
 	}
 }
 

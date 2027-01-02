@@ -124,12 +124,12 @@ func readJournalMirrorStatus(dir string, held bool) (JournalMirrorStatus, error)
 		if err != nil || !fi.Mode().IsRegular() || fi.Size() > 64<<10 {
 			return s, nil
 		}
-		raw, err := os.ReadFile(path)
 		var marker struct {
+			Version        int    `json:"v"`
 			Reason         string `json:"reason"`
 			SourceDatabase string `json:"source_database"`
 		}
-		if err == nil && json.Unmarshal(raw, &marker) == nil {
+		if readJSONNoChmod(path, 64<<10, &marker) && marker.Version == 1 {
 			s.Reason, s.SourceDatabase = marker.Reason, marker.SourceDatabase
 		}
 		break
@@ -137,12 +137,25 @@ func readJournalMirrorStatus(dir string, held bool) (JournalMirrorStatus, error)
 	if held && s.Adoption == MirrorAdoptionNone {
 		s.Adoption, s.Reason = MirrorAdoptionBlocked, "held_while_standby"
 	}
-	if s.SourceDatabase == "" {
-		if src, ok, err := replica.ReadJournalMirrorSource(dir); err == nil && ok {
-			s.SourceDatabase = src.DatabaseID
-		}
+	var src struct {
+		DatabaseID string `json:"database_id"`
+	}
+	if s.SourceDatabase == "" && readJSONNoChmod(filepath.Join(dir, replica.JournalMirrorSourceFile), 1<<20, &src) {
+		s.SourceDatabase = src.DatabaseID
 	}
 	return s, nil
+}
+
+// readJSONNoChmod decodes a regular file of at most limit bytes. Unlike the
+// replica readers it never tightens the file's mode: the check writes
+// nothing.
+func readJSONNoChmod(path string, limit int64, v any) bool {
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > limit {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	return err == nil && json.Unmarshal(raw, v) == nil
 }
 
 // PrintJournalMirrorStatus writes one line for a mirror; an absent held

@@ -83,6 +83,17 @@ func TestJournalStatusMode(t *testing.T) {
 		{"unreadable blocked mirror", func(t *testing.T, dir string) {
 			writeMirrorFile(t, standbyMirror(t, dir), replica.JournalAdoptBlockedFile, `{`)
 		}, exitJournalPending, "adoption=blocked reason=marker_unreadable"},
+		{"both markers", func(t *testing.T, dir string) {
+			mirror := standbyMirror(t, dir)
+			writeMirrorFile(t, mirror, replica.JournalAdoptPendingFile, `{"v":1,"source_database":"0123456789ab"}`)
+			writeMirrorFile(t, mirror, replica.JournalAdoptBlockedFile, `{"v":1,"reason":"stale_marker","source_database":"0123456789ab"}`)
+		}, exitJournalPending, "settlement-journal-replica: adoption=blocked reason=stale_marker"},
+		{"unknown marker version", func(t *testing.T, dir string) {
+			writeMirrorFile(t, standbyMirror(t, dir), replica.JournalAdoptPendingFile, `{"v":2,"reason":"x"}`)
+		}, exitJournalPending, "adoption=pending reason=marker_unreadable"},
+		{"mirror path is a file", func(t *testing.T, dir string) {
+			writeMirrorFile(t, filepath.Dir(dir), replica.JournalMirrorDirName, "x")
+		}, exitFailed, "absent unsealed=0"},
 		{"held blocked mirror", func(t *testing.T, dir string) {
 			held := replica.JournalMirrorHeldDir(standbyMirror(t, dir))
 			writeMirrorFile(t, held, replica.JournalAdoptBlockedFile, `{"v":1,"reason":"peer_answered","source_database":"0123456789ab"}`)
@@ -125,6 +136,10 @@ func standbyMirror(t *testing.T, dir string) string {
 	mirror := filepath.Join(filepath.Dir(dir), replica.JournalMirrorDirName)
 	openTestJournal(t, mirror).WriteEffect(journal.Record{AccountID: "a", RequestID: "r1"})
 	writeMirrorFile(t, mirror, replica.JournalMirrorSourceFile, `{"v":1,"database_id":"0123456789ab","generation":1,"last_generation":1}`)
+	// Looser than the follower's 0600: the check must not tighten it.
+	if err := os.Chmod(filepath.Join(mirror, replica.JournalMirrorSourceFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	return mirror
 }
 

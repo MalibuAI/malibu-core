@@ -57,8 +57,15 @@ instance lock files.
 
    All three must exit 0 (an absent directory prints `absent` and counts as
    clean). A journal mirror awaiting adoption (`adoption=pending` or
-   `blocked`, or a held mirror) also exits 3: adopt or discard it first. The check never takes an instance lock and never writes, so it is
-   safe next to a running gateway. Unsealed or quarantined effects are money
+   `blocked`, or a held mirror) also exits 3. Let a pending adoption
+   finish, or adopt a blocked mirror; a discarded mirror's effects must be
+   settled by hand before the export. The mirror is looked up beside
+   `<dir>`, which matches the default layout (journal directories and
+   `settlement-journal-replica` beside the database); with a custom
+   `settlement.journal_dir`, also run it on
+   `<database-dir>/settlement-journal` so the mirror beside the database
+   is read. The check never takes an instance lock and never writes, so it
+   is safe next to a running gateway. Unsealed or quarantined effects are money
    that has not reached `gateway.db`; an unreadable line or a torn tail (a
    crash mid-append whose recovery has not run) may hide one.
 

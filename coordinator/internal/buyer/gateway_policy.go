@@ -1039,6 +1039,9 @@ func validateGatewayPolicyVideoRelayRoutes(routes []GatewayPolicyVideoRelayRoute
 		if r.EndReference && !r.InputReference {
 			return fmt.Errorf("video_relay_routes[%d].end_reference requires input_reference: true", i)
 		}
+		if r.VideoInput && (r.InputReference || r.EndReference) {
+			return fmt.Errorf("video_relay_routes[%d].video_input cannot be combined with input_reference or end_reference", i)
+		}
 		if r.VideoInput && len(r.Seconds) > 0 {
 			// The gateway bills a clip's measured length, so every whole
 			// second between the shortest and longest must be sold.

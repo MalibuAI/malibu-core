@@ -118,6 +118,18 @@ type inputRefStore struct {
 	reserved     int64            // bytes reserved or held, all accounts
 	perAcct      map[string]int   // frames reserved or held, per account
 	perAcctBytes map[string]int64 // bytes reserved or held, per account
+	// cooldown bars an account from reserving until the given time.
+	cooldown map[string]time.Time
+}
+
+// coolDown bars accountID from reserving until until.
+func (st *inputRefStore) coolDown(accountID string, until time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.cooldown == nil {
+		st.cooldown = map[string]time.Time{}
+	}
+	st.cooldown[accountID] = until
 }
 
 // inputRefHandle is a reservation, and after store a held frame. Its
@@ -169,6 +181,9 @@ func (st *inputRefStore) reserveWith(accountID string, budget int64, now time.Ti
 		st.byKey = map[[32]byte]*inputRef{}
 		st.perAcct = map[string]int{}
 		st.perAcctBytes = map[string]int64{}
+	}
+	if until, ok := st.cooldown[accountID]; ok && now.Before(until) {
+		return nil
 	}
 	want := lim.reserve
 	if st.perAcct[accountID] >= lim.perAcctItems || st.perAcctBytes[accountID]+want > lim.perAcctBytes || st.reserved+want > budget {
@@ -251,6 +266,11 @@ func (st *inputRefStore) sweepLocked(now time.Time) {
 	for k, ref := range st.byKey {
 		if !now.Before(ref.expiresAt) {
 			st.dropLocked(k, ref)
+		}
+	}
+	for acct, until := range st.cooldown {
+		if !now.Before(until) {
+			delete(st.cooldown, acct)
 		}
 	}
 }
@@ -339,6 +359,15 @@ func logSafePath(p string) string {
 
 // handleVideoInputReference serves GET/HEAD /v1/videos/input-reference/{token}
 // to the video upstream. Every miss answers the same 404.
+// inputRefServeTimeout is the write deadline for serving a frame, or a
+// clip of size bytes.
+func inputRefServeTimeout(size int64, isClip bool) time.Duration {
+	if !isClip {
+		return inputRefWriteTimeout
+	}
+	return inputRefWriteTimeout + time.Duration(size/inputClipServeRate+1)*time.Second
+}
+
 func (s *Server) handleVideoInputReference(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
@@ -350,10 +379,11 @@ func (s *Server) handleVideoInputReference(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	token := strings.TrimPrefix(r.URL.Path, inputRefPathPrefix)
 	var (
-		data [][]byte
-		size int64
-		ct   string
-		ok   bool
+		data   [][]byte
+		size   int64
+		ct     string
+		ok     bool
+		isClip bool
 	)
 	if inputRefTokenRE.MatchString(token) && r.URL.RawQuery == "" {
 		// Frames and input clips share the route (the relay allowlists
@@ -362,11 +392,13 @@ func (s *Server) handleVideoInputReference(w http.ResponseWriter, r *http.Reques
 		data, size, ct, ok = s.inputRefs.fetch(token, now)
 		if !ok {
 			data, size, ct, ok = s.inputClips.fetch(token, now)
+			isClip = ok
 		}
 	}
 	// A dropped frame's budget is free again at once, so a slow reader
-	// must not keep its chunks alive for long.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(inputRefWriteTimeout))
+	// must not keep its chunks alive for long. A clip (up to 50 MiB) also
+	// gets time for its size.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(inputRefServeTimeout(size, isClip)))
 	if !ok {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 		return

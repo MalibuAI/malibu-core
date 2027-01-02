@@ -40,8 +40,6 @@ const (
 	// videoCreateDrainTimeout bounds reading what is left of a parsed
 	// create body after the handler is done with it.
 	videoCreateDrainTimeout = 5 * time.Second
-	// videoUpstreamCreateTimeout bounds the upstream create call.
-	videoUpstreamCreateTimeout = 30 * time.Second
 	// videoCreateGrace is how long a row may lack an upstream id before
 	// it is treated as a create that never answered (it is longer than
 	// the create call, so the creating request has finished by then).
@@ -96,13 +94,22 @@ const (
 )
 
 var (
-	videoUpstreamTransport = cloneTransportWithHeaderTimeout(videoUpstreamCreateTimeout)
-	videoUpstreamIDRE      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	videoJobIDRE           = regexp.MustCompile(`^video_[0-9a-f]{32}$`)
-	videoRangeRE           = regexp.MustCompile(`^bytes=[0-9]*-[0-9]*$`)
-	videoContentRangeRE    = regexp.MustCompile(`^bytes [0-9]+-[0-9]+/([0-9]+|\*)$`)
-	videoContentTypes      = map[string]bool{"video/mp4": true, "image/webp": true, "image/jpeg": true, "image/png": true}
-	videoVariants          = map[string]bool{"": true, "video": true, "thumbnail": true, "spritesheet": true}
+	// videoUpstreamCreateTimeout bounds the upstream create call.
+	videoUpstreamCreateTimeout = 30 * time.Second
+	// videoClipCreateTimeout bounds a create that carries an input clip:
+	// the upstream quotes the real clip (up to 15 s) and then submits it
+	// (up to 30 s), each fetching the clip. It stays under
+	// videoCreateGrace.
+	videoClipCreateTimeout = 75 * time.Second
+
+	videoUpstreamTransport     = cloneTransportWithHeaderTimeout(videoUpstreamCreateTimeout)
+	videoClipUpstreamTransport = cloneTransportWithHeaderTimeout(videoClipCreateTimeout)
+	videoUpstreamIDRE          = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	videoJobIDRE               = regexp.MustCompile(`^video_[0-9a-f]{32}$`)
+	videoRangeRE               = regexp.MustCompile(`^bytes=[0-9]*-[0-9]*$`)
+	videoContentRangeRE        = regexp.MustCompile(`^bytes [0-9]+-[0-9]+/([0-9]+|\*)$`)
+	videoContentTypes          = map[string]bool{"video/mp4": true, "image/webp": true, "image/jpeg": true, "image/png": true}
+	videoVariants              = map[string]bool{"": true, "video": true, "thumbnail": true, "spritesheet": true}
 )
 
 // videoJobStore is the gateway.db surface for video jobs.
@@ -681,7 +688,11 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 		s.inputClips.bind(req.clip, job.JobID)
 	}
 
-	upCtx, cancelUp := context.WithTimeout(ctx, videoUpstreamCreateTimeout)
+	createTimeout := videoUpstreamCreateTimeout
+	if req.clip != nil {
+		createTimeout = videoClipCreateTimeout
+	}
+	upCtx, cancelUp := context.WithTimeout(ctx, createTimeout)
 	stopAbort := context.AfterFunc(s.imageDrain.aborted(), cancelUp)
 	createdUp, upErr := s.createUpstreamVideo(upCtx, req, base)
 	stopAbort()
@@ -887,33 +898,14 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 						return videoRequest{}, perr
 					}
 				}
-				maxBytes := s.routerBackend.cfg.VideoInputClipBytes()
-				h := s.inputClips.reserveWith(accountID, s.routerBackend.cfg.VideoInputTotalBytes(), s.now().UTC(), s.inputClipLimits())
-				if h == nil {
-					return videoRequest{}, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Too many input videos are being processed; retry shortly"}
-				}
+				h, d, perr := s.readInputClip(w, r, part, body, accountID)
 				// Owned by the parse from here on: the deferred release
 				// drops it on any error.
 				clip = h
-				body.raiseBy(maxBytes + inputRefMultipartOverhead)
-				_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(inputClipReadTimeout))
-				chunks, _, tooLarge, rerr := readChunksMax(part, maxBytes)
-				_ = part.Close()
-				if tooLarge {
-					return videoRequest{}, &imageRequestError{status: http.StatusRequestEntityTooLarge, typ: "invalid_request_error", code: "request_too_large", msg: fmt.Sprintf("input_video must be at most %d MB", maxBytes>>20)}
-				}
-				if rerr != nil {
-					return videoRequest{}, badImageRequest("request body must be multipart form fields model, prompt, and optional seconds, size and input_video")
-				}
-				if len(chunks) == 0 {
-					return videoRequest{}, badImageRequest("input_video must not be empty")
-				}
-				info, perr := probeInputClip(chunks)
 				if perr != nil {
 					return videoRequest{}, perr
 				}
-				s.inputClips.store(h, chunks, info.ContentType)
-				clipDuration = info.Duration
+				clipDuration = d
 				body.limit = body.read + inputRefMultipartOverhead
 				continue
 			}
@@ -1056,6 +1048,10 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 	if clip != nil && s.videoClipRefused(m, accountID) {
 		return videoRequest{}, videoInputUnavailable()
 	}
+	if clip == nil && m.VideoInput {
+		// A video-to-video model edits a clip; refuse before billing.
+		return videoRequest{}, badImageRequest("input_video is required for this model")
+	}
 	out = videoRequest{model: m, prompt: prompt, seconds: m.Seconds[0], size: m.Sizes[0], ref: ref, endRef: endRef, accountID: accountID}
 	if clip != nil {
 		// The billed length is the measured clip's, never the client's: a
@@ -1134,6 +1130,15 @@ func (u upstreamVideoBody) parse() (upstreamVideo, bool) {
 
 func videoUpstreamClient() *http.Client {
 	return &http.Client{Transport: videoUpstreamTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// videoCreateClient is the client for an upstream create: one that carries
+// an input clip may wait up to videoClipCreateTimeout for its response.
+func videoCreateClient(hasClip bool) *http.Client {
+	if !hasClip {
+		return videoUpstreamClient()
+	}
+	return &http.Client{Transport: videoClipUpstreamTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 // createUpstreamVideo sends the rebuilt create; only the upstream id and
@@ -1221,7 +1226,7 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 	hreq.Header.Set("Content-Type", contentType)
 	hreq.Header.Set("Accept", "application/json")
 	s.setVideoBuyerRef(hreq.Header, baseURL, req.accountID)
-	resp, err := videoUpstreamClient().Do(hreq)
+	resp, err := videoCreateClient(req.clip != nil).Do(hreq)
 	if err != nil {
 		return upstreamVideo{}, videoUpstreamFailed()
 	}

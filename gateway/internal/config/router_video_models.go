@@ -120,6 +120,9 @@ const (
 	MaxVideoInputBytes          = 50 << 20
 	DefaultVideoInputTotalBytes = 192 << 20
 	MaxVideoInputTotalBytes     = 512 << 20
+	// VideoInputReadChunk is the gateway's read chunk: a clip being read
+	// reserves its cap plus one chunk.
+	VideoInputReadChunk = 256 << 10
 )
 
 // VideoInputClipBytes returns the effective per-clip byte cap.
@@ -364,8 +367,9 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 	if rb.VideoInputMaxTotalBytes < 0 || rb.VideoInputMaxTotalBytes > MaxVideoInputTotalBytes {
 		return fmt.Errorf("router_backend.video_input_max_total_bytes must be in [0, %d]", MaxVideoInputTotalBytes)
 	}
-	if rb.VideoInputTotalBytes() < rb.VideoInputClipBytes() {
-		return fmt.Errorf("router_backend.video_input_max_total_bytes must be at least video_input_max_bytes (one clip)")
+	// A clip being read reserves its cap plus one read chunk (256 KiB).
+	if rb.VideoInputTotalBytes() < rb.VideoInputClipBytes()+VideoInputReadChunk {
+		return fmt.Errorf("router_backend.video_input_max_total_bytes must be at least video_input_max_bytes plus %d (one clip being read)", VideoInputReadChunk)
 	}
 	if d := rb.VideoInputReferenceMaxDimension; d != 0 && (d < MinVideoInputReferenceMaxDimension || d > MaxVideoInputReferenceMaxDimension) {
 		return fmt.Errorf("router_backend.video_input_reference_max_dimension must be 0 or in [%d, %d]", MinVideoInputReferenceMaxDimension, MaxVideoInputReferenceMaxDimension)
@@ -459,6 +463,14 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 			dup[s] = true
 		}
 		if m.VideoInput {
+			// A video-to-video model takes only a clip, and only through
+			// a relay, which measures the clip again before it submits.
+			if m.InputReference || m.EndReference {
+				return fmt.Errorf("%s.video_input cannot be combined with input_reference or end_reference", field)
+			}
+			if !relayBases[base] {
+				return fmt.Errorf("%s.video_input needs the model's base_url listed in router_backend.video_relay_base_urls (or %s)", field, EnvVideoRelayBaseURLs)
+			}
 			// The gateway bills a clip's measured length, so every whole
 			// second between the shortest and longest must be sold.
 			lo, hi := m.Seconds[0], m.Seconds[0]

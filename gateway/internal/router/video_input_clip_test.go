@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"io"
 	"math"
 	"mime/multipart"
 	"net/http"
@@ -29,18 +30,30 @@ func clipBox(typ string, payload ...[]byte) []byte {
 
 func clipU32(v uint32) []byte { b := make([]byte, 4); binary.BigEndian.PutUint32(b, v); return b }
 
-// testClipMP4 is a minimal MP4 (ftyp, moov/mvhd at 1000 ticks per second,
-// mdat) of ms milliseconds; pad grows the mdat.
-func testClipMP4(ms uint32, pad int) []byte {
-	mvhd := clipBox("mvhd", []byte{0, 0, 0, 0}, clipU32(0), clipU32(0), clipU32(1000), clipU32(ms), make([]byte, 80))
+// testClipMP4 is a minimal MP4 of ms milliseconds: ftyp, moov (mvhd at
+// 1000 ticks per second and one track with one sample of ms ticks), then
+// mdat; pad grows the mdat.
+func testClipMP4(ms uint32, pad int) []byte { return testClipMP4Samples(ms, ms, pad) }
+
+// testClipMP4Samples states ms in its headers over samples lasting
+// sampleMs.
+func testClipMP4Samples(ms, sampleMs uint32, pad int) []byte {
+	full := func(typ string, body ...[]byte) []byte {
+		return clipBox(typ, append([][]byte{{0, 0, 0, 0}}, body...)...)
+	}
+	mvhd := full("mvhd", clipU32(0), clipU32(0), clipU32(1000), clipU32(ms), make([]byte, 80))
+	tkhd := full("tkhd", clipU32(0), clipU32(0), clipU32(1), clipU32(0), clipU32(ms), make([]byte, 60))
+	mdhd := full("mdhd", clipU32(0), clipU32(0), clipU32(1000), clipU32(ms), make([]byte, 4))
+	stbl := clipBox("stbl", full("stts", clipU32(1), clipU32(1), clipU32(sampleMs)), full("stsz", clipU32(0), clipU32(1)))
+	trak := clipBox("trak", tkhd, clipBox("mdia", mdhd, clipBox("minf", stbl)))
 	return bytes.Join([][]byte{
 		clipBox("ftyp", []byte("isom"), clipU32(0x200), []byte("isommp41")),
-		clipBox("moov", mvhd),
+		clipBox("moov", mvhd, trak),
 		clipBox("mdat", make([]byte, 64+pad)),
 	}, nil)
 }
 
-// testClipWebM is a minimal WebM of ms milliseconds.
+// testClipWebM is a minimal WebM of ms milliseconds with one Cluster.
 func testClipWebM(ms float64) []byte {
 	el := func(id []byte, payload ...[]byte) []byte {
 		body := bytes.Join(payload, nil)
@@ -53,19 +66,23 @@ func testClipWebM(ms float64) []byte {
 	binary.BigEndian.PutUint64(dur, math.Float64bits(ms))
 	head := el([]byte{0x1A, 0x45, 0xDF, 0xA3}, el([]byte{0x42, 0x82}, []byte("webm")))
 	info := el([]byte{0x15, 0x49, 0xA9, 0x66}, el([]byte{0x44, 0x89}, dur))
-	return append(head, el([]byte{0x18, 0x53, 0x80, 0x67}, info, el([]byte{0x1F, 0x43, 0xB6, 0x75}, make([]byte, 16)))...)
+	cluster := el([]byte{0x1F, 0x43, 0xB6, 0x75}, el([]byte{0xE7}, []byte{0}), el([]byte{0xA3}, []byte{0x81, 0, 0, 0x80}, make([]byte, 16)))
+	return append(head, el([]byte{0x18, 0x53, 0x80, 0x67}, info, cluster)...)
 }
 
 // ---- rig ----------------------------------------------------------------------
 
 var clipTestSeconds = []int{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 
-// clipRig is a video rig whose model takes input clips (and nothing else).
+// clipRig is a video rig whose relay model takes input clips.
 func clipRig(t *testing.T, mutate ...func(*config.Config)) *videoRig {
 	t.Helper()
 	return newVideoRig(t, append([]func(*config.Config){func(c *config.Config) {
 		c.Public.BaseURL = inputRefTestBase + "/"
 		c.RouterBackend.VideoMaxActivePerAccount = 4
+		// A video-to-video model must sit behind a relay.
+		c.RouterBackend.VideoRelayBaseURLs = []string{c.RouterBackend.VideoModels[0].BaseURL + "/"}
+		c.RouterBackend.VideoBuyerRefSecret = testBuyerRefSecret
 		c.RouterBackend.VideoModels[0].VideoInput = true
 		c.RouterBackend.VideoModels[0].Seconds = clipTestSeconds
 	}}, mutate...)...)
@@ -255,6 +272,16 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 		vr := clipRig(t)
 		refused(t, vr, vr.createWithClip(t, testClipMP4(0, 0)), http.StatusBadRequest, "input_video must state its duration")
 	})
+	t.Run("fragmented", func(t *testing.T) {
+		vr := clipRig(t)
+		clip := append(testClipMP4(2000, 0), clipBox("moof", clipBox("mfhd", make([]byte, 8)))...)
+		clip = append(clip, clipBox("mdat", make([]byte, 64))...)
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "fragmented MP4 is not supported; re-export input_video as a standard MP4")
+	})
+	t.Run("media longer than stated", func(t *testing.T) {
+		vr := clipRig(t)
+		refused(t, vr, vr.createWithClip(t, testClipMP4Samples(2000, 15000, 0)), http.StatusBadRequest, "input_video's media runs longer than the duration it states")
+	})
 	t.Run("empty", func(t *testing.T) {
 		vr := clipRig(t)
 		refused(t, vr, vr.createWithClip(t, []byte{}), http.StatusBadRequest, "input_video must not be empty")
@@ -381,28 +408,40 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 // A clip cannot ride with frames, in either order, and a model without
 // video_input refuses it before reserving anything.
 func TestVideoInputClipRefusedWithFramesOrWrongModel(t *testing.T) {
-	both := func(c *config.Config) { c.RouterBackend.VideoModels[0].InputReference = true }
-	for _, order := range [][]string{{"input_reference", "input_video"}, {"input_video", "input_reference"}} {
-		vr := clipRig(t, both)
-		var body bytes.Buffer
-		mw := multipart.NewWriter(&body)
-		_ = mw.WriteField("model", "test/video-model")
-		_ = mw.WriteField("prompt", "x")
-		for _, f := range order {
-			fw, _ := mw.CreateFormFile(f, "f")
-			if f == "input_video" {
-				_, _ = fw.Write(testClipMP4(5000, 0))
-			} else {
-				_, _ = fw.Write(framePNG(t))
+	// A clip and a frame never travel together: to the clip model the
+	// frame is refused, to a frame model the clip is, in either order.
+	frames := func(c *config.Config) {
+		fm := c.RouterBackend.VideoModels[0]
+		fm.ID, fm.Aliases, fm.VideoInput, fm.InputReference = "test/frame-video", nil, false, true
+		fm.Seconds = []int{4}
+		c.RouterBackend.VideoModels = append(c.RouterBackend.VideoModels, fm)
+	}
+	for _, model := range []string{"test/video-model", "test/frame-video"} {
+		for _, order := range [][]string{{"input_reference", "input_video"}, {"input_video", "input_reference"}} {
+			vr := clipRig(t, frames)
+			var body bytes.Buffer
+			mw := multipart.NewWriter(&body)
+			_ = mw.WriteField("model", model)
+			_ = mw.WriteField("prompt", "x")
+			for _, f := range order {
+				fw, _ := mw.CreateFormFile(f, "f")
+				if f == "input_video" {
+					_, _ = fw.Write(testClipMP4(5000, 0))
+				} else {
+					_, _ = fw.Write(framePNG(t))
+				}
 			}
+			_ = mw.Close()
+			rec := vr.do(http.MethodPost, "/v1/videos", vr.key, mw.FormDataContentType(), &body)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "not supported for this model") {
+				t.Fatalf("%s %v: %d %s", model, order, rec.Code, rec.Body.String())
+			}
+			if len(vr.admits) != 0 {
+				t.Fatalf("%s %v: admits %d", model, order, len(vr.admits))
+			}
+			assertInputClipsEmpty(t, vr, "after the combined create")
+			assertInputRefsEmpty(t, vr, "after the combined create")
 		}
-		_ = mw.Close()
-		rec := vr.do(http.MethodPost, "/v1/videos", vr.key, mw.FormDataContentType(), &body)
-		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "input_video cannot be combined with input_reference or end_reference") {
-			t.Fatalf("%v: %d %s", order, rec.Code, rec.Body.String())
-		}
-		assertInputClipsEmpty(t, vr, "after the combined create")
-		assertInputRefsEmpty(t, vr, "after the combined create")
 	}
 	// A model without video_input refuses the clip before reserving it,
 	// even while another model the account may use takes clips: with the
@@ -463,7 +502,7 @@ func TestVideoInputClipPerAccountAndSeparateBudget(t *testing.T) {
 	}
 	// The stores are separate: a full frame budget leaves clips alone.
 	var st inputRefStore
-	lim := vr.srv.inputClipLimits()
+	lim := vr.srv.inputClipLimits(-1)
 	if lim.reserve != inputClipReserve(config.MaxVideoInputBytes) || lim.perAcctItems != 1 || lim.maxFetches != 10 {
 		t.Fatalf("clip limits = %+v", lim)
 	}
@@ -514,7 +553,7 @@ func TestVideoInputClipFailsClosedWithoutBuyerRef(t *testing.T) {
 	assertInputClipsEmpty(t, vr, "after the refused clip")
 	// The upstream create refuses a clip too (defense in depth).
 	m := vr.cfg.RouterBackend.VideoModels[0]
-	h := vr.srv.inputClips.reserveWith("acct", int64(config.DefaultVideoInputTotalBytes), time.Now(), vr.srv.inputClipLimits())
+	h := vr.srv.inputClips.reserveWith("acct", int64(config.DefaultVideoInputTotalBytes), time.Now(), vr.srv.inputClipLimits(-1))
 	defer vr.srv.inputClips.release(h)
 	_, err := vr.srv.createUpstreamVideo(context.Background(), videoRequest{model: m, prompt: "x", seconds: 5, size: "720x1280", clip: h, accountID: "acct"}, vr.srv.videoModelBase(m))
 	if err == nil || err.code != "video_input_unavailable" || len(vr.up.creates) != 0 {
@@ -525,9 +564,10 @@ func TestVideoInputClipFailsClosedWithoutBuyerRef(t *testing.T) {
 // The upstream create never sends a clip to a model without video_input,
 // or together with a frame.
 func TestVideoInputClipUpstreamCreateFailsClosed(t *testing.T) {
-	vr := clipRig(t, func(c *config.Config) { c.RouterBackend.VideoModels[0].InputReference = true })
+	vr := clipRig(t)
 	m := vr.cfg.RouterBackend.VideoModels[0]
-	h := vr.srv.inputClips.reserveWith("acct", int64(config.DefaultVideoInputTotalBytes), time.Now(), vr.srv.inputClipLimits())
+	m.InputReference = true // never a valid config; defense in depth
+	h := vr.srv.inputClips.reserveWith("acct", int64(config.DefaultVideoInputTotalBytes), time.Now(), vr.srv.inputClipLimits(-1))
 	defer vr.srv.inputClips.release(h)
 	f := vr.srv.inputRefs.reserve("acct", config.DefaultVideoInputReferenceTotalBytes, time.Now())
 	defer vr.srv.inputRefs.release(f)
@@ -605,6 +645,8 @@ func TestModelsAdvertiseVideoInput(t *testing.T) {
 		t.Helper()
 		h, key, _, _ := newMediaModelsHarness(t, func(c *config.Config) {
 			c.RouterBackend.VideoModels[0].Seconds = clipTestSeconds
+			c.RouterBackend.VideoRelayBaseURLs = []string{c.RouterBackend.VideoModels[0].BaseURL}
+			c.RouterBackend.VideoBuyerRefSecret = testBuyerRefSecret
 			mutate(c)
 		})
 		body, _ := getModels(t, h, key)
@@ -631,10 +673,11 @@ func TestModelsAdvertiseVideoInput(t *testing.T) {
 	if noBase["video_input"] != false {
 		t.Fatalf("no public base: video_input = %v", noBase["video_input"])
 	}
+	// A relay without the buyer reference secret: clips are refused.
 	blocked := caps(func(c *config.Config) {
 		c.Public.BaseURL = inputRefTestBase
 		c.RouterBackend.VideoModels[0].VideoInput = true
-		c.RouterBackend.VideoRelayBaseURLs = []string{c.RouterBackend.VideoModels[0].BaseURL}
+		c.RouterBackend.VideoBuyerRefSecret = ""
 	})
 	if blocked["video_input"] != false {
 		t.Fatalf("blocked by the relay guardrails: video_input = %v", blocked["video_input"])
@@ -642,8 +685,8 @@ func TestModelsAdvertiseVideoInput(t *testing.T) {
 }
 
 func TestVideoInputConfigNeedsContiguousSeconds(t *testing.T) {
-	rb := config.RouterBackendConfig{VideoModels: []config.RouterBackendVideoModelConfig{{
-		ID: "edit-vid", UpstreamID: "up", BaseURL: "https://video.example", APIKey: "k", Sizes: []string{"720p"},
+	rb := config.RouterBackendConfig{VideoRelayBaseURLs: []string{"https://video.example/_relay/video"}, VideoModels: []config.RouterBackendVideoModelConfig{{
+		ID: "edit-vid", UpstreamID: "up", BaseURL: "https://video.example/_relay/video", APIKey: "k", Sizes: []string{"720p"},
 		Seconds: []int{2, 3, 5}, VideoInput: true,
 	}}}
 	if err := config.ValidateRouterBackendVideoModels(rb); err == nil || !strings.Contains(err.Error(), "video_input needs seconds to list every whole second from 2 to 5") {
@@ -653,11 +696,31 @@ func TestVideoInputConfigNeedsContiguousSeconds(t *testing.T) {
 	if err := config.ValidateRouterBackendVideoModels(rb); err != nil {
 		t.Fatalf("contiguous seconds: %v", err)
 	}
+	// Only through a relay, which measures the clip again.
+	direct := rb
+	direct.VideoRelayBaseURLs = nil
+	if err := config.ValidateRouterBackendVideoModels(direct); err == nil || !strings.Contains(err.Error(), "video_input needs the model's base_url listed") {
+		t.Fatalf("non-relay video_input: %v", err)
+	}
+	// Never with frames.
+	for _, mut := range []func(*config.RouterBackendVideoModelConfig){
+		func(m *config.RouterBackendVideoModelConfig) { m.InputReference = true },
+		func(m *config.RouterBackendVideoModelConfig) { m.InputReference, m.EndReference = true, true },
+	} {
+		both := rb
+		both.VideoModels = append([]config.RouterBackendVideoModelConfig{}, rb.VideoModels...)
+		mut(&both.VideoModels[0])
+		if err := config.ValidateRouterBackendVideoModels(both); err == nil || !strings.Contains(err.Error(), "video_input cannot be combined") {
+			t.Fatalf("video_input with frames: %v", err)
+		}
+	}
 	for _, bad := range []config.RouterBackendConfig{
 		{VideoInputMaxBytes: config.MinVideoInputBytes - 1},
 		{VideoInputMaxBytes: config.MaxVideoInputBytes + 1},
 		{VideoInputMaxTotalBytes: config.MaxVideoInputTotalBytes + 1},
 		{VideoInputMaxBytes: 40 << 20, VideoInputMaxTotalBytes: 30 << 20},
+		// A clip being read needs its cap plus one chunk.
+		{VideoInputMaxBytes: 40 << 20, VideoInputMaxTotalBytes: 40 << 20},
 	} {
 		if err := config.ValidateRouterBackendVideoModels(bad); err == nil {
 			t.Fatalf("accepted %+v", bad)
@@ -672,6 +735,12 @@ func TestVideoInputPolicyRoute(t *testing.T) {
 	if err := validateGatewayPolicyVideoRelayRoutes(routes, nil, nil); err == nil || !strings.Contains(err.Error(), "video_input needs seconds to list every whole second from 2 to 5") {
 		t.Fatalf("gapped seconds: %v", err)
 	}
+	withFrames := []GatewayPolicyVideoRelayRoute{{
+		ID: "edit-vid", UpstreamID: "ev", RelayPath: "/_relay/video", Sizes: []string{"720x1280"}, Seconds: []int{2, 3}, VideoInput: true, InputReference: true,
+	}}
+	if err := validateGatewayPolicyVideoRelayRoutes(withFrames, nil, nil); err == nil || !strings.Contains(err.Error(), "video_input cannot be combined") {
+		t.Fatalf("video_input with input_reference: %v", err)
+	}
 	var decoded GatewayPolicyVideoRelayRoute
 	if err := decodeStrictPolicyJSON([]byte(`{"id":"edit-vid","upstream_id":"ev","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[2,3,4],"video_input":true}`), &decoded); err != nil || !decoded.VideoInput {
 		t.Fatalf("decode: %+v %v", decoded, err)
@@ -684,5 +753,241 @@ func TestVideoInputPolicyRoute(t *testing.T) {
 	}, nil, []GatewayPolicyVideoRelayRoute{decoded})
 	if err != nil || len(hydrated) != 1 || !hydrated[0].VideoInput {
 		t.Fatalf("hydrated = %+v %v", hydrated, err)
+	}
+}
+
+// A video-to-video model edits a clip: a create without one is refused
+// before billing.
+func TestVideoInputClipRequiredForModel(t *testing.T) {
+	vr := clipRig(t)
+	rec := vr.createWithClip(t, nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "input_video is required for this model") {
+		t.Fatalf("multipart without a clip: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = vr.create(`{"model":"test/video-model","prompt":"x"}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "input_video is required for this model") {
+		t.Fatalf("JSON create: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(vr.admits) != 0 || len(vr.up.creates) != 0 {
+		t.Fatalf("admits %d creates %d", len(vr.admits), len(vr.up.creates))
+	}
+}
+
+// The upstream quotes and then submits a clip, each fetching it, which can
+// take longer than a text create may: a clip create waits up to
+// videoClipCreateTimeout, on a transport that waits as long for headers.
+func TestVideoInputClipCreateTimeout(t *testing.T) {
+	if videoClipCreateTimeout < 60*time.Second || videoClipCreateTimeout >= videoCreateGrace {
+		t.Fatalf("clip create timeout %v must be at least 60 s and under the %v create grace", videoClipCreateTimeout, videoCreateGrace)
+	}
+	if tr, ok := videoCreateClient(true).Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout < videoClipCreateTimeout {
+		t.Fatalf("clip create transport = %#v", videoCreateClient(true).Transport)
+	}
+	if tr, ok := videoCreateClient(false).Transport.(*http.Transport); !ok || tr.ResponseHeaderTimeout != videoUpstreamCreateTimeout {
+		t.Fatalf("text create transport = %#v", videoCreateClient(false).Transport)
+	}
+	// Scaled down: an upstream that answers after the text bound but
+	// within the clip bound (40 s of a 75 s bound in production).
+	text, clip := videoUpstreamCreateTimeout, videoClipCreateTimeout
+	videoUpstreamCreateTimeout, videoClipCreateTimeout = 150*time.Millisecond, 3*time.Second
+	t.Cleanup(func() { videoUpstreamCreateTimeout, videoClipCreateTimeout = text, clip })
+	slow := func() { time.Sleep(400 * time.Millisecond) }
+
+	vr := clipRig(t)
+	vr.up.onCreate = slow
+	rec := vr.createWithClip(t, testClipMP4(5000, 0))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("slow clip create: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(vr.admits) != 1 || vr.admits[0].Units != 5 || len(vr.closes) != 0 {
+		t.Fatalf("admits %+v closes %+v (the job must stay billed, not refunded)", vr.admits, vr.closes)
+	}
+	if _, n := vr.srv.inputClips.stats(); n != 1 {
+		t.Fatalf("clips held = %d, want 1 (the queued job may still fetch it)", n)
+	}
+	// The same upstream delay fails a text create.
+	tv := newVideoRig(t)
+	tv.up.onCreate = slow
+	if rec := tv.create(`{"model":"test/video-model","prompt":"x"}`); rec.Code == http.StatusOK {
+		t.Fatal("a slow text create succeeded past the text bound")
+	}
+	if len(tv.closes) != 1 || tv.closes[0].Outcome != "failed" {
+		t.Fatalf("text closes = %+v", tv.closes)
+	}
+}
+
+// pipeCreate starts a multipart create whose clip part is streamed through
+// a pipe; it returns the pipe writer and a channel with the response.
+func (vr *videoRig) pipeCreate(t *testing.T, declared int64) (*io.PipeWriter, string, <-chan *httptest.ResponseRecorder) {
+	t.Helper()
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(io.Discard)
+	boundary := mw.Boundary()
+	req := httptest.NewRequest(http.MethodPost, "/v1/videos", pr)
+	req.ContentLength = declared
+	req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
+	req.Header.Set("Authorization", "Bearer "+vr.key)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		vr.srv.Handler().ServeHTTP(rec, req)
+		_ = pr.Close()
+		done <- rec
+	}()
+	head := "--" + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntest/video-model\r\n" +
+		"--" + boundary + "\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nx\r\n" +
+		"--" + boundary + "\r\nContent-Disposition: form-data; name=\"input_video\"; filename=\"c.mp4\"\r\nContent-Type: video/mp4\r\n\r\n"
+	return pw, head, done
+}
+
+func waitClips(t *testing.T, vr *videoRig, n int) int64 {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b, got := vr.srv.inputClips.stats()
+		if got == n {
+			return b
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("clips = %d, want %d", got, n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// The clip's memory is reserved before its bytes are read: the whole cap
+// when the body length is unknown, the declared body when it is smaller;
+// once stored, it holds only its chunks.
+func TestVideoInputClipReservedBeforeRead(t *testing.T) {
+	clip := testClipMP4(5000, 3<<20)
+	for _, tc := range []struct {
+		name     string
+		declared int64
+		want     int64
+	}{
+		{"unknown length", -1, inputClipReserve(config.MaxVideoInputBytes)},
+		{"declared length", int64(len(clip)) + 4096, inputClipReserve(int64(len(clip)) + 4096)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vr := clipRig(t)
+			pw, head, done := vr.pipeCreate(t, tc.declared)
+			tail := "\r\n--" + mwBoundary(head) + "--\r\n"
+			body := append(append([]byte(head), clip...), tail...)
+			if tc.declared >= 0 {
+				body = append(body, make([]byte, tc.declared-int64(len(body)))...)
+			}
+			go func() { _, _ = pw.Write(body[:len(head)+1<<20]) }()
+			if got := waitClips(t, vr, 1); got != tc.want {
+				t.Fatalf("mid-read: %d bytes reserved, want %d", got, tc.want)
+			}
+			if tc.declared >= 0 && tc.want >= inputClipReserve(config.MaxVideoInputBytes) {
+				t.Fatal("the declared length did not shrink the reservation")
+			}
+			go func() { _, _ = pw.Write(body[len(head)+1<<20:]); _ = pw.Close() }()
+			rec := <-done
+			if rec.Code != http.StatusOK {
+				t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+			}
+			held, n := vr.srv.inputClips.stats()
+			if n != 1 || held != (int64(len(clip))+inputRefChunk-1)/inputRefChunk*inputRefChunk {
+				t.Fatalf("held %d bytes in %d clips after store, want the %d-byte clip's chunks", held, n, len(clip))
+			}
+		})
+	}
+}
+
+func mwBoundary(head string) string {
+	return strings.TrimPrefix(strings.SplitN(head, "\r\n", 2)[0], "--")
+}
+
+// A stalled clip upload loses its reservation after one progress window,
+// and its account may not reserve another clip for a while; other
+// accounts get the slot.
+func TestVideoInputClipSlowUploadAborted(t *testing.T) {
+	old := inputClipProgressWindow
+	inputClipProgressWindow = 300 * time.Millisecond
+	t.Cleanup(func() { inputClipProgressWindow = old })
+	// One clip reservation fills the store.
+	vr := clipRig(t, func(c *config.Config) {
+		c.RouterBackend.VideoInputMaxBytes = config.MinVideoInputBytes
+		c.RouterBackend.VideoInputMaxTotalBytes = config.MinVideoInputBytes + config.VideoInputReadChunk
+	})
+	ts := httptest.NewServer(vr.srv.Handler())
+	t.Cleanup(ts.Close)
+	otherKey := createAccountAndKey(t, vr.store, vr.cfg, "acct-other")
+
+	pr, pw := io.Pipe()
+	var mwBuf bytes.Buffer
+	mw := multipart.NewWriter(&mwBuf)
+	_ = mw.WriteField("model", "test/video-model")
+	_ = mw.WriteField("prompt", "x")
+	_, _ = mw.CreateFormFile("input_video", "c.mp4")
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/videos", pr)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+vr.key)
+	status := make(chan int, 1)
+	start := time.Now()
+	go func() {
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			status <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		status <- resp.StatusCode
+	}()
+	// Headers and a few clip bytes, then nothing.
+	go func() { _, _ = pw.Write(append(mwBuf.Bytes(), testClipMP4(5000, 0)[:64]...)) }()
+	waitClips(t, vr, 1)
+	if rec := vr.createWithClipKey(t, otherKey, testClipMP4(5000, 0)); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("other account while the slot is reserved: %d %s", rec.Code, rec.Body.String())
+	}
+	waitClips(t, vr, 0)
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("a stalled upload held its reservation for %v", d)
+	}
+	_ = pw.CloseWithError(io.ErrClosedPipe)
+	if c := <-status; c != 0 && c != http.StatusRequestTimeout {
+		t.Fatalf("stalled upload answered %d", c)
+	}
+	if len(vr.admits) != 0 {
+		t.Fatalf("admits = %d", len(vr.admits))
+	}
+	// The slow account is cooling down; another account gets the slot.
+	if rec := vr.createWithClip(t, testClipMP4(5000, 0)); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("slow account right after: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := vr.createWithClipKey(t, otherKey, testClipMP4(5000, 0)); rec.Code != http.StatusOK {
+		t.Fatalf("other account after the abort: %d %s", rec.Code, rec.Body.String())
+	}
+	// The cooldown ends.
+	vr.up.set("vup_b", map[string]any{"status": "failed"})
+	vr.poll()
+	assertInputClipsEmpty(t, vr, "after the other account's job")
+	vr.advance(inputClipSlowCooldown)
+	if rec := vr.createWithClip(t, testClipMP4(5000, 0)); rec.Code != http.StatusOK {
+		t.Fatalf("slow account after the cooldown: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func (vr *videoRig) createWithClipKey(t *testing.T, key string, clip []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("model", "test/video-model")
+	_ = mw.WriteField("prompt", "x")
+	fw, _ := mw.CreateFormFile("input_video", "c.mp4")
+	_, _ = fw.Write(clip)
+	_ = mw.Close()
+	return vr.do(http.MethodPost, "/v1/videos", key, mw.FormDataContentType(), &body)
+}
+
+// A clip is served with time for its size; a frame keeps the frame bound.
+func TestInputRefServeTimeout(t *testing.T) {
+	if got := inputRefServeTimeout(10<<20, false); got != inputRefWriteTimeout {
+		t.Fatalf("frame = %v", got)
+	}
+	if got := inputRefServeTimeout(50<<20, true); got < inputRefWriteTimeout+50*time.Second {
+		t.Fatalf("50 MiB clip = %v", got)
 	}
 }

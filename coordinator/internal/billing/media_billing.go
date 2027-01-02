@@ -432,7 +432,28 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 		if priceErr != nil {
 			return priceErr
 		}
-		if price.CryptoOnly && in.Funding == RoutedFundingAllowance {
+		// Enforce reseller isolation parity with AdmitRoutedHold / ReservePrepaid:
+		// reseller accounts and accounts with reseller child keys must pass a
+		// KeyID, be active on reseller_accounts, and use crypto-only USDC funding
+		// on every media hold (never promo credits or stake allowance).
+		isResellerIsolated, rErr := resellerUnattributedBlockedTx(ctx, conn, in.AccountID)
+		if rErr != nil {
+			return rErr
+		}
+		if isResellerIsolated {
+			if in.KeyID == "" {
+				return ErrChildKeyForbidden
+			}
+			resellerRec, resellerFound, rErr := getResellerAccountQ(ctx, conn, in.AccountID)
+			if rErr != nil {
+				return rErr
+			}
+			if !resellerFound || resellerRec.Status != ResellerStatusActive {
+				return ErrResellerNotApproved
+			}
+		}
+		cryptoOnly := price.CryptoOnly || isResellerIsolated
+		if cryptoOnly && in.Funding == RoutedFundingAllowance {
 			return ErrMediaCryptoFundingRequired
 		}
 		// The routed lane shares the receipt lookup by request_id; a media
@@ -448,7 +469,7 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 
 		funding := in.Funding
 		if funding == RoutedFundingAuto {
-			if price.CryptoOnly {
+			if cryptoOnly {
 				funding = RoutedFundingPrepaid
 			} else {
 				var err error
@@ -472,7 +493,7 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 				return err
 			}
 			if !known {
-				if price.CryptoOnly {
+				if cryptoOnly {
 					return ErrMediaCryptoFundingRequired
 				}
 				return ErrMediaBillingUnsupported
@@ -481,7 +502,7 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 			if err != nil {
 				return err
 			}
-			if price.CryptoOnly {
+			if cryptoOnly {
 				if bal.StripeBlocked() {
 					return ErrMediaInsufficientPrepaid
 				}
@@ -532,7 +553,7 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 		}
 
 		compatContract := int64(billingCompatContractMediaBilling)
-		if price.CryptoOnly {
+		if cryptoOnly {
 			compatContract = billingCompatContractCryptoOnlyMedia
 		}
 		if config.IsMediaAudioKind(price.Kind) {
@@ -542,7 +563,7 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 			return fmt.Errorf("media billing: compat floor: %w", err)
 		}
 		cryptoOnlyInt := 0
-		if price.CryptoOnly {
+		if cryptoOnly {
 			cryptoOnlyInt = 1
 		}
 		createdAt := in.Now.UTC().Format(time.RFC3339Nano)
@@ -576,7 +597,7 @@ INSERT INTO media_holds (
 			BoundCredits:           bound,
 			RateCardSHA256:         card.Digest(),
 			KeyID:                  in.KeyID,
-			CryptoOnly:             price.CryptoOnly,
+			CryptoOnly:             cryptoOnly,
 			Status:                 "active",
 			CreatedAt:              createdAt,
 		}

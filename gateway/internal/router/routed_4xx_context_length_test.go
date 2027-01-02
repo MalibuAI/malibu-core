@@ -1195,6 +1195,8 @@ func TestHedgedStream422ImageInputUnsupportedPrefersUnsupportedMedia(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bothArrived := make(chan struct{})
+			primaryWritten := make(chan struct{})
+			var primaryDoneOnce sync.Once
 			var arrivals atomic.Int32
 			signalArrival := func() {
 				if arrivals.Add(1) == 2 {
@@ -1211,11 +1213,24 @@ func TestHedgedStream422ImageInputUnsupportedPrefersUnsupportedMedia(t *testing.
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(tc.primaryStatus)
 				_, _ = io.WriteString(w, tc.primaryBody)
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				primaryDoneOnce.Do(func() { close(primaryWritten) })
 			}))
 			defer pSrv.Close()
 
 			sSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				signalArrival()
+				if tc.wantPrimaryBroken {
+					select {
+					case <-primaryWritten:
+					case <-time.After(2 * time.Second):
+					}
+					// Wait briefly so tryHedgedStreamPair reads primary's 502 before
+					// secondary's non-failover 422 cancels the primary request.
+					time.Sleep(25 * time.Millisecond)
+				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusUnprocessableEntity)
 				_, _ = io.WriteString(w, `{"error":{"code":"image_input_unsupported","message":"secret upstream detail","retryable":true}}`)

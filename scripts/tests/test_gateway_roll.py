@@ -920,8 +920,14 @@ cat > /dev/null
     def test_zero_ssh_roll_refused_while_a_journal_adoption_is_pending(self) -> None:
         self._zero_ssh_roll(rotate_keys=False, pending_adoption=True)
 
+    def test_roll_without_standby_url_refused_while_a_journal_adoption_is_pending(self) -> None:
+        self._zero_ssh_roll(rotate_keys=False, pending_adoption=True, legacy=True)
+
+    def test_roll_without_standby_url_deploys_the_standby_and_fences(self) -> None:
+        self._zero_ssh_roll(rotate_keys=False, legacy=True)
+
     def _zero_ssh_roll(self, rotate_keys: bool, standby_refuses_control: bool = False, gate: str = "bypass",
-                       held_mirrors: bool = False, pending_adoption: bool = False) -> None:
+                       held_mirrors: bool = False, pending_adoption: bool = False, legacy: bool = False) -> None:
         """With rotate_keys, an instance accepts the single key until it is
         redeployed and only the scoped keys afterwards. With
         standby_refuses_control, the standby already holds scoped keys, takes
@@ -1165,14 +1171,14 @@ fi
                     *gate_args,
                     "--primary-url", url_pub,
                     "--primary-instance-url", url_a,
-                    "--standby-url", url_b,
+                    *([] if legacy else ["--standby-url", url_b]),
                     "--from-ref", "HEAD",
                     "--to-ref", "HEAD",
                     "--prod-cvm-id", "cvm-prod-a",
                     "--standby-cvm-id", "cvm-standby-b",
                     "--prod-env", str(pr_env),
                     "--standby-env", str(st_env),
-                    "--former-primary-standby-env", str(a_st_env),
+                    *([] if legacy else ["--former-primary-standby-env", str(a_st_env)]),
                     *key_args,
                     "--phala-bin", str(phala_stub),
                     "--roll-marker", str(marker),
@@ -1197,6 +1203,13 @@ fi
                 self.assertEqual(events, [])
                 self.assertFalse(state["a_fenced"])
                 self.assertFalse(event_log.exists() and event_log.read_text(encoding="utf-8").strip())
+                return
+            if legacy:
+                # No hook: the run stops after the standby deploy and the fence.
+                self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertIn("standby fenced and updated", proc.stderr)
+                self.assertEqual(events, ["fence_a"])
+                self.assertEqual(event_log.read_text(encoding="utf-8").splitlines(), ["deploy_standby_b"])
                 return
             if standby_refuses_control:
                 self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)

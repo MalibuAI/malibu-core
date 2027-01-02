@@ -1060,14 +1060,17 @@ func openSettlementJournal(cfg config.Config) (*journal.Journal, error) {
 
 // openPeerSettlementJournal opens a dead peer instance's journal for
 // adoption: seals and quarantines this process writes there go to
-// adopter-tagged segments (journal.IsAdopterSegment).
-func openPeerSettlementJournal(cfg config.Config, dir string) (*journal.Journal, error) {
+// adopter-tagged segments (journal.IsAdopterSegment). inherited names the
+// adopter segments that came with the journal
+// (journal.Options.InheritedAdopterSegments).
+func openPeerSettlementJournal(cfg config.Config, dir string, inherited ...string) (*journal.Journal, error) {
 	return journal.Open(journal.Options{
-		Dir:             dir,
-		Fsync:           cfg.Settlement.JournalFsync,
-		SegmentMaxBytes: cfg.Settlement.JournalSegmentMaxBytes,
-		MaxTotalBytes:   cfg.Settlement.JournalMaxTotalBytes,
-		Adopter:         true,
+		Dir:                      dir,
+		Fsync:                    cfg.Settlement.JournalFsync,
+		SegmentMaxBytes:          cfg.Settlement.JournalSegmentMaxBytes,
+		MaxTotalBytes:            cfg.Settlement.JournalMaxTotalBytes,
+		Adopter:                  true,
+		InheritedAdopterSegments: inherited,
 	})
 }
 

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -808,6 +810,14 @@ func TestJournalAdoptRetriedPromoteIsBlocked(t *testing.T) {
 	}
 }
 
+// failStaleBlockedWrites makes every adopt.blocked write for a stale
+// pending marker fail until the test ends.
+func failStaleBlockedWrites(t *testing.T) {
+	t.Helper()
+	writeStaleBlockedMarker = func(string, string, journalAdoptMarker) error { return errors.New("disk full") }
+	t.Cleanup(func() { writeStaleBlockedMarker = writeJournalAdoptMarker })
+}
+
 // Standby start: a stale adopt.pending whose blocked marker cannot be
 // written is still removed; one that can be neither blocked nor removed
 // (an unwritable mirror directory) refuses the standby start, since the
@@ -821,7 +831,7 @@ func TestStandbyStartFailsClosedOnAnUnblockableStaleAdoption(t *testing.T) {
 	liveMirror(t, live, "0123456789ab", replica.JournalAdoptPendingFile, "")
 
 	// The blocked write fails: pending is removed anyway.
-	writeStaleBlockedMarker = func(string, string, journalAdoptMarker) error { return errors.New("disk full") }
+	failStaleBlockedWrites(t)
 	j, err := newStandbyJournal(replicationOptions{Role: roleStandby}, db, http.DefaultClient)
 	writeStaleBlockedMarker = writeJournalAdoptMarker
 	if pending, blocked := markerFiles(live); err != nil || j != nil || pending || blocked {
@@ -1126,5 +1136,318 @@ func TestJournalAdoptHeldResumeBlockedByAnIdentityChange(t *testing.T) {
 	}
 	if p, b := markerFiles(held); p || !b || usageRows(t, h.db) != 0 || *calls != 0 || len(adoptedDirs(t, held)) != 0 {
 		t.Fatalf("pending=%v blocked=%v rows %d calls %d: the held mirror was re-driven into another database", p, b, usageRows(t, h.db), *calls)
+	}
+}
+
+// Adopter segments copied with the mirror (a blue/green peer sweep wrote
+// them on the former primary) are not the adopter's own: the effects they
+// seal are re-checked against the promoted database copy. The marker records
+// them at promote and the forced route when the marker lacks them; a marker
+// without the field (older binary) counts every adopter segment present when
+// the adopter opens the mirror.
+func TestJournalAdoptRechecksCopiedAdopterSeals(t *testing.T) {
+	for _, mode := range []string{"recorded", "legacy_marker", "forced_unmarked"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newAdoptHarness(t)
+			effects := int64(len(h.p.keys))
+			h.cancel() // the follower stops: nothing copies into the mirror now
+			<-h.ctrl.journal.done
+			// The copied sweep segment: two effects sealed by a peer adopter.
+			sweep, err := journal.Open(journal.Options{Dir: h.mirror, Fsync: true, Adopter: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range h.p.keys[:2] {
+				if err := sweep.WriteSeal(k, journal.SealSettled); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = sweep.Close()
+			copied, err := journal.ListAdopterSegments(h.mirror)
+			if err != nil || len(copied) != 1 {
+				t.Fatalf("setup: adopter segments %v %v", copied, err)
+			}
+			h.p.srv.Close() // the primary is gone
+			h.promoteWith(t, `{"dry_run":false,"sync_final":false}`)
+			recorded := func(want bool) {
+				t.Helper()
+				m, ok, err := readJournalAdoptMarker(h.mirror, replica.JournalAdoptPendingFile)
+				switch {
+				case err != nil || !ok:
+					t.Fatalf("adopt.pending ok=%v err=%v", ok, err)
+				case want && (m.InheritedAdopterSegments == nil || strings.Join(*m.InheritedAdopterSegments, ",") != strings.Join(copied, ",")):
+					t.Fatalf("marker inherited_adopter_segments %v, want %v", m.InheritedAdopterSegments, copied)
+				case !want && m.InheritedAdopterSegments != nil:
+					t.Fatalf("setup: marker still records %v", *m.InheritedAdopterSegments)
+				}
+			}
+			recorded(true)
+			switch mode {
+			case "legacy_marker":
+				path := filepath.Join(h.mirror, replica.JournalAdoptPendingFile)
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var m map[string]any
+				if err := json.Unmarshal(raw, &m); err != nil {
+					t.Fatal(err)
+				}
+				delete(m, "inherited_adopter_segments")
+				raw, _ = json.Marshal(m)
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				recorded(false)
+			case "forced_unmarked":
+				if err := os.Remove(filepath.Join(h.mirror, replica.JournalAdoptPendingFile)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a, calls := h.primary(t)
+			if mode == "forced_unmarked" {
+				if st, err := a.trigger(context.Background(), true); err != nil || st.State != router.JournalAdoptionPending {
+					t.Fatalf("forced trigger %+v %v", st, err)
+				}
+				recorded(true)
+			}
+			if mode == "legacy_marker" {
+				// The first pass records the list it took (the rename fails,
+				// so the marker stays): later opens and restarts keep it.
+				_ = os.Chmod(filepath.Dir(h.mirror), 0o555)
+				a.startup(context.Background())
+				_ = os.Chmod(filepath.Dir(h.mirror), 0o755)
+				recorded(true)
+			}
+			for i := 0; i < 5 && a.status().State == router.JournalAdoptionPending; i++ {
+				a.startup(context.Background())
+			}
+			if st := a.status(); st.State != router.JournalAdoptionDone {
+				t.Fatalf("status %+v, want done", st)
+			}
+			if n := usageRows(t, h.db); n != effects || *calls != 0 {
+				t.Fatalf("usage rows %d (coordinator calls %d), want one per effect (%d): the effects sealed in the copied adopter segment were never re-checked", n, *calls, effects)
+			}
+		})
+	}
+}
+
+// Promote: a stale adopt.pending in the mirror that can be neither blocked
+// nor removed refuses the promote before anything commits, as it refuses a
+// standby start (the new primary would adopt it on its own). One whose
+// blocked write fails but which is removed lets the promote go on, and this
+// promotion still marks nothing for adoption.
+func TestJournalAdoptPromoteFailsClosedOnAnUnblockableStaleAdoption(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only directory")
+	}
+	stale := func(t *testing.T, alive ...bool) *adoptHarness {
+		t.Helper()
+		h := newAdoptHarness(t)
+		h.cancel() // a running follower would hold the marked mirror aside
+		<-h.ctrl.journal.done
+		src, _, err := replica.ReadJournalMirrorSource(h.mirror)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJournalAdoptMarker(h.mirror, replica.JournalAdoptPendingFile, journalAdoptMarker{SourceDatabase: src.DatabaseID}); err != nil {
+			t.Fatal(err)
+		}
+		if len(alive) == 0 {
+			h.p.srv.Close() // the primary is gone
+		}
+		return h
+	}
+	promote := func(h *adoptHarness, body ...string) *httptest.ResponseRecorder {
+		b := `{"dry_run":false,"sync_final":false}`
+		if len(body) > 0 {
+			b = body[0]
+		}
+		req := httptest.NewRequest(http.MethodPost, "/admin/replication/promote", bytes.NewBufferString(b))
+		req.Header.Set("Authorization", "Bearer op-token")
+		rr := httptest.NewRecorder()
+		h.ctrl.handler().ServeHTTP(rr, req)
+		return rr
+	}
+
+	t.Run("neither_blocked_nor_removed", func(t *testing.T) {
+		h := stale(t)
+		if err := os.Chmod(h.mirror, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(h.mirror, 0o700) })
+		rr := promote(h)
+		if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "journal_adoption_marker_stuck") {
+			t.Fatalf("promote %d %s, want 409 journal_adoption_marker_stuck", rr.Code, rr.Body.String())
+		}
+		if _, err := os.Lstat(h.db + replica.MarkerSuffix); err != nil || h.ctrl.promoted.Load() {
+			t.Fatalf("the database was promoted (marker: %v, promoted=%v)", err, h.ctrl.promoted.Load())
+		}
+		if p, b := markerFiles(h.mirror); !p || b {
+			t.Fatalf("pending=%v blocked=%v: the test did not make both writes fail", p, b)
+		}
+		// Once the directory is writable again the promote goes on and the
+		// stale marker is blocked, never adopted on its own.
+		_ = os.Chmod(h.mirror, 0o700)
+		if rr := promote(h); rr.Code != http.StatusOK {
+			t.Fatalf("promote after the fix %d %s", rr.Code, rr.Body.String())
+		}
+		if m, ok, _ := readJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile); !ok || m.Reason != adoptBlockedStaleMarker {
+			t.Fatalf("blocked marker %+v ok=%v, want stale_marker", m, ok)
+		}
+		a, calls := h.primary(t)
+		a.startup(context.Background())
+		if st := a.status(); st.State != router.JournalAdoptionBlocked || usageRows(t, h.db) != 0 || *calls != 0 {
+			t.Fatalf("status %+v rows %d calls %d: the stale mirror was adopted", st, usageRows(t, h.db), *calls)
+		}
+	})
+
+	t.Run("removed_but_not_blocked", func(t *testing.T) {
+		h := stale(t)
+		failStaleBlockedWrites(t)
+		if rr := promote(h); rr.Code != http.StatusOK {
+			t.Fatalf("promote %d %s", rr.Code, rr.Body.String())
+		}
+		m, ok, _ := readJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile)
+		if p, _ := markerFiles(h.mirror); p || !ok || m.Reason != adoptBlockedStaleMarker || m.PromotedAt.IsZero() {
+			t.Fatalf("pending=%v blocked %+v ok=%v: a mirror that carried a stale marker stays blocked stale_marker, never pending or unmarked", p, m, ok)
+		}
+	})
+
+	// A planned promotion never marks such a mirror planned: it stays blocked.
+	t.Run("removed_but_not_blocked_planned", func(t *testing.T) {
+		h := stale(t, true)
+		failStaleBlockedWrites(t)
+		marks := 0
+		markJournalPlanned = func(*replica.JournalFollower) error { marks++; return nil }
+		t.Cleanup(func() { markJournalPlanned = (*replica.JournalFollower).MarkPlannedPromote })
+		if rr := promote(h, `{"dry_run":false,"sync_final":true}`); rr.Code != http.StatusOK {
+			t.Fatalf("promote %d %s", rr.Code, rr.Body.String())
+		}
+		m, ok, _ := readJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile)
+		if p, _ := markerFiles(h.mirror); p || !ok || m.Reason != adoptBlockedStaleMarker || marks != 0 {
+			t.Fatalf("pending=%v blocked %+v ok=%v planned marks %d: want blocked stale_marker and no planned mark", p, m, ok, marks)
+		}
+	})
+
+	// The attempt that found the marker fails; the follower then holds that
+	// mirror aside and starts a new one under the same name. A later real
+	// promotion marks the new mirror as usual.
+	t.Run("held_aside_then_promoted", func(t *testing.T) {
+		h := stale(t)
+		if err := os.Chmod(h.mirror, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		if rr := promote(h); rr.Code != http.StatusConflict {
+			t.Fatalf("setup: promote %d %s", rr.Code, rr.Body.String())
+		}
+		_ = os.Chmod(h.mirror, 0o700)
+		held := replica.JournalMirrorHeldDir(h.mirror)
+		if err := os.Rename(h.mirror, held); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(h.mirror, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		entries, _ := os.ReadDir(held)
+		for _, e := range entries {
+			if n := e.Name(); n == replica.JournalMirrorSourceFile || strings.HasSuffix(n, ".jsonl") {
+				raw, err := os.ReadFile(filepath.Join(held, n))
+				if err != nil || os.WriteFile(filepath.Join(h.mirror, n), raw, 0o600) != nil {
+					t.Fatalf("copy %s: %v", n, err)
+				}
+			}
+		}
+		if rr := promote(h); rr.Code != http.StatusOK {
+			t.Fatalf("promote %d %s", rr.Code, rr.Body.String())
+		}
+		if m, ok, err := readJournalAdoptMarker(h.mirror, replica.JournalAdoptPendingFile); !ok || err != nil || m.Reason != "" {
+			t.Fatalf("new mirror adopt.pending %+v ok=%v err=%v: the earlier attempt's stale finding applied to another directory", m, ok, err)
+		}
+	})
+}
+
+// An adoption cut short (a role change) left its own adopter segments in the
+// mirror; the stale marker keeps the list recorded at the first promotion.
+// Forced again later, those segments are re-checked: the database that has
+// their rows may be gone.
+func TestJournalAdoptForcedAgainRechecksAnEarlierAdoptersSeals(t *testing.T) {
+	h := newAdoptHarness(t)
+	effects := int64(len(h.p.keys))
+	h.cancel()
+	<-h.ctrl.journal.done
+	h.p.srv.Close()
+	h.promoteWith(t, `{"dry_run":false,"sync_final":false}`)
+	m, ok, err := readJournalAdoptMarker(h.mirror, replica.JournalAdoptPendingFile)
+	if err != nil || !ok || m.InheritedAdopterSegments == nil || len(*m.InheritedAdopterSegments) != 0 {
+		t.Fatalf("setup marker %+v %v %v", m, ok, err)
+	}
+	// The first adoption seals two effects in its own segment, then the
+	// gateway starts as a standby: the pending marker becomes blocked.
+	part, err := journal.Open(journal.Options{Dir: h.mirror, Fsync: true, Adopter: true, InheritedAdopterSegments: *m.InheritedAdopterSegments})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range h.p.keys[:2] {
+		if err := part.WriteSeal(k, journal.SealSettled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = part.Close()
+	if err := blockStaleJournalAdoptions(h.mirror); err != nil {
+		t.Fatal(err)
+	}
+	a, calls := h.primary(t)
+	if st, err := a.trigger(context.Background(), true); err != nil || st.State != router.JournalAdoptionPending {
+		t.Fatalf("trigger %+v %v", st, err)
+	}
+	earlier, _ := journal.ListAdopterSegments(h.mirror)
+	if m, _, _ := readJournalAdoptMarker(h.mirror, replica.JournalAdoptPendingFile); m.InheritedAdopterSegments == nil || strings.Join(*m.InheritedAdopterSegments, ",") != strings.Join(earlier, ",") || len(earlier) != 1 {
+		t.Fatalf("forced marker inherited %v, want %v", m.InheritedAdopterSegments, earlier)
+	}
+	for i := 0; i < 5 && a.status().State == router.JournalAdoptionPending; i++ {
+		a.startup(context.Background())
+	}
+	if st, n := a.status(), usageRows(t, h.db); st.State != router.JournalAdoptionDone || n != effects || *calls != 0 {
+		t.Fatalf("status %+v usage rows %d calls %d, want done with one row per effect (%d)", st, n, *calls, effects)
+	}
+}
+
+// The marker records at most journalAdoptInheritedMax names, merged with
+// those it already lists; more, or a listing error, leaves the field absent.
+func TestRecordInheritedAdopterSegments(t *testing.T) {
+	dir := t.TempDir()
+	name := func(i int) string { return fmt.Sprintf("effects-%d-1-adopt.jsonl", 1_800_000_000_000+i) }
+	for i := 0; i < 3; i++ {
+		if err := os.WriteFile(filepath.Join(dir, name(i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(dir, "effects-1800000000000-1.jsonl"), nil, 0o600)
+	old := []string{name(9999)}
+	m := journalAdoptMarker{InheritedAdopterSegments: &old}
+	recordInheritedAdopterSegments(&m, dir)
+	if m.InheritedAdopterSegments == nil || strings.Join(*m.InheritedAdopterSegments, ",") != strings.Join([]string{name(0), name(1), name(2), name(9999)}, ",") {
+		t.Fatalf("recorded %v", m.InheritedAdopterSegments)
+	}
+	for i := 3; i < journalAdoptInheritedMax; i++ {
+		if err := os.WriteFile(filepath.Join(dir, name(i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m = journalAdoptMarker{}
+	recordInheritedAdopterSegments(&m, dir)
+	if m.InheritedAdopterSegments == nil || len(*m.InheritedAdopterSegments) != journalAdoptInheritedMax {
+		t.Fatalf("at the cap: %v names", m.InheritedAdopterSegments)
+	}
+	m = journalAdoptMarker{InheritedAdopterSegments: &old} // one more than the cap
+	recordInheritedAdopterSegments(&m, dir)
+	if m.InheritedAdopterSegments != nil {
+		t.Fatalf("past the cap: %d names recorded, want none", len(*m.InheritedAdopterSegments))
+	}
+	m = journalAdoptMarker{InheritedAdopterSegments: &old}
+	recordInheritedAdopterSegments(&m, filepath.Join(dir, "missing"))
+	if m.InheritedAdopterSegments != nil {
+		t.Fatal("a listing error must leave the field absent")
 	}
 }

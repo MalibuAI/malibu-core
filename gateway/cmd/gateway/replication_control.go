@@ -240,9 +240,11 @@ type standbyController struct {
 	// adoptPeerGone and adoptArchives are what the first attempt of a
 	// promotion found for the journal adoption (journal_adopt.go): whether
 	// recordPromotion wrote PeerGone, and the mirror archives before the
-	// final pull. Under opMu.
+	// final pull. adoptStaleDir: the mirror directory a promote attempt found
+	// carrying an adoption marker before it committed. Under opMu.
 	adoptPeerGone bool
 	adoptArchives *int
+	adoptStaleDir os.FileInfo
 	cancelMu      sync.Mutex
 	passCancel    context.CancelFunc
 
@@ -600,6 +602,15 @@ func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request
 	}
 	for name, prev := range alreadyDone {
 		promSummary.Databases[name] = prev
+	}
+	if !req.DryRun {
+		// Before anything commits: the new primary would adopt a stale
+		// adopt.pending on its own.
+		if err := c.blockStaleJournalAdoption(); err != nil {
+			slog.Error("CRITICAL standby HTTP promote refused: stale journal adoption marker", "error", err)
+			writeControlError(w, http.StatusConflict, "journal_adoption_marker_stuck", "The settlement journal mirror carries a stale adoption marker that could be neither blocked nor removed; make the mirror directory writable, then promote again")
+			return
+		}
 	}
 	if !req.DryRun && !keepHalted {
 		// One last best-effort copy of the primary's journal (bounded; the

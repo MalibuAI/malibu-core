@@ -642,10 +642,11 @@ type payloadRef struct {
 
 // revalidate returns the keys ScanOptions.Revalidate selects: EffectSettle
 // or EffectMediaAdmit,
-// an effect record, seals only, none in an adopter segment, the newest at or
-// after since (zero: any). A media admit whose every seal is SealRefused is
-// left out: the coordinator refused it, so no hold exists to check.
-func (ix *index) revalidate(since time.Time) map[*keyState]struct{} {
+// an effect record, seals only, none in an adopter segment outside inherited,
+// the newest at or after since (zero: any). A media admit whose every seal is
+// SealRefused is left out: the coordinator refused it, so no hold exists to
+// check.
+func (ix *index) revalidate(since time.Time, inherited map[string]bool) map[*keyState]struct{} {
 	out := map[*keyState]struct{}{}
 	for _, ks := range ix.keys {
 		if (ks.key.Effect != EffectSettle && ks.key.Effect != EffectMediaAdmit) || ks.quars > 0 || ks.seals == 0 || len(ks.occ) == 0 {
@@ -660,7 +661,7 @@ func (ix *index) revalidate(since time.Time) map[*keyState]struct{} {
 		}
 		adopted, refused, newest := false, true, int64(0)
 		for _, r := range ks.res {
-			if IsAdopterSegment(r.seg.name) {
+			if isOwnAdopterSegment(r.seg.name, inherited) {
 				adopted = true
 				break
 			}
@@ -680,7 +681,7 @@ func (ix *index) revalidate(since time.Time) map[*keyState]struct{} {
 // are returned as references (decode them with decodeUnsealed) so the caller
 // can decode them without holding the journal lock: held bytes are never
 // mutated, and a pending effect's segment is never pruned.
-func (ix *index) render(files []segmentFile, opts ScanOptions) (ScanResult, []payloadRef) {
+func (ix *index) render(files []segmentFile, opts ScanOptions, inherited map[string]bool) (ScanResult, []payloadRef) {
 	var result ScanResult
 	modTimes := make(map[string]time.Time, len(files))
 	for _, f := range files {
@@ -725,7 +726,7 @@ func (ix *index) render(files []segmentFile, opts ScanOptions) (ScanResult, []pa
 		lines = append(lines, payloadRef{line: p.first.line, segment: p.first.seg.name, off: p.first.off, n: p.first.n})
 	}
 	if opts.Revalidate {
-		sel := sortByFirst(ix.revalidate(opts.SealedSince))
+		sel := sortByFirst(ix.revalidate(opts.SealedSince, inherited))
 		// Settle effects first: a media admit may wait a long grace and
 		// must not hold a settle re-check behind the cap.
 		sort.SliceStable(sel, func(a, b int) bool {

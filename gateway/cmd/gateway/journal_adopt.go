@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,6 +45,9 @@ const (
 	journalAdoptMinMargin = 5 * time.Minute
 	// journalAdoptFastInterval is the adoption cadence while effects remain.
 	journalAdoptFastInterval = time.Second
+	// journalAdoptInheritedMax bounds the adopter segment names a marker
+	// records, well inside journalAdoptMarkerMax.
+	journalAdoptInheritedMax = 512
 )
 
 // Reasons an adoption is blocked.
@@ -81,6 +85,36 @@ type journalAdoptMarker struct {
 	MirrorLagBytes   *int64 `json:"mirror_lag_bytes,omitempty"`
 	MirrorLagSeconds *int64 `json:"mirror_lag_seconds,omitempty"`
 	MirrorLastError  string `json:"mirror_last_error,omitempty"`
+	// InheritedAdopterSegments names the adopter-tagged segments the mirror
+	// held when the marker was written (a blue/green peer sweep wrote them
+	// on the former primary; nothing writes into a marked mirror before the
+	// adoption): their seals are re-checked like the former primary's own.
+	// Absent (older or operator-written markers, too many names, listing
+	// failed): the adopter counts every adopter segment present when it
+	// opens the mirror as inherited (re-checked again after a restart,
+	// idempotently).
+	InheritedAdopterSegments *[]string `json:"inherited_adopter_segments,omitempty"`
+}
+
+// recordInheritedAdopterSegments records in m the adopter segments dir
+// holds now, with those m already names; it leaves the field absent when
+// they cannot be listed or are too many for a marker.
+func recordInheritedAdopterSegments(m *journalAdoptMarker, dir string) {
+	names, err := journal.ListAdopterSegments(dir)
+	if err == nil && m.InheritedAdopterSegments != nil {
+		for _, n := range *m.InheritedAdopterSegments {
+			if !slices.Contains(names, n) {
+				names = append(names, n)
+			}
+		}
+		sort.Strings(names)
+	}
+	if err != nil || len(names) > journalAdoptInheritedMax {
+		slog.Warn("replication: adopter segments of the journal mirror not recorded in the marker; the adopter lists them when it opens the mirror", "count", len(names), "error", err)
+		m.InheritedAdopterSegments = nil
+		return
+	}
+	m.InheritedAdopterSegments = &names
 }
 
 // sealedSince is the seal time from which settle effects are re-checked.
@@ -268,11 +302,12 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, ret
 		lag := max(int64(m.PromotedAt.Sub(fst.CaughtUpAt)/time.Second), 0)
 		m.MirrorLagSeconds = &lag
 	}
+	recordInheritedAdopterSegments(&m, dir)
 	mainID, _, idErr := replica.ParseGeneration(main.Identity.String())
 	archives, archErr := replica.CountJournalArchives(dir)
 	stale, staleErr := replica.HasJournalAdoptMarker(dir)
 	switch {
-	case stale || staleErr != nil:
+	case stale || staleErr != nil || c.adoptStaleHere(dir):
 		m.Reason = adoptBlockedStaleMarker
 	case retried:
 		m.Reason = adoptBlockedPromoteRetried
@@ -290,10 +325,7 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, ret
 		m.Reason = adoptBlockedSourceMismatch
 	}
 	if m.Reason == adoptBlockedStaleMarker {
-		if err := blockStaleJournalAdoptions(dir); err != nil { // a blocked marker keeps its reason
-			slog.Error("CRITICAL replication standby: stale adoption marker neither blocked nor removed", "error", err)
-		}
-		slog.Warn("replication standby: the journal mirror already carries an adoption marker; not adopted on its own")
+		blockStaleJournalMirror(dir, m)
 		return
 	}
 	name := replica.JournalAdoptPendingFile
@@ -306,6 +338,54 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, ret
 	}
 	slog.Warn("replication standby: settlement journal mirror marked for the new primary", "marker", name, "reason", m.Reason, "watermark_known", m.DBWatermark != nil,
 		"mirror_lag_bytes", fst.LagBytes, "mirror_last_error", fst.LastError)
+}
+
+// blockStaleJournalMirror leaves a mirror found carrying a marker of an
+// earlier promotion blocked: a blocked marker keeps its reason, a pending
+// one is blocked, and when neither remains (the pending marker was removed
+// but could not be blocked) adopt.blocked stale_marker is written from m.
+func blockStaleJournalMirror(dir string, m journalAdoptMarker) {
+	if err := blockStaleJournalAdoptions(dir); err != nil {
+		slog.Error("CRITICAL replication standby: stale adoption marker neither blocked nor removed", "error", err)
+	}
+	if marked, err := replica.HasJournalAdoptMarker(dir); !marked && err == nil {
+		m.Reason = adoptBlockedStaleMarker
+		if err := writeJournalAdoptMarker(dir, replica.JournalAdoptBlockedFile, m); err != nil {
+			slog.Error("CRITICAL replication standby: the journal mirror of an earlier promotion is left without a marker; settle it by hand or write adopt.blocked", "error", err)
+		}
+	}
+	slog.Warn("replication standby: the journal mirror already carries an adoption marker; not adopted on its own")
+}
+
+// blockStaleJournalAdoption runs before a promote attempt commits: a marker
+// in the mirror then is from an earlier promotion (adoptStaleDir keeps which
+// directory, even once blockStaleJournalAdoptions removed the marker). A
+// stale adopt.pending that can be neither blocked nor removed fails the
+// promote, as it fails a standby start.
+func (c *standbyController) blockStaleJournalAdoption() error {
+	if c.journal == nil {
+		return nil
+	}
+	dir := c.journal.f.Dir
+	fi, err := os.Lstat(dir)
+	if err != nil || !fi.IsDir() {
+		return nil // nothing was mirrored
+	}
+	if stale, err := replica.HasJournalAdoptMarker(dir); stale || err != nil {
+		c.adoptStaleDir = fi
+	}
+	return blockStaleJournalAdoptions(dir)
+}
+
+// adoptStaleHere reports whether dir is the directory a promote attempt
+// found carrying a marker (the follower may since have held it aside and
+// started a new mirror under the same name).
+func (c *standbyController) adoptStaleHere(dir string) bool {
+	if c.adoptStaleDir == nil {
+		return false
+	}
+	fi, err := os.Lstat(dir)
+	return err == nil && os.SameFile(fi, c.adoptStaleDir)
 }
 
 // journalFollowerStatus reads the mirror's follower at promote; a test seam.
@@ -373,7 +453,7 @@ type journalAdopter struct {
 	dir     string
 	limit   int
 	keep    int // adopted mirrors kept (pruneAdoptedJournalMirrors)
-	open    func(dir string) (*journal.Journal, error)
+	open    func(dir string, inherited []string) (*journal.Journal, error)
 	mainID  func() (string, error) // this primary's main database id
 	rec     journalAdoptRecoverer  // set once the router exists
 	now     func() time.Time
@@ -395,10 +475,10 @@ func newJournalAdopter(cfg config.Config, o replicationOptions, mainDBPath strin
 		base:    replica.JournalMirrorDir(mainDBPath),
 		limit:   cfg.Settlement.JournalRecoveryBatchLimit,
 		keep:    cmp.Or(o.JournalAdoptedKeep, journalAdoptedKeepDefault),
-		open: func(dir string) (*journal.Journal, error) {
+		open: func(dir string, inherited []string) (*journal.Journal, error) {
 			c := cfg // the mirror may be up to replica.JournalMirrorCap
 			c.Settlement.JournalMaxTotalBytes = max(c.Settlement.JournalMaxTotalBytes, replica.JournalMirrorCap+64<<20)
-			return openPeerSettlementJournal(c, dir)
+			return openPeerSettlementJournal(c, dir, inherited...)
 		},
 		mainID: func() (string, error) {
 			id, ok, err := replica.ReadSourceIdentity(mainDBPath)
@@ -543,6 +623,9 @@ func (a *journalAdopter) loadHeldLocked() {
 func (a *journalAdopter) blockLocked(reason string) error {
 	m := a.marker
 	m.Reason = reason
+	if p := m.InheritedAdopterSegments; p != nil && len(*p) > journalAdoptInheritedMax {
+		m.InheritedAdopterSegments = nil // too long for a marker
+	}
 	err := writeJournalAdoptMarker(a.dir, replica.JournalAdoptBlockedFile, m)
 	if err == nil {
 		err = removeJournalAdoptMarker(a.dir, replica.JournalAdoptPendingFile)
@@ -588,7 +671,28 @@ func (a *journalAdopter) openLocked() error {
 		_ = lock.Unlock()
 		return a.blockLocked(adoptBlockedSourceMismatch)
 	}
-	j, err := a.open(a.dir)
+	// Only adopter segments this adoption writes are its own; the rest came
+	// with the mirror and their seals are re-checked.
+	// A marker without the list gets the adopter segments present now, once:
+	// kept for later opens and, when it fits, in adopt.pending.
+	if a.marker.InheritedAdopterSegments == nil {
+		names, err := journal.ListAdopterSegments(a.dir)
+		if err != nil {
+			_ = lock.Unlock()
+			return err
+		}
+		m := a.marker
+		m.InheritedAdopterSegments = &names
+		if len(names) <= journalAdoptInheritedMax {
+			if err := writeJournalAdoptMarker(a.dir, replica.JournalAdoptPendingFile, m); err != nil {
+				// Kept for this process; a restart lists again (re-checks).
+				slog.Warn("replication: adopter segment list not recorded in adopt.pending", "error", err)
+			}
+		}
+		a.marker = m
+		slog.Warn("replication: the adoption marker did not record the mirror's adopter segments; every one present now is re-checked", "count", len(names))
+	}
+	j, err := a.open(a.dir, *a.marker.InheritedAdopterSegments)
 	if err != nil {
 		_ = lock.Unlock()
 		return err
@@ -939,6 +1043,10 @@ func (a *journalAdopter) trigger(ctx context.Context, force bool) (router.Journa
 	if !blocked {
 		m = journalAdoptMarker{}
 	}
+	// Every adopter segment present now is inherited: one an adoption of
+	// this mirror cut short wrote (before a role change, say) proves only
+	// that database's rows, so it is re-checked, idempotently.
+	recordInheritedAdopterSegments(&m, a.dir)
 	m.SourceDatabase, m.Reason = src.DatabaseID, ""
 	if err := writeJournalAdoptMarker(a.dir, replica.JournalAdoptPendingFile, m); err != nil {
 		return a.status(), err

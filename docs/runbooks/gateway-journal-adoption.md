@@ -27,6 +27,21 @@ The adoption is driven by two marker files in the mirror: `adopt.pending`
 (adopt on its own) and `adopt.blocked` (wait for an operator). Blocked wins
 when both exist.
 
+Seals the adoption writes land in segments named `effects-...-adopt.jsonl`.
+A mirror can also carry such segments copied from the former primary (a
+blue/green peer sweep wrote them there). Those are not the adoption's own:
+the marker lists them in `inherited_adopter_segments` (written at the
+promotion; the forced route adds every `-adopt` segment present then, so
+one left by an adoption cut short by a role change is re-checked too), and
+the effects they seal are re-checked against this database copy like the
+former primary's own seals. A marker without that field (written by an
+older binary or by hand, rewritten after it was unreadable, more than 512
+names, or the listing failed) makes the adopter take every `-adopt`
+segment present when it first opens the mirror as copied and write that
+list into `adopt.pending`, so later opens and restarts keep it. Do not roll
+the primary back to a binary older than this while `journal_adoption.state`
+is `pending`: it ignores the list and trusts every `-adopt` seal again.
+
 ## 2. Where to look
 
 | Source | What it shows |
@@ -142,9 +157,9 @@ still serves, nothing needs undoing. Wait until `journal_adoption.state` is
 `done`, then roll again. `--mode switch` and the zero-SSH `--mode roll` (with `--standby-url`) check
 the primary's status first and stop before deploying or fencing anything
 while `journal_adoption.state` is `pending` (`Nothing was deployed or
-fenced`). The older roll and rollback path without `--standby-url` only
-warns in its preflight and is refused at the fence, after it deployed the
-standby. If the script instead says the
+fenced`). The older roll and rollback path without `--standby-url` reads
+the primary's status the same way before it deploys the standby and stops
+with the same message. If the script instead says the
 primary `did not report itself unfenced` (the primary was already fenced,
 for example by an earlier attempt, or an adoption was started during the
 fence's preparation), read `/admin/replication/status` and either fence
@@ -293,7 +308,7 @@ planned switch: switch, then adopt (section 5) or discard it on the new
 primary, where it shows blocked with its own reason and
 `held_mirror: true`.
 
-## 12. A standby that refuses to start
+## 12. A standby that refuses to start, or a promote refused
 
 A gateway starting as a standby (flag on or off) first blocks any stale
 `adopt.pending` in the mirror and its held copy, because a pending marker
@@ -313,6 +328,16 @@ Remedy, with the gateway stopped:
    beside `adopt.pending` with `{"v":1,"reason":"stale_marker",
    "source_database":"<database_id from source.json>"}`, then remove
    `adopt.pending`. Blocking is safe whatever the other gateway does.
+
+A promote (`POST /admin/replication/promote`, not a dry run) does the same
+before anything commits: a stale `adopt.pending` it can neither block nor
+remove answers `409 journal_adoption_marker_stuck`, logs `CRITICAL standby
+HTTP promote refused: stale journal adoption marker`, and promotes nothing
+(a dry run does not check this). Apply remedy 1 or 2 to the live mirror (the
+standby keeps running), then promote again. A mirror a promote found marked
+shows blocked `stale_marker` on the new primary (section 3), also when the
+stale `adopt.pending` could only be removed: the promote then writes
+`adopt.blocked` itself.
 
 Do not only remove `adopt.pending`: the mirror then carries no marker, is no
 longer held aside, may be archived at the next identity change (archives are

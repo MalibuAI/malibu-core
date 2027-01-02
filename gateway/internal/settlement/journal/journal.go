@@ -445,12 +445,17 @@ func Open(opts Options) (*Journal, error) {
 	j.ix = ix
 	j.indexed = true
 	j.initDurable(files)
-	var total int64
+	var total, own int64
 	for _, f := range files {
 		total += f.size
+		if !IsAdopterSegment(f.name) {
+			own += f.size
+		}
 	}
 	j.totalBytes = total
-	j.adopterLimit = adopterHeadroom(j.maxTotalBytes, total)
+	// Based on the bytes the adopted instance wrote, so a reopen does not
+	// grant another cap over an earlier adopter's writes.
+	j.adopterLimit = adopterHeadroom(j.maxTotalBytes, own)
 	j.metrics.setBytes(total)
 	j.metrics.setIndexKeys(int64(len(ix.keys)))
 	return j, nil
@@ -514,22 +519,24 @@ func (j *Journal) IsAdopter() bool { return j.adopter }
 func (j *Journal) append(rec Record, sync bool) error {
 	// An adopter resolves a journal another instance filled, possibly to its
 	// cap or past it (held segments): its seals and quarantines (about one
-	// per existing key) may use one more cap of headroom above what was
-	// there at open, so the journal can drain; past that they are refused
-	// like anything else. New effects stay under the normal cap.
+	// per existing key) may use one more cap of headroom above what that
+	// instance wrote (adopter segments not counted, so reopening does not
+	// grow it), so the journal can drain; past that they are refused like
+	// anything else. New effects stay under the normal cap.
 	if j.adopter && rec.Kind != KindEffect {
 		return j.appendRecordLimit(rec, sync, true, j.adopterLimit)
 	}
 	return j.appendRecord(rec, sync, true)
 }
 
-// adopterHeadroom is max(2*capBytes, openTotal+capBytes), saturated at
-// math.MaxInt64: the cap has no configured upper bound.
-func adopterHeadroom(capBytes, openTotal int64) int64 {
-	if capBytes > math.MaxInt64/2 || openTotal > math.MaxInt64-capBytes {
+// adopterHeadroom is max(2*capBytes, adopted+capBytes), saturated at
+// math.MaxInt64 (the cap has no configured upper bound); adopted is the
+// size of the non-adopter segments at open.
+func adopterHeadroom(capBytes, adopted int64) int64 {
+	if capBytes > math.MaxInt64/2 || adopted > math.MaxInt64-capBytes {
 		return math.MaxInt64
 	}
-	return max(2*capBytes, openTotal+capBytes)
+	return max(2*capBytes, adopted+capBytes)
 }
 
 // syncActive fsyncs the active segment using the group-commit barrier.

@@ -351,3 +351,44 @@ func TestRevalidateSkipsRefusalSealedMediaAdmits(t *testing.T) {
 	defer a.Close()
 	check(a, "reopened from disk")
 }
+
+// Reopening an adopted journal does not grant another cap of headroom over
+// an earlier adopter's writes: the bound is the adopted instance's bytes
+// plus one cap, across handles.
+func TestAdopterHeadroomDoesNotGrowOnReopen(t *testing.T) {
+	dir := t.TempDir()
+	rec := Record{AccountID: "a", RequestID: "r", Effect: EffectSettle, TotalTokens: 3}
+	j, err := Open(Options{Dir: dir, Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.WriteEffect(rec); err != nil {
+		t.Fatal(err)
+	}
+	_ = j.Close()
+	const limit = 4096
+	fill := func() int64 {
+		t.Helper()
+		a, err := Open(Options{Dir: dir, Fsync: false, Adopter: true, MaxTotalBytes: limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.Close()
+		var refused error
+		for i := 0; i < 200 && refused == nil; i++ {
+			refused = a.WriteSeal(rec.Key(), SealSettled)
+		}
+		if !errors.Is(refused, ErrFull) {
+			t.Fatalf("seals never refused: %v", refused)
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.totalBytes
+	}
+	first := fill()
+	for i := 0; i < 3; i++ {
+		if n := fill(); n > 2*limit || n > first+512 {
+			t.Fatalf("reopen %d: %d bytes after the first handle stopped at %d (cap %d)", i+1, n, first, limit)
+		}
+	}
+}

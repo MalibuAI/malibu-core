@@ -295,6 +295,12 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, ret
 // marker; a test seam.
 var writeStaleBlockedMarker = writeJournalAdoptMarker
 
+// isMarkerPresent reports whether dir/name exists (Lstat succeeds).
+func isMarkerPresent(dir, name string) bool {
+	_, err := os.Lstat(filepath.Join(dir, name))
+	return err == nil
+}
+
 // blockStaleJournalAdoptions runs at standby start: a pending marker is then
 // from an earlier time as primary. It fails only when the pending marker
 // could be neither blocked nor removed: it would then be adopted on its own
@@ -305,7 +311,13 @@ func blockStaleJournalAdoptions(dir string) error {
 		return nil
 	}
 	var blockErr error
-	if _, bok, berr := readJournalAdoptMarker(dir, replica.JournalAdoptBlockedFile); !bok && berr == nil {
+	_, bok, berr := readJournalAdoptMarker(dir, replica.JournalAdoptBlockedFile)
+	switch {
+	case bok:
+		// A readable blocked marker wins over the pending one at load.
+	case berr != nil && !isMarkerPresent(dir, replica.JournalAdoptBlockedFile):
+		blockErr = berr // unreadable and maybe absent: not known to win
+	case berr == nil:
 		if err != nil {
 			src, _, _ := replica.ReadJournalMirrorSource(dir)
 			m = journalAdoptMarker{SourceDatabase: src.DatabaseID}
@@ -314,12 +326,12 @@ func blockStaleJournalAdoptions(dir string) error {
 		if blockErr = writeStaleBlockedMarker(dir, replica.JournalAdoptBlockedFile, m); blockErr != nil {
 			slog.Error("replication standby: stale adopt.pending not blocked; removing it", "error", blockErr)
 		}
-	} // else a blocked marker (readable or not) wins over the pending one at load
+	} // an existing unreadable blocked marker wins too (marker_unreadable)
 	// Even unblocked, a mirror without a marker is never adopted on its own.
 	if err := removeJournalAdoptMarker(dir, replica.JournalAdoptPendingFile); err != nil {
 		slog.Error("CRITICAL replication standby: stale adopt.pending not removed", "error", err)
 		if blockErr != nil {
-			return fmt.Errorf("stale adopt.pending in %s neither blocked (%v) nor removed: %w", filepath.Base(dir), blockErr, err)
+			return fmt.Errorf("stale adopt.pending in %s neither blocked (%v) nor removed (make the directory writable, or once the former primary is known stopped write adopt.blocked or remove adopt.pending by hand): %w", dir, blockErr, err)
 		}
 	}
 	return nil
@@ -609,8 +621,10 @@ func (a *journalAdopter) finishLocked() error {
 	}
 	a.set(router.JournalAdoptionStatus{State: router.JournalAdoptionDone, SourceDatabase: a.marker.SourceDatabase})
 	slog.Info("replication: the settlement journal mirror of the former primary is adopted", "dir", filepath.Base(dst))
-	if n, err := pruneAdoptedJournalMirrors(a.base, a.keep, dst); err != nil || n > 0 {
-		slog.Info("replication: older adopted settlement journal mirrors removed", "removed", n, "kept", a.keep, "error", err)
+	if n, err := pruneAdoptedJournalMirrors(a.base, a.keep, dst); err != nil {
+		slog.Warn("replication: older adopted settlement journal mirrors not all removed", "removed", n, "keep", a.keep, "error", err)
+	} else if n > 0 {
+		slog.Info("replication: older adopted settlement journal mirrors removed", "removed", n, "keep", a.keep)
 	}
 	wasHeld := a.dir == replica.JournalMirrorHeldDir(a.base)
 	if a.dir = a.base; !wasHeld {
@@ -679,11 +693,13 @@ func pruneAdoptedJournalMirrors(base string, keep int, protect string) (int, err
 			continue // replaced since the listing
 		}
 		if marked, err := replica.HasJournalAdoptMarker(c.path); marked || err != nil {
+			slog.Warn("replication: adopted settlement journal mirror kept: it still carries an adoption marker", "dir", filepath.Base(c.path), "error", err)
 			continue
 		}
 		lock, err := instance.TryLock(c.path)
 		if err != nil {
-			continue // in use
+			slog.Warn("replication: adopted settlement journal mirror kept: in use", "dir", filepath.Base(c.path), "error", err)
+			continue
 		}
 		err = os.RemoveAll(c.path)
 		_ = lock.Unlock()

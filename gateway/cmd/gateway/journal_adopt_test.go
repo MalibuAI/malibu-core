@@ -819,6 +819,33 @@ func TestStandbyStartFailsClosedOnAnUnblockableStaleAdoption(t *testing.T) {
 	if pending, blocked := markerFiles(live); !pending || blocked {
 		t.Fatalf("pending=%v blocked=%v: the test did not make both writes fail", pending, blocked)
 	}
+	// A directory that cannot be searched: adopt.blocked cannot even be
+	// looked up, so it is not known to win; still refused.
+	if err := os.Chmod(live, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newStandbyJournal(replicationOptions{Role: roleStandby}, db, http.DefaultClient); err == nil {
+		t.Fatal("standby journal started with a stale adopt.pending in an unsearchable mirror")
+	}
+	// The held copy is checked the same way.
+	if err := os.Chmod(live, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(live, replica.JournalAdoptPendingFile)); err != nil {
+		t.Fatal(err)
+	}
+	held := replica.JournalMirrorHeldDir(live)
+	if err := os.MkdirAll(held, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	liveMirror(t, held, "0123456789ab", replica.JournalAdoptPendingFile, "")
+	if err := os.Chmod(held, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(held, 0o700) })
+	if _, err := newStandbyJournal(replicationOptions{Role: roleStandby}, db, http.DefaultClient); err == nil {
+		t.Fatal("standby journal started with a stale adopt.pending it could neither block nor remove in the held copy")
+	}
 }
 
 // adoptRoute is the promoted gateway's admin route wired to a, as main
@@ -913,7 +940,12 @@ func TestJournalAdoptFinishKeepsTheNewestAdoptedMirrors(t *testing.T) {
 		}
 	}
 	a, _ := h.primary(t)
-	a.keep = 2
+	if a.keep != journalAdoptedKeepDefault {
+		t.Fatalf("keep %d, want the default %d", a.keep, journalAdoptedKeepDefault)
+	}
+	if k := newJournalAdopter(config.Default(), replicationOptions{Role: rolePrimary, JournalAdoptedKeep: 5}, h.db).keep; k != 5 {
+		t.Fatalf("keep %d from the option, want 5", k)
+	}
 	a.startup(context.Background())
 	if st := a.status(); st.State != router.JournalAdoptionDone {
 		t.Fatalf("status %+v, want done", st)
@@ -982,9 +1014,19 @@ func TestPruneAdoptedJournalMirrors(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(parent, n+".adopted.30"), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// keep splits 700 from 700-1 (the later one of that second is kept).
+	if removed, err := pruneAdoptedJournalMirrors(base, 3, protect); err != nil || removed != 2 {
+		t.Fatalf("keep 3: removed %d err %v, want 2", removed, err)
+	}
+	if _, err := os.Lstat(gone[1]); err != nil {
+		t.Fatalf("keep 3 removed %s: %v", filepath.Base(gone[1]), err)
+	}
+	if _, err := os.Lstat(gone[0]); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("keep 3 kept %s: %v", filepath.Base(gone[0]), err)
+	}
 	removed, err := pruneAdoptedJournalMirrors(base, 2, protect)
-	if err != nil || removed != len(gone) {
-		t.Fatalf("removed %d err %v, want %d", removed, err, len(gone))
+	if err != nil || removed != 1 {
+		t.Fatalf("keep 2: removed %d err %v, want 1", removed, err)
 	}
 	for _, d := range keep {
 		if _, err := os.Stat(filepath.Join(d, "effects-1-1.jsonl")); err != nil {

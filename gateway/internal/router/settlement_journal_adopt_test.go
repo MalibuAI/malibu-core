@@ -827,6 +827,17 @@ func TestAdminAdoptJournalRoute(t *testing.T) {
 // adopting gateway has no hold to check, so it neither waits out the video
 // grace over it (buyers can cause such refusals at will) nor re-sends it.
 func TestAdoptedJournalSkipsRefusalSealedVideoAdmits(t *testing.T) {
+	// A refusal that is not final seals nothing (the hold may exist).
+	nf := newVideoRig(t)
+	nf.admitFn = func(mediaBillingAdmitRequest, int) (int, any) {
+		return http.StatusConflict, map[string]any{"error": map[string]string{"code": "media_hold_conflict"}}
+	}
+	if rec := nf.create(`{"model":"VID-ALIAS","prompt":"a wave","size":"1280X720"}`); rec.Code == http.StatusOK {
+		t.Fatalf("conflicting create: %d", rec.Code)
+	}
+	if res, err := nf.jnl.ScanWith(journal.ScanOptions{Revalidate: true}); err != nil || len(res.Unsealed) != 1 || res.Seals != 0 {
+		t.Fatalf("non-final refusal: unsealed %d seals %d err %v, want the admit unsealed", len(res.Unsealed), res.Seals, err)
+	}
 	vr := newVideoRig(t)
 	vr.admitFn = func(mediaBillingAdmitRequest, int) (int, any) {
 		return http.StatusPaymentRequired, map[string]any{"error": map[string]string{"code": "insufficient_balance"}}

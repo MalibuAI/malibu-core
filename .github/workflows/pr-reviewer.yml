@@ -125,7 +125,7 @@ jobs:
     needs: verify
     if: needs.verify.outputs.review == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     concurrency:
       group: pr-reviewer-${{ needs.verify.outputs.number }}
       cancel-in-progress: true

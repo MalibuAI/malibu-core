@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import unittest
@@ -14,8 +16,11 @@ import pr_review as pr  # noqa: E402
 GOOD = json.dumps({"verdict": "ready", "summary": "Small fix.", "findings": []})
 
 
-def ok(content: str) -> tuple[int, dict]:
-    return 200, {"choices": [{"message": {"content": content}}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
+def ok(content: str, finish_reason: str = "stop") -> tuple[int, dict]:
+    return 200, {
+        "choices": [{"message": {"content": content}, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
 
 
 class FakePost:
@@ -50,7 +55,7 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(model, "deepseek/deepseek-v4.1-flash")
         self.assertEqual(sleeps, [10])
         self.assertEqual(len(post.calls), 2)
-        self.assertEqual(post.calls[0]["timeout"], 180)
+        self.assertEqual(post.calls[0]["timeout"], 210)
         self.assertEqual(post.calls[0]["payload"]["response_format"], {"type": "json_object"})
 
     def test_network_and_429_use_backoff_then_give_up(self):
@@ -84,6 +89,27 @@ class RetryTests(unittest.TestCase):
         with self.assertRaises(pr.ReviewError):
             run(post)
         self.assertEqual(len(post.calls), 3)
+
+    def test_max_tokens_sent_in_payload(self):
+        post = FakePost(ok(GOOD))
+        run(post)
+        self.assertEqual(post.calls[0]["payload"]["max_tokens"], 48_000)
+
+    def test_empty_output_retries_without_empty_assistant_turn(self):
+        post = FakePost(ok("", finish_reason="length"), ok(GOOD))
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            (review, _), sleeps = run(post)
+        self.assertEqual(review["verdict"], "ready")
+        self.assertEqual(sleeps, [])
+        self.assertEqual(len(post.calls), 2)
+        retry_msgs = post.calls[1]["payload"]["messages"]
+        self.assertEqual(retry_msgs[0], {"role": "user", "content": "x"})
+        self.assertFalse(any(m["role"] == "assistant" for m in retry_msgs))
+        self.assertEqual(retry_msgs[-1]["role"], "user")
+        self.assertIn("concise", retry_msgs[-1]["content"].lower())
+        self.assertIn("JSON", retry_msgs[-1]["content"])
+        self.assertIn("finish_reason=length", stderr.getvalue())
 
     def test_malformed_json_retries_with_repair_prompt(self):
         post = FakePost(ok("Sure! Here is my review."), ok(GOOD))
@@ -191,7 +217,7 @@ class DiffTests(unittest.TestCase):
         self.assertLessEqual(len(selected.encode()), 10_000)
 
     def test_default_budget(self):
-        self.assertEqual(pr.MAX_DIFF_BYTES, 120_000)
+        self.assertEqual(pr.MAX_DIFF_BYTES, 200_000)
 
 
 class VerdictTests(unittest.TestCase):

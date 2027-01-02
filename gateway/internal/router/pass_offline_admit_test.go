@@ -70,6 +70,117 @@ func TestPassOfflineAdmitVersionGatingAndInvalidation(t *testing.T) {
 		t.Fatal("Pass admitted offline after PAYG-fallback non-Pass live admit")
 	}
 
+	// Cross-key invalidation: k1 warmed Pass, k2 receives PAYG-fallback (ineligible) -> k1 must NOT admit Pass offline.
+	h.v3Pass("pxkey", "k1", 10_000, 250_000, 5_000, 2, 30, "pass")
+	s.observeRoutedAdmitForOffline(offlineAdmitReq("pxkey", "fb-k2", "k2", 1, 1), routedBillingAdmitResponse{
+		HoldID: "rh_fb_k2", AccountID: "pxkey", Funding: "prepaid", NormalizedModel: offlineTestModel,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 1_000_000, GlobalMultiplierPPM: 1_000_000,
+		BoundCredits: 500, OfflineEligible: false,
+	}, nil)
+	if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("pxkey", "after-xk", "k1", 10, 10), outage, ""); ok {
+		t.Fatal("k1 admitted Pass offline after k2 received PAYG-fallback non-Pass live admit")
+	}
+
+	// Cross-key eligible prepaid invalidation (e.g. revoked Pass subscriber with prepaid balance on k2).
+	h.v3Pass("pxkey2", "k1", 10_000, 250_000, 5_000, 2, 30, "pass")
+	h.v2Prepaid("pxkey2", "k2", 10_000_000, false, v2Tiers(), 1_000_000)
+	if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("pxkey2", "after-xk2", "k1", 10, 10), outage, ""); ok {
+		t.Fatal("k1 admitted Pass offline after k2 received eligible prepaid non-Pass live admit")
+	}
+
+	// Cross-alias invalidation: alias model warmed Pass, canonical NormalizedModel gets non-Pass live admit -> alias refused offline.
+	aliasReq := offlineAdmitReq("palias", "seed-alias", "k1", 1, 1)
+	aliasReq.Model = "deepseek/alias-pass-model"
+	s.notePassAdmit("palias", offlineTestModel, true)
+	s.observeRoutedAdmitForOffline(aliasReq, routedBillingAdmitResponse{
+		HoldID: aliasReq.HoldID, AccountID: "palias", Funding: "prepaid", NormalizedModel: offlineTestModel,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 1_000_000, GlobalMultiplierPPM: 1_000_000,
+		PassApplied: true, PassTier: "pass", PassRPM: 30,
+		OfflineEligible: true, OfflineAdmitVersion: 3, LateAdmitMaxCredits: 1_000_000, LongContextPrefillTiers: v2Tiers(),
+		PassOfflineUnits: 10_000, PassInputWeightPPM: 250_000, PassCachedWeightPPM: 5_000, PassMaxConcurrentSlots: 2,
+	}, nil)
+	s.observeRoutedAdmitForOffline(offlineAdmitReq("palias", "canon-fb", "k1", 1, 1), routedBillingAdmitResponse{
+		HoldID: "rh_canon_fb", AccountID: "palias", Funding: "prepaid", NormalizedModel: offlineTestModel,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 1_000_000, GlobalMultiplierPPM: 1_000_000,
+		BoundCredits: 500, OfflineEligible: false,
+	}, nil)
+	afterAlias := offlineAdmitReq("palias", "after-alias", "k1", 10, 10)
+	afterAlias.Model = "deepseek/alias-pass-model"
+	if _, ok := s.tryRoutedOfflineAdmit(afterAlias, outage, ""); ok {
+		t.Fatal("alias admitted Pass offline after canonical model received non-Pass live admit")
+	}
+
+	// PassApplied=true with OfflineEligible=false clears cached Pass snapshot.
+	h.v3Pass("pinel", "k", 10_000, 250_000, 5_000, 2, 30, "pass")
+	s.observeRoutedAdmitForOffline(offlineAdmitReq("pinel", "inel", "k", 1, 1), routedBillingAdmitResponse{
+		HoldID: "rh_inel", AccountID: "pinel", Funding: "prepaid", NormalizedModel: offlineTestModel,
+		PassApplied: true, OfflineEligible: false,
+	}, nil)
+	if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("pinel", "after-inel", "k", 10, 10), outage, ""); ok {
+		t.Fatal("Pass admitted offline after PassApplied=true, OfflineEligible=false answer")
+	}
+
+	// Coordinator rollback v3 -> v2: eligible v2 answer clears cached v3 Pass snapshot.
+	h.v3Pass("prb", "k", 10_000, 250_000, 5_000, 2, 30, "pass")
+	h.v2Prepaid("prb", "k-other", 10_000_000, false, v2Tiers(), 1_000_000)
+	if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("prb", "after-rb", "k", 10, 10), outage, ""); ok {
+		t.Fatal("Pass admitted offline after Coordinator rolled back from v3 to v2")
+	}
+
+	// pass_not_entitled refusal when passEntitled cache is cleared.
+	h.v3Pass("pnoent", "k", 10_000, 250_000, 5_000, 2, 30, "pass")
+	s.notePassAdmit("pnoent", offlineTestModel, false)
+	if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("pnoent", "noent", "k", 10, 10), outage, ""); ok || s.offlineAdmit.outcomes["refused_pass_not_entitled"] != 1 {
+		t.Fatalf("expected refused_pass_not_entitled, got ok=%v outcomes=%v", ok, s.offlineAdmit.outcomes)
+	}
+
+	// Shared live+offline slot limit: an already-streaming online Pass request (passSlots.track) consumes one slot.
+	h.v3Pass("plive", "k", 10_000, 250_000, 5_000, 2, 30, "pass")
+	relLive := s.passSlots.track("plive")
+	rOff, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("plive", "off-1", "k", 10, 10), outage, "")
+	if !ok {
+		t.Fatalf("expected 2nd slot (offline) to succeed alongside 1 online stream: %v", s.offlineAdmit.outcomes)
+	}
+	if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("plive", "off-2", "k", 10, 10), outage, ""); ok {
+		t.Fatal("3rd concurrent Pass stream (1 online + 2 offline) exceeded max_concurrent_slots=2")
+	}
+	relLive()
+	rOff.offlinePassSlotRelease()
+	if s.passSlots.inFlight("plive") != 0 {
+		t.Fatalf("expected 0 active slots after releasing online+offline streams, got %d", s.passSlots.inFlight("plive"))
+	}
+
+	// Flapping Coordinator: a live Pass answer sent before an offline Pass hold sealed keeps that seal deducted.
+	h.v3Pass("pflap", "k", 1_000, 250_000, 5_000, 2, 30, "pass")
+	flapR1, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("pflap", "flap-1", "k", 800, 400), outage, "") // 600 units
+	if !ok {
+		t.Fatalf("flap-1 failed: %v", s.offlineAdmit.outcomes)
+	}
+	flapR1.offlinePassSlotRelease()
+	liveReq := offlineAdmitReq("pflap", "flap-live", "k", 1, 1)
+	mark := s.offlineAdmit.sealMark(liveReq.AccountID, liveReq.KeyID)
+	h.advance(6 * time.Minute)
+	if _, err := s.RecoverSettlementJournal(context.Background(), 100); err != nil {
+		t.Fatal(err)
+	}
+	s.notePassAdmit("pflap", offlineTestModel, true)
+	s.observeRoutedAdmitForOfflineSince(liveReq, routedBillingAdmitResponse{
+		HoldID: liveReq.HoldID, AccountID: "pflap", Funding: "prepaid", NormalizedModel: offlineTestModel,
+		PromptRatePerMtok: 1_000_000, CompletionRateMtok: 1_000_000, GlobalMultiplierPPM: 1_000_000,
+		PassApplied: true, PassTier: "pass", PassRPM: 30,
+		OfflineEligible: true, OfflineAdmitVersion: 3, LateAdmitMaxCredits: 1_000_000, LongContextPrefillTiers: v2Tiers(),
+		PassOfflineUnits: 1_000, PassInputWeightPPM: 250_000, PassCachedWeightPPM: 5_000, PassMaxConcurrentSlots: 2,
+	}, nil, &mark)
+	overBefore := s.offlineAdmit.outcomes["refused_over_fair_use"]
+	if _, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("pflap", "flap-2", "k", 400, 400), outage, ""); ok || s.offlineAdmit.outcomes["refused_over_fair_use"] != overBefore+1 {
+		t.Fatalf("in-flight live Pass answer forgot 600-unit hold sealed during its flight: %v", s.offlineAdmit.outcomes)
+	}
+	flapR3, ok := s.tryRoutedOfflineAdmit(offlineAdmitReq("pflap", "flap-3", "k", 400, 300), outage, "") // 400 units == remaining
+	if !ok {
+		t.Fatalf("exact remaining 400 units after sealedPass deduction should succeed: %v", s.offlineAdmit.outcomes)
+	}
+	flapR3.offlinePassSlotRelease()
+
 	// EHBP must refuse offline Pass.
 	h.v3Pass("pehbp", "k", 10_000, 250_000, 5_000, 2, 30, "pass")
 	ehbpReq := offlineAdmitReq("pehbp", "e1", "k", 10, 10)

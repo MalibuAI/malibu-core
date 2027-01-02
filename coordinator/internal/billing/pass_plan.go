@@ -530,8 +530,9 @@ func (s *Store) passCoversAtTx(ctx context.Context, q allowanceDB, accountID, mo
 	if !isPassCoveredModelFor(cfg, model, normalizedModel) {
 		return "", false, nil
 	}
-	sub, active, err := currentPassSubscriptionTx(ctx, q, accountID, utcNow(t).UnixMilli())
-	if err != nil || !active || sub.Status != "active" {
+	nowMs := utcNow(t).UnixMilli()
+	sub, active, err := currentPassSubscriptionTx(ctx, q, accountID, nowMs)
+	if err != nil || !active || sub.Status != "active" || nowMs < sub.CurrentPeriodStartMs {
 		return "", false, err
 	}
 	if _, ok := cfg.TierConfig(sub.Tier); !ok {
@@ -610,7 +611,9 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 	incomingUnits := passFairUseUnits(tierCfg, max(maxPromptTokens, 0), 0, max(maxOutputTokens, 0))
 	needed := saturatingAddInt64(openProvisionalUnits, incomingUnits)
 	offlineRem := int64(math.MaxInt64)
+	hasCap := false
 	trackOfflineRem := func(capUnits, usedUnits int64) {
+		hasCap = true
 		rem := satAdd(satAdd(capUnits, -usedUnits), -needed)
 		if rem < offlineRem {
 			offlineRem = rem
@@ -705,8 +708,11 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		trackOfflineRem(w.capUnits, units)
 	}
 
-	offlineUnits := max(offlineRem, 0)
-	offlineEligible := sub.Status == "active" && !pacingActive && paceTier == PassAbusePaceNone &&
+	offlineUnits := int64(0)
+	if hasCap {
+		offlineUnits = max(offlineRem, 0)
+	}
+	offlineEligible := hasCap && sub.Status == "active" && !pacingActive && paceTier == PassAbusePaceNone &&
 		offlineUnits > 0 && effectiveMaxSlots > 0
 
 	return PassAdmit{

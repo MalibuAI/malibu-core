@@ -119,11 +119,71 @@ func TestPassAdmitOfflineEligibilityAndNearestCap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Soft-paced Pass admit must return offline_eligible=false.
-	store.SetPassPlanConfig(cfg)
+	// Open live Pass hold must reduce PassOfflineUnits by its worst-case provisional units.
+	openLive, err := admitPassTest(t, store, day1, "acct_po", "po-live-open", 400, 100, now) // 200 units
+	if err != nil || !openLive.OfflineEligible || openLive.PassOfflineUnits != 1_300 {
+		t.Fatalf("expected day1 remainder 3500-2000-200=1300, got %+v err=%v", openLive, err)
+	}
+	// Verify monthly UnitsPerPeriod and 7d rolling cap as tightest caps. (2000 booked by po-on + 200 open + 200 incoming = 2400)
+	cap7d := day1
+	cap7d.Tiers.Pass.Day1UnitsCap = 20_000
+	cap7d.Tiers.Pass.Rolling7dUnitsCap = 2_800
+	store.SetPassPlanConfig(cap7d)
+	h7d, err := admitPassTest(t, store, cap7d, "acct_po", "po-7d", 400, 100, now)
+	if err != nil || !h7d.OfflineEligible || h7d.PassOfflineUnits != 400 {
+		t.Fatalf("expected 7d nearest-cap remainder 2800-2000-200-200=400, got %+v err=%v", h7d, err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h7d.HoldID, SettleReason: "completed", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	capMonth := cap7d
+	capMonth.Tiers.Pass.Rolling7dUnitsCap = 20_000
+	capMonth.Tiers.Pass.UnitsPerPeriod = 2_500
+	store.SetPassPlanConfig(capMonth)
+	hm, err := admitPassTest(t, store, capMonth, "acct_po", "po-month", 400, 100, now) // 2500-2000-200(open)-200(in)=100
+	if err != nil || !hm.OfflineEligible || hm.PassOfflineUnits != 100 {
+		t.Fatalf("expected monthly nearest-cap remainder 2500-2000-200-200=100, got %+v err=%v", hm, err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: hm.HoldID, SettleReason: "completed", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: openLive.HoldID, SettleReason: "completed", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+
+	// All-zero caps must fail closed (offline_eligible=false, pass_offline_units=0), never math.MaxInt64.
+	noCap := cfg
+	noCap.Tiers.Pass.UnitsPerPeriod = 0
+	noCap.Tiers.Pass.Day1UnitsCap = 0
+	noCap.Tiers.Pass.Rolling1hUnitsCap = 0
+	noCap.Tiers.Pass.Rolling24hUnitsCap = 0
+	noCap.Tiers.Pass.Rolling7dUnitsCap = 0
+	store.SetPassPlanConfig(noCap)
+	hNoCap, err := admitPassTest(t, store, noCap, "acct_po", "po-nocap", 400, 100, now)
+	if err != nil || !hNoCap.PassApplied || hNoCap.OfflineEligible || hNoCap.PassOfflineUnits != 0 {
+		t.Fatalf("uncapped Pass tier must fail closed offline: %+v err=%v", hNoCap, err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: hNoCap.HoldID, SettleReason: "completed", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Soft-paced Pass admit must return offline_eligible=false even when abuse_pacing.enabled=false.
+	pacingOff := cfg
+	pacingOff.AbusePacing.Enabled = false
+	store.SetPassPlanConfig(pacingOff)
 	if _, _, err := store.EscalatePassAbusePaceTier(ctx, "acct_po", PassAbusePaceSoft, now); err != nil {
 		t.Fatal(err)
 	}
+	hPacingOff, err := admitPassTest(t, store, pacingOff, "acct_po", "po-soft-disabled", 400, 100, now)
+	if err != nil || !hPacingOff.PassApplied || hPacingOff.OfflineEligible || hPacingOff.PassOfflineUnits != 0 {
+		t.Fatalf("soft abuse_pace_tier must be offline_eligible=false even when abuse_pacing.enabled=false: %+v err=%v", hPacingOff, err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: hPacingOff.HoldID, SettleReason: "completed", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Soft-paced Pass admit with pacing enabled must return offline_eligible=false.
+	store.SetPassPlanConfig(cfg)
 	h, err = admitPassTest(t, store, cfg, "acct_po", "po-soft", 400, 100, now)
 	if err != nil || !h.PassApplied || h.OfflineEligible || h.PassOfflineUnits != 0 {
 		t.Fatalf("soft-paced Pass must not be offline eligible: %+v err=%v", h, err)
@@ -173,14 +233,37 @@ func TestPassAdmitOfflineEligibilityAndNearestCap(t *testing.T) {
 		t.Fatalf("revoked Pass must not apply Pass: %+v err=%v", h, err)
 	}
 
-	// past_due subscription still applies Pass online, but must not advertise offline_eligible=true.
+	// past_due and unpaid subscriptions still apply Pass online, but must not advertise offline_eligible=true.
 	mintPassForOfflineTest(t, store, cfg, "acct_po_pd", "sub_po_pd", PassTierStandard, now)
-	if _, err := store.db.ExecContext(ctx, `UPDATE pass_subscriptions SET status = 'past_due' WHERE account_id = 'acct_po_pd'`); err != nil {
+	for _, st := range []string{"past_due", "unpaid"} {
+		if _, err := store.db.ExecContext(ctx, `UPDATE pass_subscriptions SET status = ? WHERE account_id = 'acct_po_pd'`, st); err != nil {
+			t.Fatal(err)
+		}
+		h, err = admitPassTest(t, store, cfg, "acct_po_pd", "po-pd-"+st, 400, 100, now)
+		if err != nil || !h.PassApplied || h.OfflineEligible {
+			t.Fatalf("%s Pass must not be offline eligible: %+v err=%v", st, h, err)
+		}
+		if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h.HoldID, SettleReason: "completed", Now: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Canceled past period end and StripeBlocked accounts never advertise offline_eligible=true.
+	if _, err := store.db.ExecContext(ctx, `UPDATE pass_subscriptions SET status = 'canceled', current_period_end_ms = ? WHERE account_id = 'acct_po_pd'`, now.Add(-time.Minute).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	h, err = admitPassTest(t, store, cfg, "acct_po_pd", "po-pd", 400, 100, now)
-	if err != nil || !h.PassApplied || h.OfflineEligible {
-		t.Fatalf("past_due Pass must not be offline eligible: %+v err=%v", h, err)
+	seedPrepaidAccount(t, store, "acct_po_pd", 10_000_000)
+	h, err = admitPassTest(t, store, cfg, "acct_po_pd", "po-canceled-past-end", 400, 100, now)
+	if err != nil || h.PassApplied || h.PassOfflineUnits != 0 {
+		t.Fatalf("canceled-past-end Pass must not apply Pass: %+v err=%v", h, err)
+	}
+	mintPassForOfflineTest(t, store, cfg, "acct_po_frozen", "sub_po_frozen", PassTierStandard, now)
+	if _, err := store.FreezeAccount(ctx, "acct_po_frozen", "under review", now); err != nil {
+		t.Fatal(err)
+	}
+	h, err = admitPassTest(t, store, cfg, "acct_po_frozen", "po-frozen", 400, 100, now)
+	if err == nil && h.OfflineEligible {
+		t.Fatalf("frozen Pass account must not be offline eligible: %+v", h)
 	}
 }
 
@@ -315,27 +398,121 @@ SELECT requests, prompt_tokens, cached_prompt_tokens, completion_tokens, fair_us
 	if _, err := store.LateAdmitRoutedHold(ctx, passLateAdmission("acct_nopass", "pl-none", lateHoldID(104), cfg.Model, lateNow, servedAt)); !errors.Is(err, ErrRoutedLateAdmitNotEligible) {
 		t.Fatalf("no pass subscription: want ErrRoutedLateAdmitNotEligible, got %v", err)
 	}
+
+	// Open hold / already settled / invalid tampering checks on offline_class="pass".
+	mintPassForOfflineTest(t, store, cfg, "acct_pl_idem", "sub_pl_idem", PassTierStandard, now)
+	openOnline, err := admitPassTest(t, store, cfg, "acct_pl_idem", "pl-open-1", 400, 100, lateNow)
+	if err != nil || !openOnline.PassApplied {
+		t.Fatalf("open online pass hold: %+v err=%v", openOnline, err)
+	}
+	var openErr *RoutedOpenHoldError
+	if _, err := store.LateAdmitRoutedHold(ctx, passLateAdmission("acct_pl_idem", "pl-open-1", lateHoldID(105), cfg.Model, lateNow, servedAt)); !errors.As(err, &openErr) || openErr.HoldID != openOnline.HoldID {
+		t.Fatalf("open hold conflict: want RoutedOpenHoldError(%s), got %v", openOnline.HoldID, err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: openOnline.HoldID, PromptTokens: 100, CompletionTokens: 50, SettleReason: "completed", Now: lateNow}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LateAdmitRoutedHold(ctx, passLateAdmission("acct_pl_idem", "pl-open-1", lateHoldID(106), cfg.Model, lateNow, servedAt)); !errors.Is(err, ErrRoutedRequestAlreadySettled) {
+		t.Fatalf("already settled: want ErrRoutedRequestAlreadySettled, got %v", err)
+	}
+	badFree := passLateAdmission("acct_pl_idem", "pl-bad-free", lateHoldID(107), cfg.Model, lateNow, servedAt)
+	badFree.FreeAccess = true
+	if _, err := store.LateAdmitRoutedHold(ctx, badFree); !errors.Is(err, ErrRoutedInvalid) {
+		t.Fatalf("pass + free_access: want ErrRoutedInvalid, got %v", err)
+	}
+	badVideo := passLateAdmission("acct_pl_idem", "pl-bad-video", lateHoldID(108), cfg.Model, lateNow, servedAt)
+	badVideo.VideoPricingMode = "per_frame"
+	if _, err := store.LateAdmitRoutedHold(ctx, badVideo); !errors.Is(err, ErrRoutedInvalid) {
+		t.Fatalf("pass + video_input: want ErrRoutedInvalid, got %v", err)
+	}
+	badCW := passLateAdmission("acct_pl_idem", "pl-bad-cw", lateHoldID(109), cfg.Model, lateNow, servedAt)
+	badCW.PromptCacheWritePPM = 1_250_000
+	if _, err := store.LateAdmitRoutedHold(ctx, badCW); !errors.Is(err, ErrRoutedInvalid) {
+		t.Fatalf("pass + cache_write: want ErrRoutedInvalid, got %v", err)
+	}
+}
+
+// Card-only Pass subscriber (zero prepaid_balances / promo_credit_balances /
+// account_wallet_links rows) must bypass prepaidKnownTx cleanly and book
+// persisted routed_holds, routed_billing_charges, and pass_usage_hourly rows.
+func TestPassLateAdmitCardOnlyAccountBooksPersistedRows(t *testing.T) {
+	store, cfg := openPassTestStore(t)
+	cfg.Tiers.Pass.FairUseInputWeightPPM = 250_000
+	cfg.Tiers.Pass.FairUseCachedWeightPPM = 5_000
+	store.SetPassPlanConfig(cfg)
+	store.SetRoutedLateAdmitEnabled(true)
+	ctx := context.Background()
+	servedAt := time.Date(2026, 12, 30, 11, 50, 0, 0, time.UTC)
+	lateNow := time.Date(2026, 12, 30, 12, 5, 0, 0, time.UTC)
+
+	mintPassForOfflineTest(t, store, cfg, "acct_card_only", "sub_card_only", PassTierStandard, servedAt)
+	var known int
+	if err := store.db.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = 'acct_card_only')
+    OR EXISTS(SELECT 1 FROM promo_credit_balances WHERE account_id = 'acct_card_only')
+    OR EXISTS(SELECT 1 FROM account_wallet_links WHERE account_id = 'acct_card_only')`).Scan(&known); err != nil || known != 0 {
+		t.Fatalf("expected zero prepaid/promo/wallet rows for card-only account, known=%d err=%v", known, err)
+	}
+
+	in := passLateAdmission("acct_card_only", "card-only-1", lateHoldID(201), cfg.Model, lateNow, servedAt)
+	in.MaxPromptTokens, in.MaxOutputTokens = 800, 200
+	h, err := store.LateAdmitRoutedHold(ctx, in)
+	if err != nil {
+		t.Fatalf("card-only late admit failed: %v", err)
+	}
+	var passInt, offlineInt int
+	var holdBound int64
+	if err := store.db.QueryRowContext(ctx, `SELECT pass_applied, offline, bound_credits FROM routed_holds WHERE hold_id = ?`, h.HoldID).Scan(&passInt, &offlineInt, &holdBound); err != nil {
+		t.Fatalf("read routed_holds: %v", err)
+	}
+	if passInt != 1 || offlineInt != 1 || holdBound != 0 {
+		t.Fatalf("routed_holds = (pass=%d offline=%d bound=%d), want (1 1 0)", passInt, offlineInt, holdBound)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h.HoldID, PromptTokens: 800, CompletionTokens: 200, SettleReason: "completed", Now: lateNow}); err != nil {
+		t.Fatalf("card-only close failed: %v", err)
+	}
+	var chgPass int
+	var chgGross int64
+	if err := store.db.QueryRowContext(ctx, `SELECT pass_applied, gross_credits FROM routed_billing_charges WHERE hold_id = ?`, h.HoldID).Scan(&chgPass, &chgGross); err != nil {
+		t.Fatalf("read routed_billing_charges: %v", err)
+	}
+	if chgPass != 1 || chgGross != 0 {
+		t.Fatalf("routed_billing_charges = (pass=%d gross=%d), want (1 0)", chgPass, chgGross)
+	}
+	var units int64
+	if err := store.db.QueryRowContext(ctx, `SELECT fair_use_units FROM pass_usage_hourly WHERE account_id = 'acct_card_only' AND hour_bucket_ms = ?`, unlimitedHourBucketMs(servedAt.UnixMilli())).Scan(&units); err != nil {
+		t.Fatalf("read pass_usage_hourly: %v", err)
+	}
+	if want := passFairUseUnits(cfg.Tiers.Pass, 800, 0, 200); units != want {
+		t.Fatalf("card-only pass_usage_hourly fair_use_units = %d, want %d", units, want)
+	}
 }
 
 func TestOfflinePassHoldsTakeNoLiveSlots(t *testing.T) {
 	store, cfg := openPassTestStore(t)
 	cfg.Tiers.Pass.MaxConcurrentSlots = 2
+	cfg.Tiers.Pass.UnitsPerPeriod = 10_000
+	cfg.Tiers.Pass.Rolling1hUnitsCap = 10_000
+	cfg.Tiers.Pass.Rolling24hUnitsCap = 10_000
+	cfg.Tiers.Pass.Rolling7dUnitsCap = 10_000
+	cfg.Tiers.Pass.Day1UnitsCap = 10_000
+	cfg.Tiers.Pass.FairUseInputWeightPPM = 250_000
 	store.SetPassPlanConfig(cfg)
 	store.SetRoutedLateAdmitEnabled(true)
 	ctx := context.Background()
 	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	mintPassForOfflineTest(t, store, cfg, "acct_pslots", "sub_pslots", PassTierStandard, now)
 
-	// Open 3 offline Pass holds (exceeding max_concurrent_slots=2).
+	// Open 3 offline Pass holds (exceeding max_concurrent_slots=2, each 1000 provisional units).
 	for i := 1; i <= 3; i++ {
 		in := passLateAdmission("acct_pslots", "pslots-off-"+lateHoldID(i), lateHoldID(i), cfg.Model, now.Add(time.Minute), now)
 		if _, err := store.LateAdmitRoutedHold(ctx, in); err != nil {
 			t.Fatalf("late admit %d: %v", i, err)
 		}
 	}
-	// Live Pass request must still be admitted because offline holds are excluded from live slots.
-	h, err := admitPassTest(t, store, cfg, "acct_pslots", "pslots-live", 100, 100, now.Add(time.Minute))
-	if err != nil || !h.PassApplied {
-		t.Fatalf("live Pass admit behind offline holds: %+v err=%v", h, err)
+	// Live Pass request must still be admitted AND its PassOfflineUnits must ignore the 3 offline holds' provisional units.
+	h, err := admitPassTest(t, store, cfg, "acct_pslots", "pslots-live", 400, 100, now.Add(time.Minute))
+	if err != nil || !h.PassApplied || !h.OfflineEligible || h.PassOfflineUnits != 9_800 {
+		t.Fatalf("live Pass admit behind offline holds: %+v err=%v (want PassOfflineUnits=9800)", h, err)
 	}
 }

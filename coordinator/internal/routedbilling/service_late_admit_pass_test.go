@@ -28,7 +28,7 @@ func TestRoutedBillingServicePassOfflineSnapshotAndLateAdmitWire(t *testing.T) {
 	passCfg.Tiers.Pass.FairUseCachedWeightPPM = 5_000
 	store.SetPassPlanConfig(passCfg)
 
-	now := time.Now().UTC()
+	now := svc.now()
 	if _, _, err := store.CheckAndMintPassInvoice(context.Background(), billing.PassInvoiceInput{
 		InvoiceID: "in_svc_pass_1", SubscriptionID: "sub_svc_pass_1", AccountID: "acct-pass-svc", CustomerID: "cus_svc_1",
 		Tier: billing.PassTierStandard, PaymentIntentID: "pi_svc_pass_1", AmountCents: passCfg.Tiers.Pass.PriceCents,
@@ -36,6 +36,29 @@ func TestRoutedBillingServicePassOfflineSnapshotAndLateAdmitWire(t *testing.T) {
 		Card: billing.PassCardTelemetry{Fingerprint: "fp_svc_pass_1"},
 	}, now); err != nil {
 		t.Fatal(err)
+	}
+
+	// Late admit off: Pass snapshot fields must be omitted.
+	recOff := doReq(t, svc, "svc-token-test", "admit", map[string]any{
+		"account_id": "acct-pass-svc", "request_id": "pass-snap-off", "model": model,
+		"funding": "prepaid", "max_prompt_tokens_bound": 2_000, "max_output_tokens_bound": 500,
+	})
+	if recOff.Code != http.StatusOK {
+		t.Fatalf("admit off: %d %s", recOff.Code, recOff.Body.String())
+	}
+	var rawOff map[string]any
+	if err := json.Unmarshal(recOff.Body.Bytes(), &rawOff); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"offline_eligible", "pass_offline_units", "pass_input_weight_ppm", "pass_cached_weight_ppm", "pass_max_concurrent_slots"} {
+		if _, ok := rawOff[k]; ok {
+			t.Fatalf("%s must be omitted when late_admit.enabled=false: %v", k, rawOff)
+		}
+	}
+	if offHoldID, _ := rawOff["hold_id"].(string); offHoldID != "" {
+		if _, err := store.CloseRoutedHold(context.Background(), billing.RoutedCloseInput{HoldID: offHoldID, SettleReason: "completed", Now: now}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Enable late admit and verify v3 Pass snapshot fields on live admit.
@@ -91,6 +114,11 @@ func TestRoutedBillingServicePassOfflineSnapshotAndLateAdmitWire(t *testing.T) {
 	}
 	if !got.PassApplied || got.PassTier != billing.PassTierStandard || !got.Offline || got.OfflineClass != billing.RoutedOfflineClassPass || got.BoundCredits != 0 {
 		t.Fatalf("unexpected pass late admit response: %+v", got)
+	}
+	// Assert persisted routed_holds row for card-only account.
+	persisted, found, err := store.LookupRoutedHold(context.Background(), svcLateHold)
+	if err != nil || !found || !persisted.PassApplied || !persisted.Offline || persisted.BoundCredits != 0 {
+		t.Fatalf("persisted Pass hold mismatch: found=%v hold=%+v err=%v", found, persisted, err)
 	}
 
 	// Non-Pass account gets 409 late_admit_not_eligible.

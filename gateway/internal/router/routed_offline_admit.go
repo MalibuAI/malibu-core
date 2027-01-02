@@ -799,6 +799,31 @@ func (s *Server) observeRoutedAdmitForOffline(req routedBillingAdmitRequest, res
 	s.observeRoutedAdmitForOfflineSince(req, resp, err, nil)
 }
 
+// clearPassSnapshotMatching clears the account-wide Pass offline snapshot and
+// every cached Pass entry across all keys that matches model or normalizedModel
+// (alias-safe), so a non-Pass live admit (such as PAYG fallback or post-revoke
+// prepaid) on any key or alias immediately stops offline Pass admission.
+func clearPassSnapshotMatching(snap *routedOfflineSnapshot, model, normalizedModel string) {
+	if snap == nil {
+		return
+	}
+	matched := false
+	for _, ks := range snap.keys {
+		for m, entry := range ks.models {
+			if entry.class != routedOfflineClassPass {
+				continue
+			}
+			if m == model || (normalizedModel != "" && entry.rates.normalizedModel == normalizedModel) {
+				delete(ks.models, m)
+				matched = true
+			}
+		}
+	}
+	if matched {
+		snap.passAt = time.Time{}
+	}
+}
+
 // observeRoutedAdmitForOfflineSince keeps the seals noted after mark.
 func (s *Server) observeRoutedAdmitForOfflineSince(req routedBillingAdmitRequest, resp routedBillingAdmitResponse, err *routedBillingHTTPError, mark *routedOfflineSealMark) {
 	since := func(cum, at int64, same bool) int64 {
@@ -888,10 +913,10 @@ func (s *Server) observeRoutedAdmitForOfflineSince(req routedBillingAdmitRequest
 		default:
 			snap.prepaidAt = time.Time{}
 		}
+		if !resp.PassApplied && !resp.FreeAccessApplied && !req.FreeAccess {
+			clearPassSnapshotMatching(snap, req.Model, resp.NormalizedModel)
+		}
 		if ks := snap.keys[req.KeyID]; ks != nil {
-			if prev, ok := ks.models[req.Model]; ok && prev.class == routedOfflineClassPass {
-				snap.passAt = time.Time{}
-			}
 			delete(ks.models, req.Model)
 		}
 		return
@@ -928,6 +953,12 @@ func (s *Server) observeRoutedAdmitForOfflineSince(req routedBillingAdmitRequest
 		snap.applied = mark.seq
 	}
 	snap.version = resp.OfflineAdmitVersion
+	if snap.version < routedOfflineAdmitV3 {
+		// Coordinator rollback (v3 -> v2): drop any cached Pass snapshot so
+		// the gateway never mints offline_class="pass" records against a v2
+		// coordinator.
+		snap.passAt = time.Time{}
+	}
 	snap.lateAdmitMaxCredits = resp.LateAdmitMaxCredits
 	switch class {
 	case routedOfflineClassUnlimited:
@@ -989,8 +1020,8 @@ func (s *Server) observeRoutedAdmitForOfflineSince(req routedBillingAdmitRequest
 			return
 		}
 	}
-	if prev, ok := ks.models[req.Model]; ok && prev.class == routedOfflineClassPass && class != routedOfflineClassPass {
-		snap.passAt = time.Time{}
+	if class != routedOfflineClassPass {
+		clearPassSnapshotMatching(snap, req.Model, resp.NormalizedModel)
 	}
 	ks.models[req.Model] = routedOfflineModelSnap{at: now, class: class, rates: routedOfflineRates{
 		normalizedModel: resp.NormalizedModel,
@@ -1234,6 +1265,9 @@ func (s *Server) tryRoutedOfflineAdmit(req routedBillingAdmitRequest, admitErr *
 		}
 		hold.units, capCredits = units, snap.unlimitedUnits
 	case routedOfflineClassPass:
+		if snap.version < routedOfflineAdmitV3 {
+			return refuseLocked("model_not_eligible")
+		}
 		if stale(snap.passAt) {
 			return refuseLocked("stale_snapshot")
 		}
@@ -1248,7 +1282,10 @@ func (s *Server) tryRoutedOfflineAdmit(req routedBillingAdmitRequest, admitErr *
 		if !ok || units <= 0 {
 			return refuseLocked("bound_invalid")
 		}
-		if left := snap.passUnits - snap.sealedPass - st.units[routedOfflineUnitKey{req.AccountID, routedOfflineClassPass}]; units > left {
+		// Saturating check against int64 underflow on sealed/open sums.
+		used := st.units[routedOfflineUnitKey{req.AccountID, routedOfflineClassPass}]
+		left := snap.passUnits - snap.sealedPass
+		if snap.sealedPass >= snap.passUnits || used >= left || units > left-used {
 			return refuseLocked("over_fair_use")
 		}
 		hold.units, capCredits = units, snap.passUnits

@@ -32,7 +32,7 @@ when both exist.
 | Source | What it shows |
 |---|---|
 | `GET <primary-instance>/admin/replication/status` (monitor or replication key) | `journal_adoption`: `state` (`none`, `blocked`, `pending`, `done`), `reason` (when blocked), `unsealed`, `revalidate_remaining`, `quarantined`, `source_database`, `held_mirror`, `last_error` (`adoption_pass_failed`), and from the promotion `promoted_at`, `promote_mirror_lag_bytes`, `promote_mirror_lag_seconds`, `promote_mirror_last_error`. A pending adoption also counts in `journal_pending` (at least 1) and `journal_quarantined`. |
-| Primary `/metrics` (loopback scraper or read key) | `gateway_settlement_journal_adoption_state{state}`, `gateway_settlement_journal_adoption_blocked{reason}`, `_unsealed`, `_revalidate_remaining`, `_quarantined`, `_age_seconds`, `_held_mirror`, `_pass_failures_total`. The three counts come from the last successful pass: they read 0 after a start until a pass has scanned the mirror and while every pass fails, so the state, not the counts, says whether an adoption is done. |
+| Primary `/metrics` (loopback scraper or read key) | `gateway_settlement_journal_adoption_state{state}`, `gateway_settlement_journal_adoption_blocked{reason}`, `_unsealed`, `_revalidate_remaining`, `_quarantined`, `_age_seconds`, `_held_mirror`, `_pass_failures_total`. `_age_seconds` exists only while pending or blocked and when the marker records a promotion time (not for markers written at a standby start, by an operator, or unreadable ones). The three counts come from the last successful pass: they read 0 after a start until a pass has scanned the mirror and while every pass fails, so the state, not the counts, says whether an adoption is done. |
 | Standby status and `/metrics` | `journal_replica.held_for_adoption`, `held_source_database`, `last_error`; `gateway_settlement_journal_replica_held`, `_lag_seconds`, `_lag_bytes`. |
 | `gateway -journal-status <data-dir>/settlement-journal` | Read-only counts for a journal and the mirror beside it and its held copy (section 9). |
 | `gateway-roll.sh` | Warns on a pending or blocked adoption and on held mirrors in its status checks; names `journal_adoption_pending` when a fence is refused for it. |
@@ -52,8 +52,7 @@ with care:
 So when `promote_mirror_last_error` is set, or `promote_mirror_lag_seconds`
 is more than a few seconds, or absent, reconcile the coordinator's holds and
 bills of that window by hand: the adoption cannot settle effects the mirror
-never received (the coordinator's reapers close their holds in the end, at
-the buyer's expense or Malibu's).
+never received (the coordinator's reapers close their holds in the end).
 
 Suggested alerts:
 

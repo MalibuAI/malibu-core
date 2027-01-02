@@ -1811,12 +1811,21 @@ PY
 # before it deploys or fences anything while the primary still adopts a
 # former primary's settlement journal (its fence would refuse).
 refuse_pending_adoption() {
-  python3 -B - "$tmp_root/repl-status.json" <<'PY' || die "the primary still adopts the former primary's settlement journal (journal_adoption.state=pending); its fence would be refused with journal_adoption_pending. Nothing was deployed or fenced. Wait until journal_adoption.state is done (docs/runbooks/gateway-journal-adoption.md)"
+  local rc=0
+  python3 -B - "$tmp_root/repl-status.json" <<'PY' 2>/dev/null || rc=$?
 import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    ja = json.load(f).get("journal_adoption")
-raise SystemExit(1 if isinstance(ja, dict) and ja.get("state") == "pending" else 0)
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        ja = json.load(f).get("journal_adoption")
+except Exception:
+    raise SystemExit(2)
+raise SystemExit(3 if isinstance(ja, dict) and ja.get("state") == "pending" else 0)
 PY
+  case "$rc" in
+    0) ;;
+    3) die "the primary still adopts the former primary's settlement journal (journal_adoption.state=pending); its fence would be refused with journal_adoption_pending. Nothing was deployed or fenced. Wait until journal_adoption.state is done (docs/runbooks/gateway-journal-adoption.md)" ;;
+    *) die "could not read the primary's replication status to check its journal adoption; nothing was deployed or fenced" ;;
+  esac
 }
 
 do_fence() {

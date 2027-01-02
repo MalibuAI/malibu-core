@@ -115,7 +115,8 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID, viewerAccou
 	for _, m := range visibleVideos {
 		m := m
 		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
-			entry := videoModelEntry(m, created, aliases, s.videoInputReferenceEnabled(m) && !s.videoStartFrameBlocked(m))
+			startOK := s.videoInputReferenceEnabled(m) && !s.videoStartFrameBlocked(m)
+			entry := videoModelEntry(m, created, aliases, startOK, startOK && s.videoEndReferenceEnabled(m))
 			if p := prices.videoPricing(m); p != nil {
 				entry["pricing"] = p
 			}
@@ -201,7 +202,7 @@ func imageModelEntry(m config.RouterBackendImageModelConfig, created int64, alia
 	}
 }
 
-func videoModelEntry(m config.RouterBackendVideoModelConfig, created int64, aliases []string, inputReference bool) map[string]any {
+func videoModelEntry(m config.RouterBackendVideoModelConfig, created int64, aliases []string, inputReference, endReference bool) map[string]any {
 	return map[string]any{
 		"id":                m.ID,
 		"object":            "model",
@@ -220,6 +221,9 @@ func videoModelEntry(m config.RouterBackendVideoModelConfig, created int64, alia
 			// gateway has an https public base for the upstream to fetch
 			// it from (SPEC-006-R033 item 2a).
 			"input_reference": inputReference,
+			// True only where input_reference is true and the model also
+			// accepts an end frame (multipart end_reference).
+			"end_reference": endReference,
 		},
 	}
 }

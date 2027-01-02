@@ -3658,6 +3658,9 @@ var gatewayRetryableByCode = map[string]bool{
 	// Visitor chat at its global cap or daily ceiling: clears as tickets
 	// close or the rolling window moves.
 	"support_chat_busy": true,
+	// A video end frame the upstream refuses from this gateway's URLs: an
+	// operator setting, fixed without the buyer changing the request.
+	"video_end_frame_unavailable": true,
 }
 
 // gatewayPermanentCodes is the explicit "yes, false is correct" allow-list
@@ -3731,6 +3734,9 @@ var gatewayPermanentCodes = map[string]bool{
 	// GET /v1/videos/{id} instead of retrying content or cancel.
 	"video_model_not_found": true, "video_not_found": true, "video_not_ready": true,
 	"video_already_completed": true, "video_expired": true, "video_request_rejected": true,
+	// Upstream refusals of a video end frame: the same frames and model
+	// are refused again.
+	"end_reference_not_supported": true, "video_frame_rejected": true,
 	// #64 video input metering and free-tier gating refusals.
 	"video_input_unpriced": true, "invalid_video_input": true, "video_input_requires_paid_account": true,
 	// #2362: the daily token quota refills only at X-RateLimit-Reset (the

@@ -210,6 +210,20 @@
               "input_reference": { "const": true }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "end_reference": { "const": true }
+            },
+            "required": ["end_reference"]
+          },
+          "then": {
+            "required": ["input_reference"],
+            "properties": {
+              "input_reference": { "const": true }
+            }
+          }
         }
       ],
       "properties": {
@@ -277,6 +291,7 @@
           "type": "string",
           "enum": ["", "form_url", "metadata_content"]
         },
+        "end_reference": { "type": "boolean" },
         "buyer_ref": { "type": "boolean" }
       }
     }

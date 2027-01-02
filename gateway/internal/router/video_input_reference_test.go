@@ -286,7 +286,14 @@ func TestInputRefStoreBudgetsAndCaps(t *testing.T) {
 	if a1 == nil || a2 == nil {
 		t.Fatal("first two reservations refused")
 	}
-	if st.reserve("a", 10*budget, now) != nil {
+	// The per-account cap, on a store of its own so the budget never binds.
+	var capped inputRefStore
+	for i := 0; i < inputRefPerAccount; i++ {
+		if capped.reserve("a", 100*budget, now) == nil {
+			t.Fatalf("reservation %d refused below inputRefPerAccount", i+1)
+		}
+	}
+	if capped.reserve("a", 100*budget, now) != nil {
 		t.Fatal("an account held more than inputRefPerAccount frames")
 	}
 	if st.reserve("b", budget, now) != nil {

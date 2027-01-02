@@ -18,7 +18,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
-// Start frames for image-to-video (SPEC-006-R033 item 2a).
+// Start and end frames for image-to-video (SPEC-006-R033 item 2a).
 //
 // The video upstream takes a start frame only as an https URL it downloads
 // itself; it refuses file uploads and data URLs. The gateway therefore
@@ -28,8 +28,12 @@ import (
 //
 //   - memory: every held frame counts against one global byte budget
 //     (router_backend.video_input_reference_max_total_bytes), and an
-//     account holds at most inputRefPerAccount frames at a time, so uploads
-//     cannot exhaust the gateway's RAM;
+//     account holds at most inputRefPerAccount frames at a time
+//     (inputRefPerAccountEndFrames for a model that takes end frames) and
+//     at most inputRefPerAccountBytes, so uploads cannot exhaust the
+//     gateway's RAM and two accounts cannot fill the default budget. A
+//     create with both a start and an end frame holds two frames, each
+//     with its own reservation;
 //   - lifetime: a frame is dropped when the upstream create fails, when the
 //     job reaches a decided close, after inputRefTTL, or after
 //     inputRefMaxFetches GETs, whichever comes first;
@@ -39,12 +43,23 @@ import (
 const (
 	inputRefPathPrefix = "/v1/videos/input-reference/"
 	inputRefTTL        = 15 * time.Minute
-	inputRefMaxFetches = 5
+	// inputRefMaxFetches bounds the GETs (and HEADs) of one frame. Some
+	// upstreams fetch a frame several times for one job (a probe, a worker
+	// fetch, a retry), so the cap leaves room above the most seen.
+	inputRefMaxFetches = 10
+	// inputRefPerAccount is the frames one account may hold for models
+	// that take start frames only.
 	inputRefPerAccount = 2
+	// inputRefPerAccountEndFrames is the frames one account may hold when
+	// the create's model also takes end frames: a start and an end frame
+	// for each of the default two active video jobs. inputRefPerAccountBytes
+	// still applies, so the extra frames fit only once earlier frames have
+	// shrunk to their real size.
+	inputRefPerAccountEndFrames = 4
 	// inputRefTokenBytes of randomness: 256 bits, base64url without padding.
 	inputRefTokenBytes = 32
 	// inputRefMultipartOverhead covers the text fields and part headers of
-	// a multipart create that carries a start frame.
+	// a multipart create that carries a start or end frame.
 	inputRefMultipartOverhead = 64 << 10
 	// inputRefChunk is the read and storage unit of a frame. A frame is
 	// kept as the chunks it was read into, never copied, so it holds at
@@ -54,6 +69,10 @@ const (
 	// largest frame, plus one byte to detect an oversized one, rounded up
 	// to whole chunks.
 	inputRefReserve = (config.MaxVideoInputReferenceBytes + 1 + inputRefChunk - 1) / inputRefChunk * inputRefChunk
+	// inputRefPerAccountBytes caps what one account reserves or holds: two
+	// frames being read at once, as before end frames. With the default
+	// budget (64 MiB, six reservations) at least three accounts get room.
+	inputRefPerAccountBytes = 2 * inputRefReserve
 	// inputRefReadTimeout bounds reading a create body that carries a
 	// start frame (a JSON or text-only create keeps videoCreateReadTimeout).
 	inputRefReadTimeout = 30 * time.Second
@@ -76,10 +95,11 @@ type inputRef struct {
 
 // inputRefStore holds start frames in memory.
 type inputRefStore struct {
-	mu       sync.Mutex
-	byKey    map[[32]byte]*inputRef
-	reserved int64          // bytes reserved or held, all accounts
-	perAcct  map[string]int // frames reserved or held, per account
+	mu           sync.Mutex
+	byKey        map[[32]byte]*inputRef
+	reserved     int64            // bytes reserved or held, all accounts
+	perAcct      map[string]int   // frames reserved or held, per account
+	perAcctBytes map[string]int64 // bytes reserved or held, per account
 }
 
 // inputRefHandle is a reservation, and after store a held frame. Its
@@ -101,9 +121,15 @@ func newInputRefToken() (string, error) {
 }
 
 // reserve claims room for one frame of up to config.MaxVideoInputReferenceBytes
-// for accountID. It returns nil when the account already holds its share
-// or the global budget is spent.
+// for accountID, holding the account to inputRefPerAccount frames.
 func (st *inputRefStore) reserve(accountID string, budget int64, now time.Time) *inputRefHandle {
+	return st.reserveFor(accountID, budget, now, inputRefPerAccount)
+}
+
+// reserveFor is reserve with the account's frame limit maxFrames. It
+// returns nil when the account already holds maxFrames frames or
+// inputRefPerAccountBytes, or the global budget is spent.
+func (st *inputRefStore) reserveFor(accountID string, budget int64, now time.Time, maxFrames int) *inputRefHandle {
 	token, err := newInputRefToken()
 	if err != nil {
 		return nil
@@ -114,9 +140,10 @@ func (st *inputRefStore) reserve(accountID string, budget int64, now time.Time) 
 	if st.byKey == nil {
 		st.byKey = map[[32]byte]*inputRef{}
 		st.perAcct = map[string]int{}
+		st.perAcctBytes = map[string]int64{}
 	}
 	const want = int64(inputRefReserve)
-	if st.perAcct[accountID] >= inputRefPerAccount || st.reserved+want > budget {
+	if st.perAcct[accountID] >= maxFrames || st.perAcctBytes[accountID]+want > inputRefPerAccountBytes || st.reserved+want > budget {
 		return nil
 	}
 	ref := &inputRef{accountID: accountID, reserved: want, expiresAt: now.Add(inputRefTTL)}
@@ -124,6 +151,7 @@ func (st *inputRefStore) reserve(accountID string, budget int64, now time.Time) 
 	st.byKey[h.key] = ref
 	st.reserved += want
 	st.perAcct[accountID]++
+	st.perAcctBytes[accountID] += want
 	return h
 }
 
@@ -144,6 +172,7 @@ func (st *inputRefStore) store(h *inputRefHandle, chunks [][]byte, contentType s
 		held = h.ref.reserved
 	}
 	st.reserved -= h.ref.reserved - held
+	st.perAcctBytes[h.ref.accountID] -= h.ref.reserved - held
 	h.ref.reserved = held
 	h.ref.data = chunks
 	h.ref.size = size
@@ -204,8 +233,10 @@ func (st *inputRefStore) dropLocked(k [32]byte, ref *inputRef) {
 	st.reserved -= ref.reserved
 	if st.perAcct[ref.accountID] <= 1 {
 		delete(st.perAcct, ref.accountID)
+		delete(st.perAcctBytes, ref.accountID)
 	} else {
 		st.perAcct[ref.accountID]--
+		st.perAcctBytes[ref.accountID] -= ref.reserved
 	}
 	ref.data = nil
 }
@@ -254,6 +285,13 @@ func (s *Server) inputRefPublicBase() string {
 // on this gateway.
 func (s *Server) videoInputReferenceEnabled(m config.RouterBackendVideoModelConfig) bool {
 	return m.InputReference && s.inputRefPublicBase() != ""
+}
+
+// videoEndReferenceEnabled reports whether model m accepts an end frame on
+// this gateway. End frames ride on the start-frame machinery, so they need
+// it enabled too (config validation also requires input_reference).
+func (s *Server) videoEndReferenceEnabled(m config.RouterBackendVideoModelConfig) bool {
+	return m.EndReference && s.videoInputReferenceEnabled(m)
 }
 
 func (s *Server) inputRefURL(h *inputRefHandle) string {
@@ -328,6 +366,18 @@ func (s *Server) anyVideoInputReferenceEnabled() bool {
 func (s *Server) anyVideoInputReferenceEnabledForAccount(accountID string) bool {
 	for _, m := range s.videoModels() {
 		if m.AllowsAccount(accountID) && s.videoInputReferenceEnabled(m) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyVideoEndReferenceEnabledForAccount reports whether some video model
+// the account may use takes end frames, so a create may declare room for
+// two frames.
+func (s *Server) anyVideoEndReferenceEnabledForAccount(accountID string) bool {
+	for _, m := range s.videoModels() {
+		if m.AllowsAccount(accountID) && s.videoEndReferenceEnabled(m) {
 			return true
 		}
 	}

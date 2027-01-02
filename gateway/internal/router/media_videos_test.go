@@ -31,8 +31,10 @@ type videoUpstream struct {
 	contentRedirect string
 	contentHits     int
 	createCode      int
-	jobs            map[string]map[string]any
-	nextID          int
+	// createErrBody, when set, is the body of a createCode answer.
+	createErrBody string
+	jobs          map[string]map[string]any
+	nextID        int
 	// buyerRefs records, per request, "METHOD rest" and the buyer
 	// reference header ("" when absent).
 	buyerRefs [][2]string
@@ -79,7 +81,11 @@ func (u *videoUpstream) handler(t *testing.T) http.HandlerFunc {
 			}
 			if u.createCode != 0 {
 				w.WriteHeader(u.createCode)
-				_, _ = io.WriteString(w, `{"error":{"message":"upstream secret detail"}}`)
+				body := `{"error":{"message":"upstream secret detail"}}`
+				if u.createErrBody != "" {
+					body = u.createErrBody
+				}
+				_, _ = io.WriteString(w, body)
 				return
 			}
 			u.nextID++

@@ -44,6 +44,14 @@ type RouterBackendVideoModelConfig struct {
 	// multipart field input_reference=<url>) or "metadata_content" (JSON
 	// body with metadata.content [{type: image_url, role: first_frame}]).
 	InputReferenceMode string `yaml:"input_reference_mode,omitempty" json:"input_reference_mode,omitempty"`
+	// EndReference lets a create carry an end-frame image (multipart
+	// end_reference), alone or with a start frame. It needs
+	// InputReference: the end frame uses the same memory store, serving
+	// route and fail-closed guardrails. The upstream receives it as the
+	// multipart field end_reference=<url> (form_url) or as a
+	// metadata.content item with role last_frame (metadata_content).
+	// Default false: the upload is refused.
+	EndReference bool `yaml:"end_reference,omitempty" json:"end_reference,omitempty"`
 	// AllowedAccounts, when non-empty, restricts discovery and invocation of
 	// this model strictly to the listed account IDs. Empty allows any account.
 	AllowedAccounts []string `yaml:"allowed_accounts,omitempty" json:"allowed_accounts,omitempty"`
@@ -387,6 +395,9 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 		case "", InputReferenceModeFormURL, InputReferenceModeMetadataContent:
 		default:
 			return fmt.Errorf("%s.input_reference_mode must be %s or %s", field, InputReferenceModeFormURL, InputReferenceModeMetadataContent)
+		}
+		if m.EndReference && !m.InputReference {
+			return fmt.Errorf("%s.end_reference requires input_reference: true", field)
 		}
 		if len(m.Seconds) == 0 {
 			return fmt.Errorf("%s.seconds must list at least one duration", field)

@@ -871,9 +871,15 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 						return videoRequest{}, perr
 					}
 				}
-				h := s.inputRefs.reserve(accountID, s.routerBackend.cfg.VideoInputReferenceTotalBytes(), s.now().UTC())
+				// Only a model that takes end frames lets an account hold a
+				// start and an end frame for each of its jobs.
+				maxFrames := inputRefPerAccount
+				if s.videoEndReferenceEnabled(m) {
+					maxFrames = inputRefPerAccountEndFrames
+				}
+				h := s.inputRefs.reserveFor(accountID, s.routerBackend.cfg.VideoInputReferenceTotalBytes(), s.now().UTC(), maxFrames)
 				if h == nil {
-					return videoRequest{}, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Too many start frames are being processed; retry shortly"}
+					return videoRequest{}, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Too many video frames are being processed; retry shortly"}
 				}
 				// Owned by the parse from here on: the deferred release
 				// drops it on any error.

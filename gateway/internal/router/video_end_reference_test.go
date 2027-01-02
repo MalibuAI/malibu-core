@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -205,6 +206,17 @@ func TestVideoEndReferenceRefusedForModelWithoutIt(t *testing.T) {
 		t.Fatalf("refused end frame reached billing or upstream: admits %d creates %d", len(vr.admits), len(vr.up.creates))
 	}
 	assertInputRefsEmpty(t, vr, "after the refused end frame")
+	// An end frame alone is refused before any reservation: a frame that
+	// was reserved and then refused would count toward the account's
+	// refusal budget.
+	vr = inputRefRig(t, "")
+	rec = vr.createWithFrames(t, framePart{"end_reference", endFramePNG(t)})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "end_reference is not supported for this model") {
+		t.Fatalf("end frame alone to a start-frame-only model: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, counted := vr.srv.mediaRefusalWindows.Load("acct-img"); counted {
+		t.Fatal("the end frame was reserved before it was refused")
+	}
 	// The start frame alone still works on that model.
 	if rec := vr.createWithFrames(t, framePart{"input_reference", framePNG(t)}); rec.Code != http.StatusOK {
 		t.Fatalf("start-only create: %d %s", rec.Code, rec.Body.String())
@@ -257,6 +269,54 @@ func TestVideoEndReferenceReleasesBothFramesOnEveryFailure(t *testing.T) {
 			t.Fatalf("bad seconds: %d %s", rec.Code, rec.Body.String())
 		}
 		assertInputRefsEmpty(t, vr, "after the refused seconds")
+	})
+	t.Run("oversized end frame", func(t *testing.T) {
+		vr := endRefRig(t, "")
+		big := append(append([]byte{}, framePNG(t)...), make([]byte, config.MaxVideoInputReferenceBytes)...)
+		rec := vr.createWithFrames(t, framePart{"input_reference", framePNG(t)}, framePart{"end_reference", big})
+		if rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), "end_reference must be at most 10 MB") {
+			t.Fatalf("oversized end frame: %d %.200s", rec.Code, rec.Body.String())
+		}
+		assertInputRefsEmpty(t, vr, "after the oversized end frame")
+	})
+	t.Run("end frame past the dimension cap", func(t *testing.T) {
+		vr := endRefRig(t, "", func(c *config.Config) {
+			c.RouterBackend.VideoInputReferenceMaxDimension = config.MinVideoInputReferenceMaxDimension
+		})
+		img := image.NewRGBA(image.Rect(0, 0, config.MinVideoInputReferenceMaxDimension+1, 4))
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		rec := vr.createWithFrames(t, framePart{"input_reference", framePNG(t)}, framePart{"end_reference", buf.Bytes()})
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "end_reference must be at most 256x256 pixels") {
+			t.Fatalf("wide end frame: %d %s", rec.Code, rec.Body.String())
+		}
+		assertInputRefsEmpty(t, vr, "after the wide end frame")
+	})
+	t.Run("connection drops mid end frame", func(t *testing.T) {
+		vr := endRefRig(t, "")
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		_ = mw.WriteField("model", "test/video-model")
+		_ = mw.WriteField("prompt", "x")
+		fw, _ := mw.CreateFormFile("input_reference", "s.png")
+		_, _ = fw.Write(framePNG(t))
+		fw, _ = mw.CreateFormFile("end_reference", "e.png")
+		end := endFramePNG(t)
+		_, _ = fw.Write(end)
+		_ = mw.Close()
+		raw := body.Bytes()
+		cut := bytes.Index(raw, end) + len(end)/2
+		req := httptest.NewRequest(http.MethodPost, "/v1/videos", &droppingReader{data: raw[:cut]})
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Authorization", "Bearer "+vr.key)
+		rec := httptest.NewRecorder()
+		vr.srv.Handler().ServeHTTP(rec, req)
+		if rec.Code == http.StatusOK || len(vr.admits) != 0 || len(vr.up.creates) != 0 {
+			t.Fatalf("dropped body: %d, admits %d, creates %d", rec.Code, len(vr.admits), len(vr.up.creates))
+		}
+		assertInputRefsEmpty(t, vr, "after the dropped connection")
 	})
 	t.Run("billing refuses the admit", func(t *testing.T) {
 		// Refused after the parse and before the job exists: only the
@@ -360,22 +420,98 @@ func TestVideoInputReferenceFetchCapIsTen(t *testing.T) {
 	assertInputRefsEmpty(t, vr, "after the fetch cap")
 }
 
-// An account may hold two frames for each of two creates; a fifth frame
-// is refused, and the store budget still applies.
-func TestInputRefStorePerAccountHoldsStartAndEndForTwoJobs(t *testing.T) {
+// At the default budget, three accounts each get room even when the
+// first two try to hold four unstored frames each: an account reserves at
+// most inputRefPerAccountBytes (two frames being read).
+func TestInputRefStoreDefaultBudgetServesThreeAccounts(t *testing.T) {
 	var st inputRefStore
 	now := time.Unix(1_800_000_000, 0)
-	const budget = 100 * inputRefReserve
-	for i := 1; i <= 4; i++ {
-		if st.reserve("a", budget, now) == nil {
-			t.Fatalf("reservation %d of 4 refused", i)
+	budget := (config.RouterBackendConfig{}).VideoInputReferenceTotalBytes()
+	if budget != config.DefaultVideoInputReferenceTotalBytes {
+		t.Fatalf("default budget = %d", budget)
+	}
+	got := map[string]int{}
+	for _, acct := range []string{"a", "b", "c"} {
+		for i := 0; i < inputRefPerAccountEndFrames; i++ {
+			if st.reserveFor(acct, budget, now, inputRefPerAccountEndFrames) != nil {
+				got[acct]++
+			}
 		}
 	}
-	if st.reserve("a", budget, now) != nil {
-		t.Fatal("a fifth frame was reserved for one account")
+	if got["a"] > 2 || got["b"] > 2 {
+		t.Fatalf("one account reserved more than two unstored frames: %v", got)
 	}
-	if st.reserve("b", budget, now) == nil {
-		t.Fatal("another account was refused")
+	if got["c"] < 1 {
+		t.Fatalf("a third account got no room at the default budget: %v", got)
+	}
+}
+
+// Four frames per account only for a model that takes end frames, and only
+// once earlier frames have shrunk to their stored size; a start-frame-only
+// model keeps the account at two however small its frames are.
+func TestInputRefStorePerAccountFrameLimits(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	budget := (config.RouterBackendConfig{}).VideoInputReferenceTotalBytes()
+	tiny := [][]byte{[]byte("tiny")}
+
+	var startOnly inputRefStore
+	for i := 0; i < 2; i++ {
+		h := startOnly.reserveFor("a", budget, now, inputRefPerAccount)
+		if h == nil {
+			t.Fatalf("start-only frame %d refused", i+1)
+		}
+		startOnly.store(h, tiny, "image/png")
+	}
+	if startOnly.reserveFor("a", budget, now, inputRefPerAccount) != nil {
+		t.Fatal("an account without end frames held a third frame")
+	}
+
+	var withEnd inputRefStore
+	for i := 0; i < 4; i++ {
+		h := withEnd.reserveFor("a", budget, now, inputRefPerAccountEndFrames)
+		if h == nil {
+			t.Fatalf("end-frame model: frame %d of 4 refused", i+1)
+		}
+		withEnd.store(h, tiny, "image/png")
+	}
+	if withEnd.reserveFor("a", budget, now, inputRefPerAccountEndFrames) != nil {
+		t.Fatal("an account held a fifth frame")
+	}
+	// Dropping frames frees the account's bytes and frames.
+	withEnd.sweep(now.Add(inputRefTTL))
+	if withEnd.reserveFor("a", budget, now.Add(inputRefTTL), inputRefPerAccountEndFrames) == nil {
+		t.Fatal("the account was not freed by the sweep")
+	}
+	if len(withEnd.perAcctBytes) != 1 || withEnd.perAcctBytes["a"] != inputRefReserve {
+		t.Fatalf("per-account bytes after the sweep = %v", withEnd.perAcctBytes)
+	}
+}
+
+// Through the create path: a start-frame-only model holds an account to two
+// frames; an end-frame model lets it run two creates with both frames.
+func TestVideoFramesPerAccountThroughCreate(t *testing.T) {
+	vr := inputRefRig(t, "")
+	for i := 0; i < 2; i++ {
+		if rec := vr.createWithFrames(t, framePart{"input_reference", framePNG(t)}); rec.Code != http.StatusOK {
+			t.Fatalf("start-only create %d: %d %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	rec := vr.createWithFrames(t, framePart{"input_reference", framePNG(t)})
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "Too many video frames") {
+		t.Fatalf("third start frame for one account: %d %s", rec.Code, rec.Body.String())
+	}
+
+	vr = endRefRig(t, "")
+	for i := 0; i < 2; i++ {
+		if rec := vr.createWithFrames(t, framePart{"input_reference", framePNG(t)}, framePart{"end_reference", endFramePNG(t)}); rec.Code != http.StatusOK {
+			t.Fatalf("start+end create %d: %d %s", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	if _, n := vr.srv.inputRefs.stats(); n != 4 {
+		t.Fatalf("frames held = %d, want 4", n)
+	}
+	if rec := vr.createWithFrames(t, framePart{"end_reference", endFramePNG(t)}); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("fifth frame for one account: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -498,4 +634,19 @@ func TestVideoEndReferenceConfigRequiresInputReference(t *testing.T) {
 	if err != nil || len(hydrated) != 1 || !hydrated[0].EndReference || !hydrated[0].InputReference {
 		t.Fatalf("hydrated = %+v %v", hydrated, err)
 	}
+}
+
+// droppingReader yields data, then fails as a dropped connection does.
+type droppingReader struct {
+	data []byte
+	off  int
+}
+
+func (r *droppingReader) Read(p []byte) (int, error) {
+	if r.off >= len(r.data) {
+		return 0, errors.New("connection reset by peer")
+	}
+	n := copy(p, r.data[r.off:])
+	r.off += n
+	return n, nil
 }

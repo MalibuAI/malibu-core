@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -1195,8 +1196,6 @@ func TestHedgedStream422ImageInputUnsupportedPrefersUnsupportedMedia(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bothArrived := make(chan struct{})
-			primaryWritten := make(chan struct{})
-			var primaryDoneOnce sync.Once
 			var arrivals atomic.Int32
 			signalArrival := func() {
 				if arrivals.Add(1) == 2 {
@@ -1213,24 +1212,11 @@ func TestHedgedStream422ImageInputUnsupportedPrefersUnsupportedMedia(t *testing.
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(tc.primaryStatus)
 				_, _ = io.WriteString(w, tc.primaryBody)
-				if fl, ok := w.(http.Flusher); ok {
-					fl.Flush()
-				}
-				primaryDoneOnce.Do(func() { close(primaryWritten) })
 			}))
 			defer pSrv.Close()
 
 			sSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				signalArrival()
-				if tc.wantPrimaryBroken {
-					select {
-					case <-primaryWritten:
-					case <-time.After(2 * time.Second):
-					}
-					// Wait briefly so tryHedgedStreamPair reads primary's 502 before
-					// secondary's non-failover 422 cancels the primary request.
-					time.Sleep(25 * time.Millisecond)
-				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusUnprocessableEntity)
 				_, _ = io.WriteString(w, `{"error":{"code":"image_input_unsupported","message":"secret upstream detail","retryable":true}}`)
@@ -1284,6 +1270,18 @@ func TestHedgedStream422ImageInputUnsupportedPrefersUnsupportedMedia(t *testing.
 					}},
 				}
 			}, func(s *Server) { srv = s })
+			// The first 422 cancels the other leg. Both answers must arrive
+			// whichever is first, so the legs ignore that cancel here.
+			var answers atomic.Int32
+			client := srv.routerBackend.clientForAttempt(defaultRoutedUpstreamHeaderTimer, true)
+			base := client.Transport
+			client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				resp, err := base.RoundTrip(r.WithContext(context.WithoutCancel(r.Context())))
+				if err == nil {
+					answers.Add(1)
+				}
+				return resp, err
+			})
 			key := createAccountAndKey(t, store, cfg, "acct_hedged_422_img")
 
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+paygTestModel+`","stream":true,"max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`))
@@ -1292,6 +1290,9 @@ func TestHedgedStream422ImageInputUnsupportedPrefersUnsupportedMedia(t *testing.
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 
+			if n := answers.Load(); n != 2 {
+				t.Fatalf("%d upstream answers, want 2", n)
+			}
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
 			}

@@ -34,8 +34,8 @@ func clipBox(typ string, payload ...[]byte) []byte {
 func clipU32(v uint32) []byte { b := make([]byte, 4); binary.BigEndian.PutUint32(b, v); return b }
 
 // testClipMP4 is a minimal MP4 of ms milliseconds: ftyp, moov (mvhd at
-// 1000 ticks per second and one track with one sample of ms ticks), then
-// mdat; pad grows the mdat.
+// 1000 ticks per second and one track with one sample of ms ticks in one
+// chunk), then mdat; pad grows the mdat.
 func testClipMP4(ms uint32, pad int) []byte { return testClipMP4Samples(ms, ms, pad) }
 
 // testClipMP4Samples states ms in its headers over samples lasting
@@ -47,7 +47,8 @@ func testClipMP4Samples(ms, sampleMs uint32, pad int) []byte {
 	mvhd := full("mvhd", clipU32(0), clipU32(0), clipU32(1000), clipU32(ms), make([]byte, 80))
 	tkhd := full("tkhd", clipU32(0), clipU32(0), clipU32(1), clipU32(0), clipU32(ms), make([]byte, 60))
 	mdhd := full("mdhd", clipU32(0), clipU32(0), clipU32(1000), clipU32(ms), make([]byte, 4))
-	stbl := clipBox("stbl", full("stts", clipU32(1), clipU32(1), clipU32(sampleMs)), full("stsz", clipU32(0), clipU32(1)))
+	stbl := clipBox("stbl", full("stts", clipU32(1), clipU32(1), clipU32(sampleMs)), full("stsz", clipU32(0), clipU32(1)),
+		full("stsc", clipU32(1), clipU32(1), clipU32(1), clipU32(1)), full("stco", clipU32(1), clipU32(0)))
 	trak := clipBox("trak", tkhd, clipBox("mdia", mdhd, clipBox("minf", stbl)))
 	return bytes.Join([][]byte{
 		clipBox("ftyp", []byte("isom"), clipU32(0x200), []byte("isommp41")),

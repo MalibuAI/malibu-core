@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
@@ -131,6 +132,76 @@ func (s *Server) notePassNegativeIfUnentitled(accountID, modelID string) {
 		return
 	}
 	s.passEntitled[key] = passEntitlementEntry{entitled: false, until: now.Add(passNegativeEntitlementTTL)}
+}
+
+// passOfflineSlots tracks in-flight Malibu Pass requests per account on this
+// gateway process so offline Pass admits honor the tier's max_concurrent_slots
+// during a coordinator outage without leaking slots past live requests that
+// were already streaming when the outage began.
+type passOfflineSlots struct {
+	mu     sync.Mutex
+	inUse  map[string]int
+}
+
+func (p *passOfflineSlots) track(accountID string) func() {
+	if p == nil || accountID == "" {
+		return func() {}
+	}
+	p.mu.Lock()
+	if p.inUse == nil {
+		p.inUse = make(map[string]int)
+	}
+	p.inUse[accountID]++
+	p.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			if n := p.inUse[accountID] - 1; n > 0 {
+				p.inUse[accountID] = n
+			} else {
+				delete(p.inUse, accountID)
+			}
+			p.mu.Unlock()
+		})
+	}
+}
+
+func (p *passOfflineSlots) tryAcquire(accountID string, limit int) (func(), bool) {
+	if p == nil || accountID == "" || limit <= 0 {
+		return nil, false
+	}
+	p.mu.Lock()
+	if p.inUse[accountID] >= limit {
+		p.mu.Unlock()
+		return nil, false
+	}
+	if p.inUse == nil {
+		p.inUse = make(map[string]int)
+	}
+	p.inUse[accountID]++
+	p.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			p.mu.Lock()
+			if n := p.inUse[accountID] - 1; n > 0 {
+				p.inUse[accountID] = n
+			} else {
+				delete(p.inUse, accountID)
+			}
+			p.mu.Unlock()
+		})
+	}, true
+}
+
+func (p *passOfflineSlots) inFlight(accountID string) int {
+	if p == nil || accountID == "" {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.inUse[accountID]
 }
 
 // passEntitledFor reports whether a recent admit showed accountID entitled to

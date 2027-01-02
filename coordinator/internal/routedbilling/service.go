@@ -446,12 +446,16 @@ type admitResponse struct {
 	LongContextPrefillTiers     *[]longContextTier `json:"long_context_prefill_tiers,omitempty"`
 	UnlimitedOfflineUnits       int64              `json:"unlimited_offline_units,omitempty"`
 	UnlimitedInputWeightPPM     int64              `json:"unlimited_input_weight_ppm,omitempty"`
+	PassOfflineUnits            int64              `json:"pass_offline_units,omitempty"`
+	PassInputWeightPPM          int64              `json:"pass_input_weight_ppm,omitempty"`
+	PassCachedWeightPPM         int64              `json:"pass_cached_weight_ppm,omitempty"`
+	PassMaxConcurrentSlots      int                `json:"pass_max_concurrent_slots,omitempty"`
 	FreeAccessRemainingRequests int64              `json:"free_access_remaining_requests,omitempty"`
 	FreeAccessGlobalRemaining   int64              `json:"free_access_global_remaining,omitempty"`
 	// Offline marks a hold recorded by late admit.
 	Offline bool `json:"offline,omitempty"`
 	// OfflineClass is the late-admit class of an offline hold
-	// ("unlimited", "free_access"; absent for prepaid).
+	// ("unlimited", "free_access", "pass"; absent for prepaid).
 	OfflineClass string `json:"offline_class,omitempty"`
 }
 
@@ -466,8 +470,8 @@ type lateAdmitRequest struct {
 	admitRequest
 	OfflineBoundCredits int64  `json:"offline_bound_credits"`
 	OfflineAdmittedAt   string `json:"offline_admitted_at"`
-	// OfflineClass is "" (prepaid), "unlimited" or "free_access"
-	// (offline_admit_version 2); the zero-bound classes send
+	// OfflineClass is "" (prepaid), "unlimited", "free_access", or "pass"
+	// (offline_admit_version 2/3); the zero-bound classes send
 	// offline_bound_credits 0.
 	OfflineClass string `json:"offline_class,omitempty"`
 }
@@ -593,6 +597,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		resp.UnlimitedOfflineUnits, resp.UnlimitedInputWeightPPM = 0, 0
+		resp.PassOfflineUnits, resp.PassInputWeightPPM, resp.PassCachedWeightPPM, resp.PassMaxConcurrentSlots = 0, 0, 0, 0
 		resp.FreeAccessRemainingRequests, resp.FreeAccessGlobalRemaining = 0, 0
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -912,6 +917,10 @@ func admitResponseFor(hold billing.RoutedHold) admitResponse {
 		KeyRemainingCredits:         hold.KeyRemainingCredits,
 		UnlimitedOfflineUnits:       hold.UnlimitedOfflineUnits,
 		UnlimitedInputWeightPPM:     hold.UnlimitedInputWeightPPM,
+		PassOfflineUnits:            hold.PassOfflineUnits,
+		PassInputWeightPPM:          hold.PassInputWeightPPM,
+		PassCachedWeightPPM:         hold.PassCachedWeightPPM,
+		PassMaxConcurrentSlots:      hold.PassMaxConcurrentSlots,
 		FreeAccessRemainingRequests: hold.FreeAccessRemainingRequests,
 		FreeAccessGlobalRemaining:   hold.FreeAccessGlobalRemaining,
 		Offline:                     hold.Offline,
@@ -938,13 +947,17 @@ func (s *Service) handleLateAdmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	offlineClass := strings.TrimSpace(req.OfflineClass)
-	zeroBoundClass := offlineClass == billing.RoutedOfflineClassUnlimited || offlineClass == billing.RoutedOfflineClassFreeAccess
+	zeroBoundClass := offlineClass == billing.RoutedOfflineClassUnlimited || offlineClass == billing.RoutedOfflineClassFreeAccess || offlineClass == billing.RoutedOfflineClassPass
 	if strings.TrimSpace(req.HoldID) == "" || req.OfflineBoundCredits < 0 || strings.TrimSpace(req.OfflineAdmittedAt) == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "hold_id, offline_bound_credits, and offline_admitted_at are required")
 		return
 	}
 	if offlineClass != "" && !zeroBoundClass {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "offline_class must be unlimited or free_access")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "offline_class must be unlimited, free_access, or pass")
+		return
+	}
+	if offlineClass == billing.RoutedOfflineClassPass && req.OfflineBoundCredits != 0 {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "offline_class pass requires offline_bound_credits == 0")
 		return
 	}
 	if req.OfflineBoundCredits == 0 && !zeroBoundClass {

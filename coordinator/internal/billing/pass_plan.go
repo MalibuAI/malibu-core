@@ -212,6 +212,17 @@ type PassAdmit struct {
 	MaxConcurrentSlots int
 	RPMLimit           int
 	PeriodEndMs        int64
+	// OfflineEligible, OfflineUnits, InputWeightPPM, and CachedWeightPPM are
+	// the offline-admission snapshot (offline_admit_version 3): eligible only
+	// when the subscription is active (not past_due/unpaid/revoked/canceled),
+	// un-paced (abuse_pace_tier == "none"), and not falling back to PAYG.
+	// OfflineUnits is the remaining fair-use units to the nearest active cap
+	// (monthly, day-1, 1h, 24h, 7d) net of open holds and this request's
+	// worst-case units.
+	OfflineEligible bool
+	OfflineUnits    int64
+	InputWeightPPM  int64
+	CachedWeightPPM int64
 }
 
 // PassCardTelemetry holds expanded Stripe card details captured on invoice.paid.
@@ -511,6 +522,24 @@ SELECT COALESCE(SUM(fair_use_units), 0), COALESCE(SUM(requests), 0)
 	return units, requests, nil
 }
 
+// passCoversAtTx reports whether accountID holds an active (not revoked,
+// canceled-past-end, past_due, or unpaid) Pass subscription covering model at
+// t, and returns its tier. Used by zero-bound Pass late admit.
+func (s *Store) passCoversAtTx(ctx context.Context, q allowanceDB, accountID, model, normalizedModel string, t time.Time) (string, bool, error) {
+	cfg := s.PassPlanConfig()
+	if !isPassCoveredModelFor(cfg, model, normalizedModel) {
+		return "", false, nil
+	}
+	sub, active, err := currentPassSubscriptionTx(ctx, q, accountID, utcNow(t).UnixMilli())
+	if err != nil || !active || sub.Status != "active" {
+		return "", false, err
+	}
+	if _, ok := cfg.TierConfig(sub.Tier); !ok {
+		return "", false, nil
+	}
+	return sub.Tier, true, nil
+}
+
 // admitPassCheckTx evaluates Malibu Pass eligibility, hard monthly cap,
 // silent slow-lane pacing, day-1 ramp, nested rolling 1h/24h/7d caps, and
 // exact replica-safe concurrency ceiling inside the caller's BEGIN IMMEDIATE
@@ -518,7 +547,7 @@ SELECT COALESCE(SUM(fair_use_units), 0), COALESCE(SUM(requests), 0)
 // returns PassAdmit{PaygFallback: true}, nil so the caller bills normal
 // prepaid PAYG credits (never stake allowance or offline prepaid); concurrent
 // slot limits (ErrPassSlotsBusy) remain enforced.
-func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanConfig, accountID, model, normalizedModel string, now time.Time) (admit PassAdmit, err error) {
+func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanConfig, accountID, model, normalizedModel string, maxPromptTokens, maxOutputTokens int64, now time.Time) (admit PassAdmit, err error) {
 	if !isPassCoveredModelFor(cfg, model, normalizedModel) {
 		return PassAdmit{}, nil
 	}
@@ -548,9 +577,11 @@ func admitPassCheckTx(ctx context.Context, conn *sql.Conn, cfg config.PassPlanCo
 		return PassAdmit{}, ErrPassSlotsBusy
 	}
 	maxHoldScan := effectiveMaxSlots + 1
+	// Offline Pass holds represent already-served requests waiting for close;
+	// exclude them from live slot and provisional checks (matching Unlimited).
 	holdRows, err := conn.QueryContext(ctx, `
 SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
- WHERE account_id = ? AND status = 'active' AND pass_applied = 1
+ WHERE account_id = ? AND status = 'active' AND pass_applied = 1 AND offline = 0
  LIMIT ?`, accountID, maxHoldScan)
 	if err != nil {
 		return PassAdmit{}, fmt.Errorf("pass: active hold lookup: %w", err)
@@ -576,6 +607,16 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 	}
 	_ = holdRows.Close()
 
+	incomingUnits := passFairUseUnits(tierCfg, max(maxPromptTokens, 0), 0, max(maxOutputTokens, 0))
+	needed := saturatingAddInt64(openProvisionalUnits, incomingUnits)
+	offlineRem := int64(math.MaxInt64)
+	trackOfflineRem := func(capUnits, usedUnits int64) {
+		rem := satAdd(satAdd(capUnits, -usedUnits), -needed)
+		if rem < offlineRem {
+			offlineRem = rem
+		}
+	}
+
 	// 1. Hard monthly stop (opt-in PAYG fallback bypasses the hard stop).
 	if tierCfg.UnitsPerPeriod > 0 && sub.CurrentPeriodStartMs > 0 {
 		periodStartBucket := unlimitedHourBucketMs(sub.CurrentPeriodStartMs)
@@ -589,6 +630,7 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 			}
 			return PassAdmit{}, ErrPassPeriodCapReached
 		}
+		trackOfflineRem(tierCfg.UnitsPerPeriod, periodUnits)
 	}
 
 	// 1b. Slow-lane hourly cap when pacing is active (opt-in PAYG fallback
@@ -633,6 +675,7 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 			}
 			return PassAdmit{}, &PassCapError{Window: "day1", RetryAfter: retry}
 		}
+		trackOfflineRem(tierCfg.Day1UnitsCap, day1Units)
 	}
 
 	// 3. Smooth nested rolling caps (1h uses 1-hour lookback to prevent 2x boundary bursts).
@@ -659,7 +702,12 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 			}
 			return PassAdmit{}, &PassCapError{Window: w.name, RetryAfter: w.retry}
 		}
+		trackOfflineRem(w.capUnits, units)
 	}
+
+	offlineUnits := max(offlineRem, 0)
+	offlineEligible := sub.Status == "active" && !pacingActive && paceTier == PassAbusePaceNone &&
+		offlineUnits > 0 && effectiveMaxSlots > 0
 
 	return PassAdmit{
 		Applied:            true,
@@ -667,6 +715,10 @@ SELECT max_prompt_tokens, max_output_tokens FROM routed_holds
 		MaxConcurrentSlots: effectiveMaxSlots,
 		RPMLimit:           tierCfg.RPMLimit,
 		PeriodEndMs:        sub.CurrentPeriodEndMs,
+		OfflineEligible:    offlineEligible,
+		OfflineUnits:       offlineUnits,
+		InputWeightPPM:     max(tierCfg.FairUseInputWeightPPM, 0),
+		CachedWeightPPM:    max(tierCfg.FairUseCachedWeightPPM, 0),
 	}, nil
 }
 

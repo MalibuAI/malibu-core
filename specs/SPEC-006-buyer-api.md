@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.236 (2027-01-02, journal adoption: copied adopter segments re-checked, promote refuses an unblockable stale marker)
+**Version:** 0.9.237 (2027-01-02, offline admit v3: Malibu Pass `offline_class: "pass"`)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.237 (2027-01-02):** `SPEC-006-R030` item 3: offline admit v3 adds `offline_class: "pass"`, enabled strictly from snapshots with `offline_admit_version >= 3` and `pass_applied: true` (deploy Coordinator before Gateway). Tracks per-`(account, key, model)` Pass offline snapshot (`pass_offline_units`, `pass_input_weight_ppm`, `pass_cached_weight_ppm`, `pass_max_concurrent_slots`, `pass_rpm_limit`, `pass_tier`), cleared on `pass_slots_busy`, `pass_slow_lane_paced`, `pass_period_cap_reached`, `pass_rolling_cap_reached`, `402`, revocation, or any non-Pass live admit (including PAYG fallback). During Coordinator outage, admits Pass locally with `offline_bound_credits: 0` inside the nearest-cap remainder, `passEntitledFor`, and the local per-account Pass slot pool (`passOfflineSlots`, counting both online and offline in-flight Pass streams against `max_concurrent_slots`). Writes an fsynced `EffectRoutedOfflineAdmit` record with `offline_class: "pass"` and `offline_bound_credits: 0`; refuses Pass offline on EHBP. Exposes `gateway_routed_offline_class_units{class="pass"}`.
 
 **Change log v0.9.236 (2027-01-02):** The adoption marker lists the adopter segments the mirror held when it was written (`inherited_adopter_segments`, at promote; the forced route adds those present then; marker version unchanged): their seals are re-checked like the former primary's own and count toward the adopter headroom, and the adopter never writes into one; a marker without the field gets, at the first open, every adopter segment present then, recorded in `adopt.pending`. A promote (not a dry run) refuses with `409 journal_adoption_marker_stuck` before anything commits when a stale `adopt.pending` in the mirror can be neither blocked nor removed; a mirror it found marked ends blocked `stale_marker`. `gateway-roll.sh --mode roll|rollback` without `--standby-url` stops before deploying while the primary's adoption is pending. See "Settlement journal adoption".
 
@@ -7184,6 +7186,18 @@ later phases.
        (the coordinator's fast-lane headroom at the last admit), else
        `over_fair_use`. It runs as a fast-lane Unlimited request (no slot is
        taken; agents from the snapshot).
+     - `pass` (v3, `offline_admit_version >= 3`): bound `0`; worst-case fair-use
+       units are `max_output_tokens + ceil(prompt_bound ×
+       max(pass_input_weight_ppm, pass_cached_weight_ppm) / 1e6)`, and the sum
+       over unsealed and sealed-since-snapshot Pass offline holds must stay
+       within `pass_offline_units` (else `over_fair_use`). Requires
+       `passEntitledFor` (without extending its TTL on offline admits) and a
+       free local Pass slot under `pass_max_concurrent_slots` (tracked across
+       both live online and offline Pass requests; else `pass_slots_busy`
+       without writing a journal record). Refused on EHBP. Cleared on
+       `pass_slots_busy`, `pass_slow_lane_paced`, `pass_period_cap_reached`,
+       `pass_rolling_cap_reached`, `402`, revocation, or any non-Pass live
+       admit (including PAYG fallback).
      - `free_access`: bound `0`; one request each; the account's free
        offline holds not yet sealed must stay below
        `free_access_remaining_requests` and the process's below

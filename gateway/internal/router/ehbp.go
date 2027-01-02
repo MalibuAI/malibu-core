@@ -859,6 +859,7 @@ func (s *Server) admitEHBPPaidOrFree(
 		// lane (SPEC-006-R030 item 3); the bound sets X-Malibu-Max-Tokens.
 		offlineReq := admitReq
 		offlineReq.offlineNoUnlimited = true // Unlimited is refused on EHBP
+		offlineReq.offlineNoPass = true      // Pass is refused on EHBP
 		if offlineResp, ok := s.tryRoutedOfflineAdmit(offlineReq, admitErr, routedOfflineRequestIDRefusal(r)); ok {
 			admitResp, admitErr = offlineResp, nil
 		} else {

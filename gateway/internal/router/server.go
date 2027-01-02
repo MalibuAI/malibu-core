@@ -257,6 +257,7 @@ type Server struct {
 	unlimitedPacedLog   unlimitedPacedLogLimiter
 	unlimitedEntitledMu sync.Mutex
 	unlimitedEntitled   map[unlimitedEntitledKey]unlimitedEntitlementEntry
+	passSlots           passOfflineSlots
 	passEntitledMu      sync.Mutex
 	passEntitled        map[passEntitledKey]passEntitlementEntry
 	// unlimitedBusy caches each account's Unlimited busy behavior as the

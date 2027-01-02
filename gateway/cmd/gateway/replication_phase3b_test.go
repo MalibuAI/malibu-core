@@ -306,7 +306,7 @@ func TestStandbyReadyzMetricsAndManifestParityMismatch(t *testing.T) {
 	}
 
 	// Primary metrics include source hash duration after a pass.
-	pMetrics := primaryReplicationMetrics(sources)
+	pMetrics := primaryReplicationMetrics(sources, nil, time.Now())
 	for _, want := range []string{
 		`gateway_replication_role{role="primary"} 1`,
 		`gateway_replication_source_serving{db="gateway"} 1`,

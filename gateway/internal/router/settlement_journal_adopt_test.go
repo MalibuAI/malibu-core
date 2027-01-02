@@ -123,8 +123,9 @@ func TestJournalAdoptionPendingBlocksFenceAndDemote(t *testing.T) {
 	}
 	srv.replicationFence.carry.Store(false)
 	code, out := call(http.MethodPost, "/admin/replication/fence", `{"drain_timeout_seconds":2}`)
-	if code != http.StatusConflict || out["error"] != "journal_adoption_pending" || out["journal_pending"] != float64(7) || srv.ReplicationFenced() {
-		t.Fatalf("fence %d %v fenced=%v, want 409 journal_adoption_pending without fencing", code, out, srv.ReplicationFenced())
+	if ja, _ := out["journal_adoption"].(map[string]any); code != http.StatusConflict || out["error"] != "journal_adoption_pending" || out["journal_pending"] != float64(7) ||
+		out["fenced"] != false || ja["state"] != JournalAdoptionPending || ja["unsealed"] != float64(3) || srv.ReplicationFenced() {
+		t.Fatalf("fence %d %v fenced=%v, want 409 journal_adoption_pending with the adoption, without fencing", code, out, srv.ReplicationFenced())
 	}
 
 	// Done: the fence goes through; an adoption appearing afterwards blocks

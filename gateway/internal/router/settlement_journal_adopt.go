@@ -113,6 +113,14 @@ type JournalAdoptionStatus struct {
 	HeldMirror bool `json:"held_mirror,omitempty"`
 	// LastError is the last failed pass of a pending adoption.
 	LastError string `json:"last_error,omitempty"`
+	// PromotedAt and the Promote* fields are what the adoption marker
+	// recorded at the promotion (absent when it recorded nothing): the
+	// mirror's lag in bytes and seconds after the final pull, and the
+	// follower's last error code then.
+	PromotedAt              *time.Time `json:"promoted_at,omitempty"`
+	PromoteMirrorLagBytes   *int64     `json:"promote_mirror_lag_bytes,omitempty"`
+	PromoteMirrorLagSeconds *int64     `json:"promote_mirror_lag_seconds,omitempty"`
+	PromoteMirrorLastError  string     `json:"promote_mirror_last_error,omitempty"`
 }
 
 // Pending is what a pending adoption adds to journal_pending: its unsealed

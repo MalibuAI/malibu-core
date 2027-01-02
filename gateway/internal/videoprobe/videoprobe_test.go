@@ -91,8 +91,11 @@ func stbl(pairs ...uint32) []byte {
 
 // mdia is a media box: mdhd at timescale ts, then a sample table.
 func mdia(ts, dur uint32, table []byte) []byte {
-	return mp4Box("mdia", mdhd0(ts, dur), mp4Box("minf", table))
+	return mp4Box("mdia", mdhd0(ts, dur), hdlr("vide"), mp4Box("minf", table))
 }
+
+// hdlr is a handler box of the given type.
+func hdlr(typ string) []byte { return mp4Box("hdlr", u32(0), u32(0), []byte(typ), make([]byte, 13)) }
 
 // track is a complete trak of ms milliseconds: tkhd, mdhd at 1000 ticks
 // per second and one sample of ms ticks.
@@ -132,7 +135,7 @@ func TestProbeMP4(t *testing.T) {
 		{"media longer than movie", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000),
 			trak(tkhd0(2000), mdia(48000, 48000*30, stbl(1, 48000*30)))), mdat(8)}, nil),
 			Info{ContainerMP4, ContentTypeMP4, 30 * time.Second}},
-		// 30 fps video and 48 kHz audio whose samples
+		// 30 fps video and a second track at 48 kHz whose samples
 		// run 0.3 s past the headers: within DurationTolerance, so the
 		// stated 5 s is reported.
 		{"samples within tolerance", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000),
@@ -169,11 +172,11 @@ func TestProbeMP4MediaLongerThanStated(t *testing.T) {
 	if got, err := probe(long); !errors.Is(err, ErrDurationMismatch) {
 		t.Fatalf("stts 45 s under a 2 s header = %+v, %v; want ErrDurationMismatch", got, err)
 	}
-	// A short video track cannot hide a long audio track.
+	// A short track cannot hide a long second track.
 	audio := bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), track(2000),
 		trak(tkhd0(2000), mdia(48000, 96000, stbl(700, 1024)))), mdat(1024)}, nil)
 	if _, err := probe(audio); !errors.Is(err, ErrDurationMismatch) {
-		t.Fatalf("15 s audio samples under 2 s headers: %v, want ErrDurationMismatch", err)
+		t.Fatalf("15 s second-track samples under 2 s headers: %v, want ErrDurationMismatch", err)
 	}
 	// Just past the tolerance is refused; at it is accepted.
 	at := func(ms uint32) []byte {
@@ -327,7 +330,7 @@ func FuzzProbe(f *testing.F) {
 	f.Fuzz(func(t *testing.T, b []byte) {
 		info, err := probe(b)
 		if err != nil {
-			for _, want := range []error{ErrUnknownContainer, ErrMalformed, ErrNoDuration, ErrFragmented, ErrDurationMismatch, ErrUnsupportedTiming, ErrUnsupportedStructure, ErrUnsupportedCodec, ErrTooComplex} {
+			for _, want := range []error{ErrUnknownContainer, ErrMalformed, ErrNoDuration, ErrFragmented, ErrDurationMismatch, ErrUnsupportedTiming, ErrUnsupportedStructure, ErrUnsupportedCodec, ErrNonVideoTrack, ErrTooComplex} {
 				if errors.Is(err, want) {
 					return
 				}
@@ -601,16 +604,16 @@ func TestProbeMP4TimingPlacement(t *testing.T) {
 	// A size no demuxer reads is not a box. Honest metadata and a second
 	// track pass.
 	for name, f := range map[string][]byte{
-		"elst of size 7":  insertBox(t, withUdta, replayElst(func(int) uint32 { return 7 }), append(trak, "udta")...),
-		"ilst with text":  insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9too", mp4Box("data", u32(1), u32(0), []byte("Lavf")))))), "moov"),
-		"audio and video": testFile(t, "av.mp4"),
+		"elst of size 7":   insertBox(t, withUdta, replayElst(func(int) uint32 { return 7 }), append(trak, "udta")...),
+		"ilst with text":   insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9too", mp4Box("data", u32(1), u32(0), []byte("Lavf")))))), "moov"),
+		"two video tracks": testFile(t, "vv.mp4"),
 	} {
 		if got, err := probe(f); err != nil || got.Duration != 2*time.Second {
 			t.Errorf("%s = %+v, %v; want 2 s", name, got, err)
 		}
 	}
-	// The two-track case: an elst in the audio track's minf.
-	av := testFile(t, "av.mp4")
+	// The two-track case: an elst in the second track's minf.
+	av := testFile(t, "vv.mp4")
 	moov := boxChain(t, av, "moov")[0]
 	first := boxChain(t, av, "moov", "trak")[1]
 	second := first[0] + first[1]
@@ -630,7 +633,7 @@ func TestProbeMP4TimingPlacement(t *testing.T) {
 	aMdia := boxChain(t, av[second:], "trak", "mdia")[1]
 	binary.BigEndian.PutUint32(out[second+aMdia[0]:], uint32(aMdia[1]+len(elst)))
 	if got, err := probe(out); !errors.Is(err, ErrUnsupportedStructure) {
-		t.Errorf("elst in the audio track's minf = %+v, %v", got, err)
+		t.Errorf("elst in the second track's minf = %+v, %v", got, err)
 	}
 }
 
@@ -947,6 +950,9 @@ func TestProbeMP4EditTail(t *testing.T) {
 		"pre-roll at the allowance":    {12000, 14000, nil},
 		"pre-roll past the allowance":  {13000, 15000, ErrPreRoll},
 		"598 s of pre-roll before 2 s": {598000, 600000, ErrPreRoll},
+		"pre-roll at the tolerance":    {12500, 14500, nil},
+		"pre-roll 1 ms past it":        {12501, 14501, ErrPreRoll},
+		"pre-roll past 24 h":           {math.MaxInt32, 2000, ErrPreRoll},
 	} {
 		got, err := probe(file(tc.mt, tc.ms))
 		if tc.want == nil && (err != nil || got.Duration != 2*time.Second) {
@@ -994,94 +1000,57 @@ func chunkTable(n uint32) []byte {
 	return bytes.Join([][]byte{mp4Box("stsc", u32(0), u32(1), u32(1), u32(n), u32(1)), mp4Box("stco", u32(0), u32(1), u32(0))}, nil)
 }
 
-// soundEntry is a version 0 sound sample entry of the given format and
-// 16.16 rate, followed by extension boxes.
-func soundEntry(format string, version uint16, rate uint32, ext ...[]byte) []byte {
-	body := make([]byte, 28)
-	binary.BigEndian.PutUint16(body[6:8], 1)
-	binary.BigEndian.PutUint16(body[8:10], version)
-	binary.BigEndian.PutUint16(body[16:18], 1)
-	binary.BigEndian.PutUint16(body[18:20], 16)
-	binary.BigEndian.PutUint32(body[24:28], rate<<16)
-	if version == 1 {
-		body = append(body, bytes.Join([][]byte{u32(1), u32(2), u32(2), u32(2)}, nil)...)
-	}
-	return mp4Box(format, append([][]byte{body}, ext...)...)
+// secondTrack is a 2 s file whose second track has the given mdia
+// children before minf and the given stbl boxes before stts.
+func secondTrack(mdiaHead [][]byte, stsd ...[]byte) []byte {
+	table := mp4Box("stbl", append(append([][]byte{}, stsd...), stts(1, 2000), stsz(1), chunkTable(1))...)
+	m := mp4Box("mdia", append(append([][]byte{mdhd0(1000, 2000)}, mdiaHead...), mp4Box("minf", table))...)
+	return bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), track(2000), trak(tkhd0(2000), m)), mdat(8)}, nil)
 }
 
-// asc packs AudioSpecificConfig fields, each {bits, value}.
-func asc(fields ...[2]uint32) []byte {
-	var out []byte
-	var acc uint64
-	n := 0
-	for _, f := range fields {
-		acc = acc<<f[0] | uint64(f[1])
-		n += int(f[0])
+func TestProbeMP4VideoOnly(t *testing.T) {
+	entry := func(format string, n int) []byte { return mp4Box(format, make([]byte, n)) }
+	stsd := func(entries ...[]byte) []byte {
+		return mp4Box("stsd", u32(0), u32(uint32(len(entries))), bytes.Join(entries, nil))
 	}
-	for n%8 != 0 {
-		acc <<= 1
-		n++
+	avc1, tmcd := stsd(entry("avc1", 78)), stsd(entry("tmcd", 26))
+	h := func(typs ...string) [][]byte {
+		var out [][]byte
+		for _, typ := range typs {
+			out = append(out, hdlr(typ))
+		}
+		return out
 	}
-	for i := n - 8; i >= 0; i -= 8 {
-		out = append(out, byte(acc>>i))
+	// ffmpeg's own file with AAC audio.
+	if got, err := probe(testFile(t, "av.mp4")); !errors.Is(err, ErrAudioTrack) {
+		t.Errorf("av.mp4 = %+v, %v; want ErrAudioTrack", got, err)
 	}
-	return out
-}
-
-// esds wraps an AudioSpecificConfig in ES and decoder descriptors.
-func esds(config []byte) []byte {
-	dsi := append([]byte{5, byte(len(config))}, config...)
-	dcd := append([]byte{4, byte(13 + len(dsi)), 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, dsi...)
-	es := append([]byte{3, byte(3 + len(dcd)), 0, 1, 0}, dcd...)
-	return mp4Box("esds", u32(0), es)
-}
-
-var (
-	lc48k      = asc([2]uint32{5, 2}, [2]uint32{4, 3}, [2]uint32{4, 2}, [2]uint32{3, 0})
-	lc24k      = asc([2]uint32{5, 2}, [2]uint32{4, 6}, [2]uint32{4, 2}, [2]uint32{3, 0})
-	heExplicit = asc([2]uint32{5, 5}, [2]uint32{4, 6}, [2]uint32{4, 2}, [2]uint32{4, 3}, [2]uint32{5, 2}, [2]uint32{3, 0})
-)
-
-// avFile is a 2 s video track plus a second track with the given sample
-// description, media timescale and stts.
-func avFile(stsd []byte, ts uint32, pairs ...uint32) []byte {
-	var n, ticks uint32
-	for i := 0; i+1 < len(pairs); i += 2 {
-		n += pairs[i]
-		ticks += pairs[i] * pairs[i+1]
-	}
-	table := mp4Box("stbl", stsd, stts(pairs...), stsz(n), chunkTable(n))
-	return bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), track(2000),
-		trak(tkhd0(2000), mdia(ts, ticks, table))), mdat(8)}, nil)
-}
-
-func oneEntry(entry ...[]byte) []byte {
-	return mp4Box("stsd", u32(0), u32(uint32(len(entry))), bytes.Join(entry, nil))
-}
-
-func TestProbeMP4AudioRate(t *testing.T) {
-	mp4a := func(config []byte) []byte { return oneEntry(soundEntry("mp4a", 0, 48000, esds(config))) }
-	sowt := func(rate uint32) []byte { return oneEntry(soundEntry("sowt", 0, rate)) }
 	for name, tc := range map[string]struct {
 		file []byte
 		want error
 	}{
-		"AAC LC at its rate": {avFile(mp4a(lc48k), 48000, 93, 1024), nil},
-		"AAC in a wave box":  {avFile(oneEntry(soundEntry("mp4a", 1, 48000, mp4Box("wave", esds(lc48k)))), 48000, 93, 1024), nil},
-		"HE-AAC, explicit":   {avFile(mp4a(heExplicit), 48000, 46, 2048), nil},
-		"HE-AAC, implicit":   {avFile(mp4a(lc24k), 48000, 46, 2048), nil},
-		"PCM at its rate":    {avFile(sowt(48000), 48000, 96000, 1), nil},
-		"timed text":         {avFile(oneEntry(mp4Box("tx3g", make([]byte, 30))), 1000, 1, 2000), nil},
-		"AAC timescale x6":   {avFile(mp4a(lc48k), 288000, 93, 1024), ErrDurationMismatch},
-		"24 kHz AAC as 48":   {avFile(mp4a(lc24k), 48000, 93, 1024), ErrDurationMismatch},
-		"PCM rate 4000":      {avFile(sowt(4000), 48000, 96000, 1), ErrDurationMismatch},
-		"PCM packets":        {avFile(sowt(48000), 48000, 48000, 2), ErrUnsupportedCodec},
-		"PCM version 2":      {avFile(oneEntry(soundEntry("sowt", 2, 48000, make([]byte, 36))), 48000, 96000, 1), ErrUnsupportedCodec},
-		"AC-3":               {avFile(oneEntry(soundEntry("ac-3", 0, 48000)), 48000, 62, 1536), ErrUnsupportedCodec},
-		"two descriptions":   {avFile(oneEntry(soundEntry("mp4a", 0, 48000, esds(lc48k)), soundEntry("mp4a", 0, 48000, esds(lc48k))), 48000, 93, 1024), ErrUnsupportedCodec},
-		"two esds":           {avFile(oneEntry(soundEntry("mp4a", 1, 48000, esds(lc48k), mp4Box("wave", esds(lc24k)))), 48000, 93, 1024), ErrUnsupportedCodec},
-		"AAC without esds":   {avFile(oneEntry(soundEntry("mp4a", 0, 48000)), 48000, 93, 1024), ErrUnsupportedCodec},
-		"no sample entry":    {avFile(nil, 48000, 93, 1024), ErrMalformed},
+		"second video track":         {secondTrack(h("vide"), avc1), nil},
+		"timecode track":             {secondTrack(h("tmcd"), tmcd), nil},
+		"MPEG-4 video with its esds": {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), mp4Box("esds", make([]byte, 20))))), nil},
+		"sound track":                {secondTrack(h("soun"), stsd(entry("mp4a", 28))), ErrAudioTrack},
+		"sound track with avc1":      {secondTrack(h("soun"), avc1), ErrAudioTrack},
+		"subtitle track":             {secondTrack(h("subt"), stsd(entry("tx3g", 30))), ErrNonVideoTrack},
+		"text track":                 {secondTrack(h("text"), stsd(entry("text", 30))), ErrNonVideoTrack},
+		"sbtl track":                 {secondTrack(h("sbtl"), stsd(entry("tx3g", 30))), ErrNonVideoTrack},
+		"closed captions":            {secondTrack(h("clcp"), stsd(entry("c608", 8))), ErrNonVideoTrack},
+		"metadata track":             {secondTrack(h("meta"), stsd(entry("mebx", 8))), ErrNonVideoTrack},
+		"hint track":                 {secondTrack(h("hint"), stsd(entry("rtp ", 8))), ErrNonVideoTrack},
+		"AAC in a video track":       {secondTrack(h("vide"), stsd(entry("mp4a", 28))), ErrUnsupportedCodec},
+		"unknown video format":       {secondTrack(h("vide"), stsd(entry("xyz1", 78))), ErrUnsupportedCodec},
+		"timecode track with avc1":   {secondTrack(h("tmcd"), avc1), ErrUnsupportedCodec},
+		"two sample descriptions":    {secondTrack(h("vide"), stsd(entry("avc1", 78), entry("avc1", 78))), ErrUnsupportedCodec},
+		"stsd version 1":             {secondTrack(h("vide"), mp4Box("stsd", []byte{1, 0, 0, 0}, u32(1), entry("avc1", 78))), ErrUnsupportedCodec},
+		"entry short of stsd":        {secondTrack(h("vide"), mp4Box("stsd", u32(0), u32(1), entry("avc1", 78), make([]byte, 8))), ErrMalformed},
+		"two stsd boxes":             {secondTrack(h("vide"), avc1, avc1), ErrMalformed},
+		"no stsd":                    {secondTrack(h("vide")), ErrMalformed},
+		"no hdlr":                    {secondTrack(nil, avc1), ErrMalformed},
+		"two hdlr":                   {secondTrack(h("vide", "vide"), avc1), ErrMalformed},
+		"short hdlr":                 {secondTrack([][]byte{mp4Box("hdlr", u32(0), u32(0))}, avc1), ErrMalformed},
 	} {
 		got, err := probe(tc.file)
 		if tc.want == nil && (err != nil || got.Duration != 2*time.Second) {
@@ -1090,12 +1059,14 @@ func TestProbeMP4AudioRate(t *testing.T) {
 		if tc.want != nil && !errors.Is(err, tc.want) {
 			t.Errorf("%s = %+v, %v; want %v", name, got, err, tc.want)
 		}
+		// Only a sound track is reported as audio.
+		if tc.want == ErrNonVideoTrack && errors.Is(err, ErrAudioTrack) {
+			t.Errorf("%s = %v; reported as an audio track", name, err)
+		}
 	}
-	// An esds outside its sample entry (ffmpeg reads it wherever it is)
-	// is refused by the placement scan.
-	table := mp4Box("stbl", mp4a(lc48k), stts(93, 1024), stsz(93), chunkTable(93), esds(lc24k))
-	hidden := bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), track(2000),
-		trak(tkhd0(2000), mdia(48000, 93*1024, table))), mdat(8)}, nil)
+	// An esds outside a sample entry (ffmpeg reads it wherever it is) is
+	// refused by the placement scan.
+	hidden := secondTrack(h("vide"), avc1, mp4Box("esds", make([]byte, 20)))
 	if _, err := probe(hidden); !errors.Is(err, ErrUnsupportedStructure) {
 		t.Errorf("esds in stbl: %v; want ErrUnsupportedStructure", err)
 	}

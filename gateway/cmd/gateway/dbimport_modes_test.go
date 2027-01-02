@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/replica"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 )
 
@@ -71,6 +72,42 @@ func TestJournalStatusMode(t *testing.T) {
 				}
 			}
 		}, exitJournalPending, "torn_tails=1"},
+		// The journal mirror beside the journal: a standby's mirror has
+		// effects in flight and passes; one awaiting adoption fails.
+		{"standby mirror", func(t *testing.T, dir string) {
+			standbyMirror(t, dir)
+		}, exitOK, "settlement-journal-replica: adoption=none reason= source_database=0123456789ab unsealed=1"},
+		{"pending mirror", func(t *testing.T, dir string) {
+			writeMirrorFile(t, standbyMirror(t, dir), replica.JournalAdoptPendingFile, `{"v":1,"source_database":"0123456789ab"}`)
+		}, exitJournalPending, "settlement-journal-replica: adoption=pending reason= source_database=0123456789ab unsealed=1"},
+		{"unreadable blocked mirror", func(t *testing.T, dir string) {
+			writeMirrorFile(t, standbyMirror(t, dir), replica.JournalAdoptBlockedFile, `{`)
+		}, exitJournalPending, "adoption=blocked reason=marker_unreadable"},
+		{"both markers", func(t *testing.T, dir string) {
+			mirror := standbyMirror(t, dir)
+			writeMirrorFile(t, mirror, replica.JournalAdoptPendingFile, `{"v":1,"source_database":"0123456789ab"}`)
+			writeMirrorFile(t, mirror, replica.JournalAdoptBlockedFile, `{"v":1,"reason":"stale_marker","source_database":"0123456789ab"}`)
+		}, exitJournalPending, "settlement-journal-replica: adoption=blocked reason=stale_marker"},
+		{"unknown marker version", func(t *testing.T, dir string) {
+			writeMirrorFile(t, standbyMirror(t, dir), replica.JournalAdoptPendingFile, `{"v":2,"reason":"x"}`)
+		}, exitJournalPending, "adoption=pending reason=marker_unreadable"},
+		{"marker is a directory", func(t *testing.T, dir string) {
+			os.Mkdir(filepath.Join(standbyMirror(t, dir), replica.JournalAdoptPendingFile), 0o700)
+		}, exitJournalPending, "adoption=pending reason=marker_unreadable"},
+		{"oversized marker", func(t *testing.T, dir string) {
+			writeMirrorFile(t, standbyMirror(t, dir), replica.JournalAdoptBlockedFile, `{"v":1,"reason":"`+strings.Repeat("x", 64<<10)+`"}`)
+		}, exitJournalPending, "adoption=blocked reason=marker_unreadable"},
+		{"mirror path is a file", func(t *testing.T, dir string) {
+			writeMirrorFile(t, filepath.Dir(dir), replica.JournalMirrorDirName, "x")
+		}, exitFailed, "absent unsealed=0"},
+		{"held blocked mirror", func(t *testing.T, dir string) {
+			held := replica.JournalMirrorHeldDir(standbyMirror(t, dir))
+			writeMirrorFile(t, held, replica.JournalAdoptBlockedFile, `{"v":1,"reason":"peer_answered","source_database":"0123456789ab"}`)
+		}, exitJournalPending, "settlement-journal-replica.held: adoption=blocked reason=peer_answered"},
+		{"held mirror without marker", func(t *testing.T, dir string) {
+			held := replica.JournalMirrorHeldDir(standbyMirror(t, dir))
+			writeMirrorFile(t, held, replica.JournalMirrorSourceFile, `{"v":1,"database_id":"0123456789ab","generation":1,"last_generation":1}`)
+		}, exitJournalPending, "adoption=blocked reason=held_while_standby source_database=0123456789ab"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -95,6 +132,30 @@ func TestJournalStatusMode(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// standbyMirror makes the journal mirror beside the journal dir, as a
+// standby keeps it: one effect in flight, no marker.
+func standbyMirror(t *testing.T, dir string) string {
+	t.Helper()
+	mirror := filepath.Join(filepath.Dir(dir), replica.JournalMirrorDirName)
+	openTestJournal(t, mirror).WriteEffect(journal.Record{AccountID: "a", RequestID: "r1"})
+	writeMirrorFile(t, mirror, replica.JournalMirrorSourceFile, `{"v":1,"database_id":"0123456789ab","generation":1,"last_generation":1}`)
+	// Looser than the follower's 0600: the check must not tighten it.
+	if err := os.Chmod(filepath.Join(mirror, replica.JournalMirrorSourceFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return mirror
+}
+
+func writeMirrorFile(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 

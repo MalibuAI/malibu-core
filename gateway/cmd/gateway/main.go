@@ -49,7 +49,7 @@ func main() {
 	exportDB := flag.String("export-db", "", "operator: encrypt an online snapshot of this gateway.db (with -export-out) and exit")
 	exportOut := flag.String("export-out", "", "operator: ciphertext output path for -export-db (must not exist)")
 	exportTmp := flag.String("export-tmp", "", "operator: private directory for -export-db's temporary plaintext snapshot (default: the source database's directory; shared temp dirs are refused)")
-	journalStatus := flag.String("journal-status", "", "read-only: print unsealed/quarantined settlement-journal counts for a journal dir; exit 0 only when both are 0, else 3")
+	journalStatus := flag.String("journal-status", "", "read-only: print unsealed/quarantined settlement-journal counts for a journal dir and the journal mirror beside it; exit 0 only when both are 0 and no mirror awaits adoption, else 3")
 	importDB := flag.Bool("import-db", false, "TEE one-shot: import an encrypted gateway.db into storage.db_path from DB_IMPORT_* env, then exit")
 	peerKeyInit := flag.Bool("peer-key-init", false, "TEE one-shot: derive the peer replication key seed from the dstack socket into MACPROVIDER_PEER_KEY_OUT, then exit")
 	promoteMode := flag.Bool("promote", false, "operator: promote verified standby replica database copies to primary identities and exit")

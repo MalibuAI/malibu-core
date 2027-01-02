@@ -18,7 +18,7 @@ It uses three modes of the gateway binary:
 
 | Mode | Runs on | Effect |
 |---|---|---|
-| `gateway -journal-status <dir>` | operator, next to production | Read-only. Prints the settlement-journal counts. Exit 0 only when nothing is unsealed, quarantined, unreadable or torn; otherwise 3. |
+| `gateway -journal-status <dir>` | operator, next to production | Read-only. Prints the settlement-journal counts and the journal mirror beside `<dir>` (`settlement-journal-replica`, and its `.held` copy). Exit 0 only when nothing is unsealed, quarantined, unreadable or torn and no mirror awaits adoption; otherwise 3. |
 | `gateway -export-db <src.db> -export-out <file> [-export-tmp <dir>]` | operator, next to production | Takes a consistent online snapshot of `<src.db>` (never writes its pages), encrypts it under a fresh random key, writes `<file>`, and prints `DB_IMPORT_KEY` and `DB_IMPORT_SHA256`. |
 | `gateway -config <gateway.yaml> -import-db` | CVM, one-shot, before the gateway, on every boot | Imports when configured and the volume is empty. With the values blank it exits 0 and only clears its own leftover files (temp files, marker, an old boot proof); with the values set over an existing database it exits 0 only if that database carries this import's record, and refuses otherwise. |
 
@@ -56,8 +56,18 @@ instance lock files.
    ```
 
    All three must exit 0 (an absent directory prints `absent` and counts as
-   clean). The check never takes an instance lock and never writes, so it is
-   safe next to a running gateway. Unsealed or quarantined effects are money
+   clean). A journal mirror awaiting adoption (`adoption=pending` or
+   `blocked`, or a held mirror) also exits 3. Let a pending adoption
+   finish, or adopt a blocked mirror; one blocked as `source_mismatch`,
+   `archived_during_promote` or `source_unknown` can only be discarded. A
+   discarded mirror is no longer reported, so its effects must be settled
+   by hand before the export. The mirror is looked up beside
+   `<dir>`, which matches the default layout (journal directories and
+   `settlement-journal-replica` beside the database); with a custom
+   `settlement.journal_dir`, also run it on
+   `<database-dir>/settlement-journal` so the mirror beside the database
+   is read. The check never takes an instance lock and never writes, so it
+   is safe next to a running gateway. Unsealed or quarantined effects are money
    that has not reached `gateway.db`; an unreadable line or a torn tail (a
    crash mid-append whose recovery has not run) may hide one.
 

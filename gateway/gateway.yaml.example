@@ -407,8 +407,8 @@ cors:
 #       # discovery_enrich: true
 #       response_format: true
 #
-#   # Example: route to FLOP Network decentralized NVIDIA miners via local
-#   # gateway/cmd/flop-bridge (requires per-model entries in coordinator rewards.rate_card).
+#   # Example: route to FLOP Network decentralized NVIDIA miners via standalone
+#   # MalibuAI/malibu-flop-bridge (requires per-model entries in coordinator rewards.rate_card).
 #   #   - id: Qwen/Qwen3-14B
 #   #     upstream_id: qwen/qwen3-14b
 #   #     owned_by: Qwen

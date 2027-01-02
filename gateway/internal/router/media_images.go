@@ -820,9 +820,9 @@ func (s *Server) callMediaBilling(ctx context.Context, path string, payload any,
 	case "model_not_allowed_for_key":
 		e.status, e.typ, e.code, e.msg = http.StatusForbidden, "permission_error", "model_not_allowed_for_key", keyModelNotAllowedMessage
 	case "child_key_forbidden":
-		e.status, e.typ, e.code, e.msg = http.StatusForbidden, "permission_error", "child_key_forbidden", "This operation is not allowed for reseller child keys"
+		e.status, e.typ, e.code, e.msg = http.StatusForbidden, "permission_error", "child_key_forbidden", "This operation is not allowed for this API key"
 	case "reseller_suspended":
-		e.status, e.typ, e.code, e.msg = http.StatusForbidden, "permission_error", "reseller_suspended", "This reseller account is not active"
+		e.status, e.typ, e.code, e.msg = http.StatusForbidden, "permission_error", "reseller_suspended", "This account is not active"
 	case "media_billing_unsupported":
 		e.status, e.typ, e.code, e.msg = http.StatusForbidden, "permission_error", "media_billing_unsupported", "Account billing mode is unsupported for image generation"
 	}

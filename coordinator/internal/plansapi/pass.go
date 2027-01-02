@@ -455,6 +455,10 @@ func (h *PassAdminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.servePace(w, r)
 	case AdminPassNonstopExemptionPath:
 		h.serveNonstopExemption(w, r)
+	case AdminPassNonstopNonRenewalsPath:
+		h.serveNonstopNonRenewals(w, r)
+	case AdminPassNonstopUndoPath:
+		h.serveNonstopUndo(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}

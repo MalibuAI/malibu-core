@@ -441,7 +441,14 @@ func (s *Server) RunPassNonstopNotifier(ctx context.Context) {
 		return
 	}
 	s.runTransactionalMail(ctx, "pass nonstop", func(store notifications.PaymentEmailStore, sender notifications.Sender, lookup notifications.PaymentRecipientLookup) (*notifications.PaymentEmailRunner, error) {
-		return notifications.NewPassNonstopRunner(cfg, store, sender, s.fetchPassNonstopNotices, lookup, s.notificationsPaused)
+		log, ok := s.store.(interface {
+			PaymentEmailSent(ctx context.Context, eventID, template string) (bool, error)
+		})
+		if !ok {
+			return nil, errors.New("store does not report sent emails")
+		}
+		warnings := notifications.PassNonstopWarnings{Sent: log.PaymentEmailSent, Report: s.reportPassNonstopWarning}
+		return notifications.NewPassNonstopRunner(cfg, store, sender, s.fetchPassNonstopNotices, warnings, lookup, s.notificationsPaused)
 	})
 }
 
@@ -451,6 +458,33 @@ func (s *Server) fetchPassNonstopNotices(ctx context.Context, afterID int64, lim
 	}
 	err := s.fetchUnlimitedMailPage(ctx, passNonstopNoticesPath, url.Values{}, afterID, limit, &out)
 	return out.Notices, err
+}
+
+// reportPassNonstopWarning tells the coordinator that the slowdown email of
+// notice id was sent.
+func (s *Server) reportPassNonstopWarning(ctx context.Context, id int64) error {
+	base, token := strings.TrimRight(s.coordinatorBuyerURL(), "/"), s.cfg.Coordinator.UpstreamCoordinatorBearer()
+	if s.client == nil || base == "" || token == "" {
+		return errors.New("coordinator " + passNonstopNoticesPath + " unavailable")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
+	defer cancel()
+	req, err := newInternalUpstreamRequest(reqCtx, http.MethodPost, base+passNonstopNoticesPath, passNonstopNoticesPath, []byte(`{"id":`+strconv.FormatInt(id, 10)+`}`))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	if resp.StatusCode != http.StatusOK {
+		return errors.New("coordinator " + passNonstopNoticesPath + " status " + strconv.Itoa(resp.StatusCode))
+	}
+	return nil
 }
 
 // RunPassWaitlistNotifier emails people on the Pass waitlist until ctx ends.

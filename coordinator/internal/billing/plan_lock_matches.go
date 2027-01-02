@@ -29,8 +29,10 @@ import (
 const lockCountsSQL = `(matched_ban_id + matched_lock_id = 0 OR ` + banMatchingOnSQL + `)`
 
 // matchingLockSQL is an active non-renewal without a ban, decided by an operator
-// for this account: the only kind of lock that matches other accounts.
-const matchingLockSQL = `l.released_at_utc = '' AND l.source = 'operator' AND l.ban_id = 0 AND l.matched_ban_id = 0 AND l.matched_lock_id = 0`
+// for this account: the only kind of lock that matches other accounts. Nobody
+// decided a lock of the nonstop rule, so it stays on its own account.
+const matchingLockSQL = `l.released_at_utc = '' AND l.source = 'operator' AND l.ban_id = 0 AND l.matched_ban_id = 0 AND l.matched_lock_id = 0
+   AND NOT EXISTS (SELECT 1 FROM pass_nonstop_non_renewals nn WHERE nn.lock_id = l.id AND nn.lock_id > 0)`
 
 const planLockMatchSchema = `
 CREATE TABLE IF NOT EXISTS plan_lock_signals (

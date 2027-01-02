@@ -2,6 +2,7 @@ package notifications
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -74,7 +75,14 @@ func TestPassNonstopRunner(t *testing.T) {
 		return PaymentRecipient{Email: "buyer@example.com", Eligible: a == "acct_ok"}, nil
 	}
 	st, snd := &memPaymentEmailStore{rows: map[string]string{}}, &paymentRecordingSender{}
-	r, err := NewPassNonstopRunner(cfg, st, snd, fetch, lookup, nil)
+	var reported []int64
+	warnings := PassNonstopWarnings{
+		Sent: func(_ context.Context, id, tmpl string) (bool, error) {
+			return st.rows[id+"|"+tmpl] == storage.EmailStatusSent, nil
+		},
+		Report: func(_ context.Context, id int64) error { reported = append(reported, id); return nil },
+	}
+	r, err := NewPassNonstopRunner(cfg, st, snd, fetch, warnings, lookup, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,13 +100,36 @@ func TestPassNonstopRunner(t *testing.T) {
 	if st.rows["passnonstop:1|"+storage.EmailTemplatePassNonstop] != storage.EmailStatusSent {
 		t.Fatalf("log %v", st.rows)
 	}
+	if len(reported) != 0 {
+		t.Fatalf("reported before the send: %v", reported)
+	}
 	if res, err := r.RunOnce(ctx); err != nil || res.Sent != 0 || res.AlreadyClaimed != 2 {
 		t.Fatalf("repeat %+v %v", res, err)
+	}
+	// Only emails that went out count as a warning, not the one without an address.
+	if !slices.Equal(reported, []int64{1, 3}) {
+		t.Fatalf("reported %v", reported)
 	}
 
 	// The email names two and three days, so other limits send nothing.
 	notices[0].ReleaseDays, st.rows = 4, map[string]string{}
 	if res, err := r.RunOnce(ctx); err == nil || res.Sent != 0 || len(snd.msgs) != 2 {
 		t.Fatalf("other limits %+v %v", res, err)
+	}
+}
+
+func TestPassNonstopNonRenewalWording(t *testing.T) {
+	end := time.Date(2027, 2, 3, 4, 5, 0, 0, time.UTC)
+	subject, h, txt := RenderPassNonstopNonRenewal(end)
+	if subject != "Your Malibu Pass will not renew" {
+		t.Fatal(subject)
+	}
+	for _, want := range []string{"February 3, 2027, 04:05 UTC", "It happened again", "at the slower speed", "You can still use Unlimited", "reply to this email"} {
+		if !strings.Contains(txt, want) || !strings.Contains(strings.ReplaceAll(h, "&#39;", "'"), want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(txt+h, "{{") || strings.Contains(txt, "**") {
+		t.Fatal("unfilled template")
 	}
 }

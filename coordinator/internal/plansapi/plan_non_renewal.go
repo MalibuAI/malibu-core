@@ -41,6 +41,7 @@ const PlanNonRenewalNoticesPath = "/internal/plans/non-renewal-notices"
 type PlanRenewalLocker interface {
 	LockPlanRenewal(ctx context.Context, accountID, plan, note string) (changed bool, err error)
 	BanSubscriptions(ctx context.Context, accountID, mode, note string) (changed bool, err error)
+	UndoPassNonstopNonRenewal(ctx context.Context, accountID string, exemptUntil time.Time, note string) (changed bool, err error)
 }
 
 // PlanNonRenewalHandler serves the subscription refusal routes.

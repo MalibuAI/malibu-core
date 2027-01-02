@@ -496,6 +496,13 @@ func (s *Store) HasPaymentEmail(ctx context.Context, eventID, template string, n
 	return err == nil, err
 }
 
+// PaymentEmailSent reports whether the email for (eventID, template) was sent.
+func (s *Store) PaymentEmailSent(ctx context.Context, eventID, template string) (bool, error) {
+	var sent bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM payment_email_log WHERE event_id = ? AND template = ? AND status = 'sent')`, eventID, template).Scan(&sent)
+	return sent, err
+}
+
 // ReleasePaymentEmailClaim deletes an un-sent in-flight claim row
 // (status = 'claimed' and empty provider_message_id) so a retryable error can
 // be retried on the next poll. Terminal 'failed', 'sent', and 'skipped' rows

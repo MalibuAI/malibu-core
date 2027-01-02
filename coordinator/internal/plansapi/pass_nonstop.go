@@ -8,6 +8,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/prepaid"
 )
 
 // PassNonstopNoticesPath mounts the read-only internal query the gateway uses
@@ -18,8 +19,15 @@ const PassNonstopNoticesPath = "/internal/plans/pass-nonstop-notices"
 // given time.
 const AdminPassNonstopExemptionPath = "/admin/plans/pass/nonstop-exemption"
 
-// NewPassNonstopNoticesHandler serves GET /internal/plans/pass-nonstop-notices
-// behind internal gateway bearer auth. It returns ids, the tier and times only.
+// Non-renewals that the nonstop rule decided after a warning, and their undo.
+const (
+	AdminPassNonstopNonRenewalsPath = "/admin/plans/pass/nonstop-non-renewals"
+	AdminPassNonstopUndoPath        = "/admin/plans/pass/nonstop-non-renewals/undo"
+)
+
+// NewPassNonstopNoticesHandler serves /internal/plans/pass-nonstop-notices
+// behind internal gateway bearer auth. GET returns ids, the tier and times only.
+// POST {"id"} reports that the email of one notice was sent.
 func NewPassNonstopNoticesHandler(deps UnlimitedNudgeDeps) http.Handler {
 	if deps.Now == nil {
 		deps.Now = func() time.Time { return time.Now().UTC() }
@@ -29,13 +37,17 @@ func NewPassNonstopNoticesHandler(deps UnlimitedNudgeDeps) http.Handler {
 			writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 			return
 		}
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			w.Header().Set("Allow", "GET, POST")
 			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 			return
 		}
 		if deps.Store == nil {
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Plans service unavailable")
+			return
+		}
+		if r.Method == http.MethodPost {
+			servePassNonstopSent(w, r, deps)
 			return
 		}
 		q := r.URL.Query()
@@ -53,6 +65,117 @@ func NewPassNonstopNoticesHandler(deps UnlimitedNudgeDeps) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "notices": notices})
 	})
+}
+
+func servePassNonstopSent(w http.ResponseWriter, r *http.Request, deps UnlimitedNudgeDeps) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req struct {
+		ID int64 `json:"id"`
+	}
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
+		return
+	}
+	err := deps.Store.RecordPassNonstopWarning(r.Context(), req.ID, deps.Now().UTC())
+	switch {
+	case errors.Is(err, billing.ErrPlanInvalidInput):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "id must name a slowdown by the nonstop rule")
+	case err != nil:
+		deps.Logger.Warn().Err(err).Int64("id", req.ID).Msg("pass nonstop warning not recorded")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not record the sent email")
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	}
+}
+
+// serveNonstopNonRenewals lists the newest cases; with account_id only those of
+// one account, with its use by hour, to check what a customer replies.
+func (h *PassAdminHandler) serveNonstopNonRenewals(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if h.deps.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "pass_non_renewals_unavailable", "Pass non-renewals are unavailable")
+		return
+	}
+	accountID := ""
+	if q := r.URL.Query(); q.Has("account_id") {
+		if accountID = q.Get("account_id"); !accountIDPattern.MatchString(accountID) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_account", "Invalid account")
+			return
+		}
+	}
+	cases, err := h.deps.Store.PassNonstopNonRenewals(r.Context(), accountID)
+	out := map[string]any{"mode": h.deps.Store.PassNonRenewalMode(), "cases": cases}
+	if err == nil && accountID != "" {
+		out["use"], err = h.deps.Store.PassUseByHour(r.Context(), accountID, h.now())
+	}
+	if err != nil {
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("pass non-renewals query failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "pass_non_renewals_failed", "Could not read the Pass non-renewals")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// serveNonstopUndo lifts a non-renewal by the nonstop rule.
+func (h *PassAdminHandler) serveNonstopUndo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if h.deps.Store == nil || h.deps.RenewalLocker == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "pass_undo_unavailable", "The undo is unavailable")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	var req struct {
+		AccountID      string `json:"account_id"`
+		ExemptUntilUTC string `json:"exempt_until_utc"`
+		Note           string `json:"note"`
+	}
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Invalid JSON body")
+		return
+	}
+	const invalid = "account_id, note and exempt_until_utc (RFC 3339, in the future, at most 366 days ahead) are required"
+	until, err := time.Parse(time.RFC3339, strings.TrimSpace(req.ExemptUntilUTC))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", invalid)
+		return
+	}
+	changed, err := h.deps.RenewalLocker.UndoPassNonstopNonRenewal(r.Context(), req.AccountID, until, req.Note)
+	h.deps.Logger.Warn().Err(err).Str("account_id", req.AccountID).Bool("changed", changed).Msg("pass nonstop non-renewal undo")
+	renewal := ""
+	switch {
+	case err == nil:
+	case errors.Is(err, billing.ErrPlanInvalidInput):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", invalid)
+		return
+	case errors.Is(err, billing.ErrPassNonRenewalNotFound):
+		writeError(w, http.StatusNotFound, "invalid_request_error", "non_renewal_not_found", "The nonstop rule stopped no renewal of this account")
+		return
+	case errors.Is(err, billing.ErrAllSubscriptionsRefused):
+		writeError(w, http.StatusConflict, "invalid_request_error", "all_subscriptions_refused", `All subscriptions are refused for this account. Nothing was changed. Clear plan "all" first`)
+		return
+	case errors.Is(err, prepaid.ErrPassNotResumable):
+		renewal = "The undo is saved, but renewal could not be turned back on for this Pass. The customer can buy a new one when it ends"
+	case errors.Is(err, prepaid.ErrStripeUpstream), errors.Is(err, prepaid.ErrPassCardUnavailable):
+		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "The undo is saved, but renewal is not turned back on in Stripe yet. Send the same request again, which is safe")
+		return
+	default:
+		writeError(w, http.StatusServiceUnavailable, "server_error", "pass_undo_failed", "Could not finish the undo; check the account's state before you repeat it")
+		return
+	}
+	cases, err := h.deps.Store.PassNonstopNonRenewals(r.Context(), req.AccountID)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "pass_undo_failed", "The undo is saved, but the account's state could not be read")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"changed": changed, "warning": renewal, "cases": cases})
 }
 
 type adminPassExemptionRequest struct {

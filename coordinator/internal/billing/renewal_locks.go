@@ -167,6 +167,8 @@ type PlanNonRenewalNotice struct {
 	// Source is "operator" while an operator lock refuses to sell the plan again,
 	// also when an automatic lock came first; otherwise "automatic".
 	Source string `json:"source"`
+	// Reason is "nonstop_use" when the nonstop rule decided it after a warning.
+	Reason string `json:"reason,omitempty"`
 }
 
 // ValidRenewalLockPlan reports whether plan can be locked.
@@ -671,9 +673,11 @@ SELECT id, account_id, plan, source, mode, stripe_subscription_id, note, locked_
 // are compared by the second, as Stripe has them. The indexes on the locks are
 // fixed: with statistics SQLite would walk the whole table.
 const planNonRenewalNoticesSQL = `
-SELECT id, account_id, tier, CASE WHEN ended THEN 'now' ELSE 'period_end' END, CASE WHEN ended THEN ended_ms ELSE runs_to_ms END, locked_at_utc, banned, CASE WHEN operator THEN 'operator' ELSE 'automatic' END
+SELECT id, account_id, tier, CASE WHEN ended THEN 'now' ELSE 'period_end' END, CASE WHEN ended THEN ended_ms ELSE runs_to_ms END, locked_at_utc, banned, CASE WHEN operator THEN 'operator' ELSE 'automatic' END,
+       CASE WHEN nonstop THEN '` + PlanNonRenewalReasonNonstop + `' ELSE '' END
   FROM (SELECT *, NOT (mode = 'period_end' AND runs_to_ms > ?2) AS ended FROM (
     SELECT l.id, l.account_id, l.mode, l.locked_at_utc,
+           EXISTS (SELECT 1 FROM pass_nonstop_non_renewals nn WHERE nn.lock_id = l.id AND nn.lock_id > 0) AS nonstop,
            CASE l.plan WHEN 'pass' THEN COALESCE(p.tier, '') ELSE 'unlimited' END AS tier,
            (EXISTS (SELECT 1 FROM subscription_bans b WHERE b.account_id = l.account_id AND b.released_at_utc = '')
              OR (` + banMatchingOnSQL + ` AND EXISTS (` + activeBanMatchSQL + ` AND m.account_id = l.account_id))) AS banned,
@@ -769,7 +773,7 @@ func (s *Store) ListPlanNonRenewalNotices(ctx context.Context, afterID int64, li
 	for rows.Next() {
 		var n PlanNonRenewalNotice
 		var endMs int64
-		if err := rows.Scan(&n.ID, &n.AccountID, &n.Tier, &n.Mode, &endMs, &n.LockedAtUTC, &n.Banned, &n.Source); err != nil {
+		if err := rows.Scan(&n.ID, &n.AccountID, &n.Tier, &n.Mode, &endMs, &n.LockedAtUTC, &n.Banned, &n.Source, &n.Reason); err != nil {
 			return nil, fmt.Errorf("renewal lock: scan notice: %w", err)
 		}
 		if n.Mode == RenewalLockModePeriodEnd {

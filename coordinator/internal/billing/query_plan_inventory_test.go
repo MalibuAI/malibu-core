@@ -550,6 +550,8 @@ DELETE FROM prepaid_key_spend_alerts
 		{name: "pass nonstop repeat", src: "code", class: "periodic", sql: passNonstopRecentSQL, want: []string{"idx_pass_pace_events_account"}},
 		{name: "pass nonstop exemption", src: "code", class: "periodic", sql: passNonstopExemptSQL, want: []string{"idx_pass_nonstop_exemptions_account"}},
 		{name: "pass pace owner", src: "code", class: "periodic", sql: passPaceOwnerSQL, want: []string{"idx_pass_pace_events_account"}},
+		{name: "pass nonstop stopped", src: "code", class: "periodic", sql: passNonstopStoppedSQL, want: []string{"idx_pass_nonstop_non_renewals_account"}},
+		{name: "pass nonstop warned", src: "code", class: "periodic", sql: passNonstopWarnedSQL, want: []string{"idx_pass_pace_events_account"}},
 		{name: "pass nonstop notices", src: "code", class: "periodic", sql: passNonstopNoticesSQL, want: []string{"idx_pass_pace_events_nonstop"}},
 		{name: "pass nonstop day prune", src: "code", class: "periodic", sql: passNonstopPruneSQL, want: []string{"idx_pass_nonstop_days_day"}},
 		{name: "pass paced refusal prune", src: "code", class: "periodic", sql: passPacedPruneSQL, want: []string{"idx_pass_paced_hourly_hour"}},

@@ -171,6 +171,58 @@ type PassNonstopConfig struct {
 	// only recorded, for comparison; 0 turns it off.
 	RollingHours          int `yaml:"rolling_hours"`
 	RollingMinActiveHours int `yaml:"rolling_min_active_hours"`
+	// NonRenewal decides what a second detection inside repeat_window_days does
+	// besides slowing the Pass.
+	NonRenewal PassNonstopNonRenewalConfig `yaml:"non_renewal"`
+}
+
+// PassNonstopNonRenewalConfig governs whether a Pass that runs nonstop again
+// after a warning is not renewed (SPEC-005 §2.1l). It acts only while the
+// nonstop rule itself enforces.
+type PassNonstopNonRenewalConfig struct {
+	Mode string `yaml:"mode"` // off (default), dry_run or enforce
+	// A Pass that started at or after TermsFrom is covered at once, an earlier
+	// one only by use from EarlierPassesFrom on. Both are RFC 3339 times and are
+	// required unless the mode is off.
+	TermsFrom         string `yaml:"terms_from"`
+	EarlierPassesFrom string `yaml:"earlier_passes_from"`
+}
+
+// On reports whether second detections are decided at all.
+func (c PassNonstopNonRenewalConfig) On() bool {
+	return c.Mode == PassNonstopDryRun || c.Mode == PassNonstopEnforce
+}
+
+// CoversUse reports whether nonstop use that began at useStart may end the
+// renewal of a Pass that started at passStart. Unreadable times cover nothing.
+func (c PassNonstopNonRenewalConfig) CoversUse(passStart, useStart time.Time) bool {
+	from, err := time.Parse(time.RFC3339, c.TermsFrom)
+	if err != nil {
+		return false
+	}
+	if !passStart.Before(from) {
+		return true
+	}
+	earlier, err := time.Parse(time.RFC3339, c.EarlierPassesFrom)
+	return err == nil && !useStart.Before(earlier)
+}
+
+func (c PassNonstopNonRenewalConfig) validate() error {
+	if c.Mode == "" || c.Mode == PassNonstopOff {
+		return nil
+	}
+	if !c.On() {
+		return fmt.Errorf("pass_plan.abuse_pacing.nonstop.non_renewal.mode must be off, dry_run or enforce")
+	}
+	from, err := time.Parse(time.RFC3339, c.TermsFrom)
+	if err != nil {
+		return fmt.Errorf("pass_plan.abuse_pacing.nonstop.non_renewal.terms_from must be an RFC 3339 time")
+	}
+	earlier, err := time.Parse(time.RFC3339, c.EarlierPassesFrom)
+	if err != nil || earlier.Before(from) {
+		return fmt.Errorf("pass_plan.abuse_pacing.nonstop.non_renewal.earlier_passes_from must be an RFC 3339 time, not before terms_from")
+	}
+	return nil
 }
 
 // On reports whether the rule runs at all.
@@ -179,6 +231,9 @@ func (n PassNonstopConfig) On() bool {
 }
 
 func (n PassNonstopConfig) validate() error {
+	if err := n.NonRenewal.validate(); err != nil {
+		return err
+	}
 	if n.Mode == "" || n.Mode == PassNonstopOff {
 		return nil
 	}

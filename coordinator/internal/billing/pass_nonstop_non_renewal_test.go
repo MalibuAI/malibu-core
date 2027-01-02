@@ -1,0 +1,237 @@
+package billing
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
+)
+
+// newNonRenewalFixture has a Pass that started on day 0. termsDay and earlierDay
+// are the days from which new and earlier Passes are covered.
+func newNonRenewalFixture(t *testing.T, mode string, termsDay, earlierDay int) *nonstopFixture {
+	t.Helper()
+	f := newNonstopFixture(t, PassTierStandard, config.PassNonstopEnforce)
+	f.cfg.AbusePacing.Nonstop.NonRenewal = config.PassNonstopNonRenewalConfig{
+		Mode: mode, TermsFrom: f.at(termsDay, 0).Format(time.RFC3339), EarlierPassesFrom: f.at(earlierDay, 0).Format(time.RFC3339),
+	}
+	f.store.SetPassPlanConfig(f.cfg)
+	return f
+}
+
+// secondRun is slowed on day 1, warned at warnedAt (if not zero), released on
+// day 4 and nonstop again on days 5 and 6.
+func (f *nonstopFixture) secondRun(warnedAt time.Time) {
+	f.t.Helper()
+	f.use(0, 6, 50)
+	f.use(1, 6, 50)
+	f.want(1, "slow", "soft")
+	if !warnedAt.IsZero() {
+		if err := f.store.RecordPassNonstopWarning(context.Background(), f.notices(1)[0].ID, warnedAt); err != nil {
+			f.t.Fatal(err)
+		}
+		if n := f.notices(1); len(n) != 0 {
+			f.t.Fatalf("a reported notice must not be listed: %+v", n)
+		}
+	}
+	f.want(2, "none", "soft")
+	f.want(3, "none", "soft")
+	f.want(4, "release", "none")
+	f.use(5, 6, 50)
+	f.want(5, "none", "none")
+	f.use(6, 6, 50)
+	f.want(6, "slow_repeat", "soft")
+}
+
+func (f *nonstopFixture) cases() []PassNonstopNonRenewal {
+	f.t.Helper()
+	c, err := f.store.PassNonstopNonRenewals(context.Background(), nonstopAcct)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return c
+}
+
+func (f *nonstopFixture) buyAllowed() error {
+	return planPurchaseAllowedQ(context.Background(), f.store.db, nonstopAcct, RenewalLockPlanPass)
+}
+
+func TestPassNonRenewalConditions(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		mode                 string
+		termsDay, earlierDay int
+		warned               [2]int // day, hour; day 0 is no warning
+		cases                int
+		locked               bool
+		notices              int // emails about the second slowdown
+	}{
+		{"enforced after a warning", "enforce", 0, 30, [2]int{2, 2}, 1, true, 0},
+		{"dry run changes nothing", "dry_run", 0, 30, [2]int{2, 2}, 1, false, 0},
+		{"off", "off", 0, 30, [2]int{2, 2}, 0, false, 0},
+		{"never warned", "enforce", 0, 30, [2]int{}, 0, false, 1},
+		{"warned after the use began", "enforce", 0, 30, [2]int{5, 1}, 0, false, 0},
+		{"earlier Pass before its date", "enforce", 1, 6, [2]int{2, 2}, 0, false, 0},
+		{"earlier Pass from its date", "enforce", 1, 5, [2]int{2, 2}, 1, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newNonRenewalFixture(t, tc.mode, tc.termsDay, tc.earlierDay)
+			var at time.Time
+			if tc.warned[0] > 0 {
+				at = f.at(tc.warned[0], tc.warned[1])
+			}
+			f.secondRun(at)
+			c := f.cases()
+			if len(c) != tc.cases || (tc.cases > 0 && (c[0].DryRun == tc.locked || c[0].Active != tc.locked)) {
+				t.Fatalf("cases %+v", c)
+			}
+			if got := errors.Is(f.buyAllowed(), ErrPlanNotRenewed); got != tc.locked {
+				t.Fatalf("Pass refused %v, want %v", got, tc.locked)
+			}
+			if err := planPurchaseAllowedQ(context.Background(), f.store.db, nonstopAcct, RenewalLockPlanUnlimited); err != nil {
+				t.Fatalf("Unlimited must stay open: %v", err)
+			}
+			if n := f.notices(6); len(n) != tc.notices {
+				t.Fatalf("slowdown notices %+v", n)
+			}
+		})
+	}
+}
+
+func TestPassNonRenewalStaysSlowAndIsMailedOnce(t *testing.T) {
+	ctx := context.Background()
+	f := newNonRenewalFixture(t, "enforce", 0, 30)
+	f.secondRun(f.at(2, 2))
+	now := f.at(7, 2)
+	// The customer is mailed only once Stripe confirmed that renewal is off.
+	if n, err := f.store.ListPlanNonRenewalNotices(ctx, 0, 10, now); err != nil || len(n) != 0 {
+		t.Fatalf("too early: %+v %v", n, err)
+	}
+	stops, err := f.store.UnfinishedPlanStops(ctx, 10, now)
+	if err != nil || len(stops) != 1 || stops[0].StripeSubscriptionID != "sub_ns" || stops[0].Mode != RenewalLockModePeriodEnd {
+		t.Fatalf("the stop must be picked up: %+v %v", stops, err)
+	}
+	if _, err := f.store.SetPassSubscriptionStatus(ctx, "sub_ns", "active", true, f.day0.UnixMilli(), f.at(60, 0).UnixMilli(), 0, now); err != nil {
+		t.Fatal(err)
+	}
+	n, err := f.store.ListPlanNonRenewalNotices(ctx, 0, 10, now)
+	if err != nil || len(n) != 1 || n[0].Reason != PlanNonRenewalReasonNonstop || n[0].Source != RenewalLockSourceOperator || n[0].Tier != PassTierStandard {
+		t.Fatalf("notices %+v %v", n, err)
+	}
+	// Calm days do not release a Pass that is not renewed.
+	for day := 7; day < 12; day++ {
+		if got := f.close(day); got != "none" {
+			t.Fatalf("day %d: %q", day, got)
+		}
+	}
+	if c := f.cases()[0]; c.Pace != PassAbusePaceSoft || !c.RenewalOff || !c.RenewalWasOn || c.WarnedAtUTC == "" {
+		t.Fatalf("case %+v", c)
+	}
+	// A refusal by staff carries no reason.
+	if _, err := f.store.UnlockPlanRenewal(ctx, nonstopAcct, "pass", "again", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.RefusePlan(ctx, nonstopAcct, "pass", "staff", now); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.store.ListPlanNonRenewalNotices(ctx, 0, 10, now); err != nil || len(n) != 1 || n[0].Reason != "" {
+		t.Fatalf("staff notice %+v %v", n, err)
+	}
+}
+
+func TestPassNonRenewalUndo(t *testing.T) {
+	ctx := context.Background()
+	f := newNonRenewalFixture(t, "enforce", 0, 30)
+	now := f.at(7, 2)
+	until := f.at(30, 0)
+	if _, err := f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, until, "ok", now); !errors.Is(err, ErrPassNonRenewalNotFound) {
+		t.Fatalf("nothing to undo: %v", err)
+	}
+	f.secondRun(f.at(2, 2))
+	for _, bad := range []struct {
+		until time.Time
+		note  string
+	}{{now, "ok"}, {now.AddDate(2, 0, 0), "ok"}, {until, " "}} {
+		if _, err := f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, bad.until, bad.note, now); !errors.Is(err, ErrPlanInvalidInput) {
+			t.Fatalf("%+v: %v", bad, err)
+		}
+	}
+	u, err := f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, until, "believable", now)
+	if err != nil || !u.Changed || !u.TurnRenewalOn || u.SubscriptionID != "sub_ns" {
+		t.Fatalf("undo %+v %v", u, err)
+	}
+	if err := f.buyAllowed(); err != nil || f.pace() != PassAbusePaceNone {
+		t.Fatalf("after the undo: %v", err)
+	}
+	// Until renewal is on again a repeat asks for it, and never afterwards.
+	if u, err = f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, until, "believable", now); err != nil || u.Changed || !u.TurnRenewalOn {
+		t.Fatalf("repeat %+v %v", u, err)
+	}
+	if err := f.store.RecordPassRenewalRestored(ctx, u.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if u, err = f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, until, "believable", now); err != nil || u.Changed || u.TurnRenewalOn {
+		t.Fatalf("finished %+v %v", u, err)
+	}
+	// The account is exempt now.
+	f.use(8, 6, 50)
+	f.want(8, "none", "none")
+	f.use(9, 6, 50)
+	f.want(9, "exempt", "none")
+}
+
+func TestPassNonRenewalKeepsCustomersOwnCancel(t *testing.T) {
+	ctx := context.Background()
+	f := newNonRenewalFixture(t, "enforce", 0, 30)
+	f.use(0, 6, 50)
+	f.use(1, 6, 50)
+	f.want(1, "slow", "soft")
+	if err := f.store.RecordPassNonstopWarning(ctx, f.notices(1)[0].ID, f.at(2, 2)); err != nil {
+		t.Fatal(err)
+	}
+	for day := 2; day < 5; day++ {
+		f.close(day)
+	}
+	if _, err := f.store.SetPassSubscriptionStatus(ctx, "sub_ns", "active", true, f.day0.UnixMilli(), f.at(60, 0).UnixMilli(), 0, f.at(5, 2)); err != nil {
+		t.Fatal(err)
+	}
+	f.use(5, 6, 50)
+	f.use(6, 6, 50)
+	f.close(5)
+	if got := f.close(6); got != "slow_repeat" {
+		t.Fatal(got)
+	}
+	u, err := f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, f.at(30, 0), "ok", f.at(7, 2))
+	if err != nil || !u.Changed || u.TurnRenewalOn {
+		t.Fatalf("renewal that the customer turned off must stay off: %+v %v", u, err)
+	}
+}
+
+func TestPassNonRenewalDoesNotMatchOtherAccounts(t *testing.T) {
+	ctx := context.Background()
+	f := newNonRenewalFixture(t, "enforce", 0, 30)
+	if err := f.store.SetSubscriptionBanMatching(ctx, true, f.day0); err != nil {
+		t.Fatal(err)
+	}
+	f.secondRun(f.at(2, 2))
+	if err := f.store.RefreshSubscriptionBans(ctx, f.at(7, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if n := scalar(t, f.store.db, `SELECT COUNT(*) FROM plan_lock_signals`); n != 0 {
+		t.Fatalf("an automatic decision remembered %d cards or sign-ins", n)
+	}
+	if n := scalar(t, f.store.db, `SELECT COUNT(*) FROM plan_renewal_locks`); n != 1 {
+		t.Fatalf("locks %d, want 1", n)
+	}
+}
+
+func TestPassNonstopWarningOnlyForSlowdowns(t *testing.T) {
+	f := newNonRenewalFixture(t, "enforce", 0, 30)
+	for _, id := range []int64{-1, 0, 99} {
+		if err := f.store.RecordPassNonstopWarning(context.Background(), id, f.day0); !errors.Is(err, ErrPlanInvalidInput) {
+			t.Fatalf("id %d: %v", id, err)
+		}
+	}
+}

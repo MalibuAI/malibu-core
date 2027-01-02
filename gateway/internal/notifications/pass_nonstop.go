@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
@@ -32,6 +33,15 @@ type PassNonstopNotice struct {
 	ReleaseDays     int `json:"release_days"`
 }
 
+// PassNonstopWarnings links the email to the coordinator, which stops the
+// renewal of a Pass only after its customer was warned.
+type PassNonstopWarnings struct {
+	// Sent reports whether the email log has this email as sent.
+	Sent func(ctx context.Context, eventID, template string) (bool, error)
+	// Report tells the coordinator so. The notice is then no longer listed.
+	Report func(ctx context.Context, id int64) error
+}
+
 // PassNonstopFetcher loads a page of notices with ID > afterID.
 type PassNonstopFetcher func(ctx context.Context, afterID int64, limit int) ([]PassNonstopNotice, error)
 
@@ -39,8 +49,8 @@ type PassNonstopFetcher func(ctx context.Context, afterID int64, limit int) ([]P
 // their Pass was slowed and why. It is about the service they pay for, so it
 // ignores the marketing opt-out like a receipt does. Each notice is read again
 // right before its email: a Pass that is no longer slowed gets none.
-func NewPassNonstopRunner(cfg config.NotificationsConfig, store PaymentEmailStore, sender Sender, fetcher PassNonstopFetcher, lookup PaymentRecipientLookup, paused PausedFunc) (*PaymentEmailRunner, error) {
-	if fetcher == nil {
+func NewPassNonstopRunner(cfg config.NotificationsConfig, store PaymentEmailStore, sender Sender, fetcher PassNonstopFetcher, warnings PassNonstopWarnings, lookup PaymentRecipientLookup, paused PausedFunc) (*PaymentEmailRunner, error) {
+	if fetcher == nil || warnings.Sent == nil || warnings.Report == nil {
 		return nil, errors.New("pass nonstop runner: missing dependency")
 	}
 	page := map[string]PassNonstopNotice{} // by event id, for the current page
@@ -67,6 +77,14 @@ func NewPassNonstopRunner(cfg config.NotificationsConfig, store PaymentEmailStor
 		for i, n := range notices {
 			id := passNonstopEventPrefix + strconv.FormatInt(n.ID, 10)
 			page[id] = n
+			// Sent in an earlier pass: report it, and again until that succeeds.
+			sent, err := warnings.Sent(ctx, id, storage.EmailTemplatePassNonstop)
+			if err == nil && sent {
+				err = warnings.Report(ctx, n.ID)
+			}
+			if err != nil {
+				slog.Warn("pass nonstop warning not reported; retrying", "event_id", id, "error", err)
+			}
 			events[i] = PaymentEvent{EventID: id, Kind: storage.EmailTemplatePassNonstop, AccountID: n.AccountID, Tier: n.Tier, OccurredAtUTC: n.SlowedAtUTC}
 		}
 		return events, nil
@@ -115,6 +133,28 @@ Did we get this wrong? Reply and tell us how you use your Pass.
 
 The Malibu team
 `
+
+const passNonRenewalSubject = "Your Malibu Pass will not renew"
+
+const passNonRenewalBody = `Hi,
+
+We told you that a Pass is not for automated, nonstop use. It happened again, so we have decided not to renew your Pass.
+
+It keeps working at the slower speed until **{{Date}}**, and you will not be charged for it again.
+
+You can still use Unlimited for your own coding agents, or pay-as-you-go for bots, apps and other automation.
+
+If you think this is a mistake, reply to this email and we'll review it.
+
+The Malibu team
+`
+
+// RenderPassNonstopNonRenewal returns the subject, HTML and plain-text bodies of
+// the email about a Pass that is not renewed because of repeated nonstop use.
+func RenderPassNonstopNonRenewal(end time.Time) (subject, htmlBody, textBody string) {
+	htmlBody, textBody = renderPassLetter(passNonRenewalSubject, strings.Replace(passNonRenewalBody, "{{Date}}", end.UTC().Format("January 2, 2006, 15:04 UTC"), 1))
+	return passNonRenewalSubject, htmlBody, textBody
+}
 
 const passNonstopPayg = "Pay-as-you-go is on for your account, so requests above the slower limit use your credits. You can turn it off in the Console.\n\n"
 

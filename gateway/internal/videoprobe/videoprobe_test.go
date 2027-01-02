@@ -67,13 +67,16 @@ func stts(pairs ...uint32) []byte {
 
 func stsz(count uint32) []byte { return mp4Box("stsz", []byte{0, 0, 0, 0}, u32(0), u32(count)) }
 
-// chunks is an stsc and stco placing n samples in one chunk (none when n
-// is 0).
+// videoStsd is a sample description with one (empty) avc1 entry.
+func videoStsd() []byte { return mp4Box("stsd", u32(0), u32(1), mp4Box("avc1", make([]byte, 78))) }
+
+// chunks is a video stsd, and an stsc and stco placing n samples in one
+// chunk (none when n is 0).
 func chunks(n uint32) []byte {
 	if n == 0 {
-		return bytes.Join([][]byte{mp4Box("stsc", u32(0), u32(0)), mp4Box("stco", u32(0), u32(0))}, nil)
+		return bytes.Join([][]byte{videoStsd(), mp4Box("stsc", u32(0), u32(0)), mp4Box("stco", u32(0), u32(0))}, nil)
 	}
-	return bytes.Join([][]byte{mp4Box("stsc", u32(0), u32(1), u32(1), u32(n), u32(1)), mp4Box("stco", u32(0), u32(1), u32(0))}, nil)
+	return bytes.Join([][]byte{videoStsd(), mp4Box("stsc", u32(0), u32(1), u32(1), u32(n), u32(1)), mp4Box("stco", u32(0), u32(1), u32(0))}, nil)
 }
 
 // stbl is a sample table whose stts holds (count, delta) pairs and whose
@@ -324,7 +327,7 @@ func FuzzProbe(f *testing.F) {
 	f.Fuzz(func(t *testing.T, b []byte) {
 		info, err := probe(b)
 		if err != nil {
-			for _, want := range []error{ErrUnknownContainer, ErrMalformed, ErrNoDuration, ErrFragmented, ErrDurationMismatch, ErrUnsupportedTiming, ErrUnsupportedStructure, ErrTooComplex} {
+			for _, want := range []error{ErrUnknownContainer, ErrMalformed, ErrNoDuration, ErrFragmented, ErrDurationMismatch, ErrUnsupportedTiming, ErrUnsupportedStructure, ErrUnsupportedCodec, ErrTooComplex} {
 				if errors.Is(err, want) {
 					return
 				}
@@ -815,9 +818,14 @@ func TestProbeMP4MetadataText(t *testing.T) {
 		"QuickTime meta text traf":        mp4Box("udta", qtMeta(mp4Box("ilst", item("\xa9nam", "traffic")))),
 		"name atom traffic":               mp4Box("udta", mp4Box("name", []byte("traffic"))),
 	} {
-		if got, err := probe(insertBox(t, base, udta, "moov", "trak")); !errors.Is(err, ErrUnsupportedStructure) {
-			t.Errorf("%s = %+v, %v; want ErrUnsupportedStructure", name, got, err)
+		// In udta, the buyer is told the metadata is at fault.
+		if got, err := probe(insertBox(t, base, udta, "moov", "trak")); !errors.Is(err, ErrMetadataBoxName) {
+			t.Errorf("%s = %+v, %v; want ErrMetadataBoxName", name, got, err)
 		}
+	}
+	// The same box name outside metadata is not reported as metadata.
+	if _, err := probe(insertBox(t, base, mp4Box("free", replayElst(nil)), "moov", "trak")); !errors.Is(err, ErrUnsupportedStructure) || errors.Is(err, ErrMetadataBoxName) {
+		t.Errorf("elst in a free box in trak: %v; want ErrUnsupportedStructure, not metadata", err)
 	}
 	// A title in an ilst without box names passes.
 	if got, err := probe(insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", item("\xa9nam", "holiday video")))), "moov", "trak")); err != nil || got.Duration != 2*time.Second {
@@ -866,7 +874,7 @@ func TestProbeDeadline(t *testing.T) {
 // samples stsz sizes, or a 2 s header plays 45 s of audio.
 func TestProbeMP4ChunkTable(t *testing.T) {
 	pcm := func(chunkTable []byte) []byte {
-		table := mp4Box("stbl", stts(96000, 1), stsz(96000), chunkTable)
+		table := mp4Box("stbl", videoStsd(), stts(96000, 1), stsz(96000), chunkTable)
 		return bytes.Join([][]byte{ftyp("qt  "), mp4Box("moov", mvhd0(1000, 2000), trak(tkhd0(2000), mdia(48000, 96000, table))), mdat(64)}, nil)
 	}
 	stsc := func(entries ...uint32) []byte {
@@ -934,6 +942,11 @@ func TestProbeMP4EditTail(t *testing.T) {
 		"tail past the tolerance":       {0, 2501, ErrDurationMismatch},
 		"43 s hidden past the edit":     {0, 45000, ErrDurationMismatch},
 		"pre-roll and a hidden tail":    {4000, 9000, ErrDurationMismatch},
+		// A stream-copy trim keeps up to a GOP before its cut: allowed up
+		// to PreRollAllowance beyond the edit's length.
+		"pre-roll at the allowance":    {12000, 14000, nil},
+		"pre-roll past the allowance":  {13000, 15000, ErrPreRoll},
+		"598 s of pre-roll before 2 s": {598000, 600000, ErrPreRoll},
 	} {
 		got, err := probe(file(tc.mt, tc.ms))
 		if tc.want == nil && (err != nil || got.Duration != 2*time.Second) {
@@ -972,6 +985,139 @@ func TestProbeMP4TopLevelXMP(t *testing.T) {
 	} {
 		if got, err := probe(f); !errors.Is(err, ErrUnsupportedStructure) {
 			t.Errorf("%s = %+v, %v; want ErrUnsupportedStructure", name, got, err)
+		}
+	}
+}
+
+// chunkTable is an stsc and stco placing n samples in one chunk.
+func chunkTable(n uint32) []byte {
+	return bytes.Join([][]byte{mp4Box("stsc", u32(0), u32(1), u32(1), u32(n), u32(1)), mp4Box("stco", u32(0), u32(1), u32(0))}, nil)
+}
+
+// soundEntry is a version 0 sound sample entry of the given format and
+// 16.16 rate, followed by extension boxes.
+func soundEntry(format string, version uint16, rate uint32, ext ...[]byte) []byte {
+	body := make([]byte, 28)
+	binary.BigEndian.PutUint16(body[6:8], 1)
+	binary.BigEndian.PutUint16(body[8:10], version)
+	binary.BigEndian.PutUint16(body[16:18], 1)
+	binary.BigEndian.PutUint16(body[18:20], 16)
+	binary.BigEndian.PutUint32(body[24:28], rate<<16)
+	if version == 1 {
+		body = append(body, bytes.Join([][]byte{u32(1), u32(2), u32(2), u32(2)}, nil)...)
+	}
+	return mp4Box(format, append([][]byte{body}, ext...)...)
+}
+
+// asc packs AudioSpecificConfig fields, each {bits, value}.
+func asc(fields ...[2]uint32) []byte {
+	var out []byte
+	var acc uint64
+	n := 0
+	for _, f := range fields {
+		acc = acc<<f[0] | uint64(f[1])
+		n += int(f[0])
+	}
+	for n%8 != 0 {
+		acc <<= 1
+		n++
+	}
+	for i := n - 8; i >= 0; i -= 8 {
+		out = append(out, byte(acc>>i))
+	}
+	return out
+}
+
+// esds wraps an AudioSpecificConfig in ES and decoder descriptors.
+func esds(config []byte) []byte {
+	dsi := append([]byte{5, byte(len(config))}, config...)
+	dcd := append([]byte{4, byte(13 + len(dsi)), 0x40, 0x15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, dsi...)
+	es := append([]byte{3, byte(3 + len(dcd)), 0, 1, 0}, dcd...)
+	return mp4Box("esds", u32(0), es)
+}
+
+var (
+	lc48k      = asc([2]uint32{5, 2}, [2]uint32{4, 3}, [2]uint32{4, 2}, [2]uint32{3, 0})
+	lc24k      = asc([2]uint32{5, 2}, [2]uint32{4, 6}, [2]uint32{4, 2}, [2]uint32{3, 0})
+	heExplicit = asc([2]uint32{5, 5}, [2]uint32{4, 6}, [2]uint32{4, 2}, [2]uint32{4, 3}, [2]uint32{5, 2}, [2]uint32{3, 0})
+)
+
+// avFile is a 2 s video track plus a second track with the given sample
+// description, media timescale and stts.
+func avFile(stsd []byte, ts uint32, pairs ...uint32) []byte {
+	var n, ticks uint32
+	for i := 0; i+1 < len(pairs); i += 2 {
+		n += pairs[i]
+		ticks += pairs[i] * pairs[i+1]
+	}
+	table := mp4Box("stbl", stsd, stts(pairs...), stsz(n), chunkTable(n))
+	return bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), track(2000),
+		trak(tkhd0(2000), mdia(ts, ticks, table))), mdat(8)}, nil)
+}
+
+func oneEntry(entry ...[]byte) []byte {
+	return mp4Box("stsd", u32(0), u32(uint32(len(entry))), bytes.Join(entry, nil))
+}
+
+func TestProbeMP4AudioRate(t *testing.T) {
+	mp4a := func(config []byte) []byte { return oneEntry(soundEntry("mp4a", 0, 48000, esds(config))) }
+	sowt := func(rate uint32) []byte { return oneEntry(soundEntry("sowt", 0, rate)) }
+	for name, tc := range map[string]struct {
+		file []byte
+		want error
+	}{
+		"AAC LC at its rate": {avFile(mp4a(lc48k), 48000, 93, 1024), nil},
+		"AAC in a wave box":  {avFile(oneEntry(soundEntry("mp4a", 1, 48000, mp4Box("wave", esds(lc48k)))), 48000, 93, 1024), nil},
+		"HE-AAC, explicit":   {avFile(mp4a(heExplicit), 48000, 46, 2048), nil},
+		"HE-AAC, implicit":   {avFile(mp4a(lc24k), 48000, 46, 2048), nil},
+		"PCM at its rate":    {avFile(sowt(48000), 48000, 96000, 1), nil},
+		"timed text":         {avFile(oneEntry(mp4Box("tx3g", make([]byte, 30))), 1000, 1, 2000), nil},
+		"AAC timescale x6":   {avFile(mp4a(lc48k), 288000, 93, 1024), ErrDurationMismatch},
+		"24 kHz AAC as 48":   {avFile(mp4a(lc24k), 48000, 93, 1024), ErrDurationMismatch},
+		"PCM rate 4000":      {avFile(sowt(4000), 48000, 96000, 1), ErrDurationMismatch},
+		"PCM packets":        {avFile(sowt(48000), 48000, 48000, 2), ErrUnsupportedCodec},
+		"PCM version 2":      {avFile(oneEntry(soundEntry("sowt", 2, 48000, make([]byte, 36))), 48000, 96000, 1), ErrUnsupportedCodec},
+		"AC-3":               {avFile(oneEntry(soundEntry("ac-3", 0, 48000)), 48000, 62, 1536), ErrUnsupportedCodec},
+		"two descriptions":   {avFile(oneEntry(soundEntry("mp4a", 0, 48000, esds(lc48k)), soundEntry("mp4a", 0, 48000, esds(lc48k))), 48000, 93, 1024), ErrUnsupportedCodec},
+		"two esds":           {avFile(oneEntry(soundEntry("mp4a", 1, 48000, esds(lc48k), mp4Box("wave", esds(lc24k)))), 48000, 93, 1024), ErrUnsupportedCodec},
+		"AAC without esds":   {avFile(oneEntry(soundEntry("mp4a", 0, 48000)), 48000, 93, 1024), ErrUnsupportedCodec},
+		"no sample entry":    {avFile(nil, 48000, 93, 1024), ErrMalformed},
+	} {
+		got, err := probe(tc.file)
+		if tc.want == nil && (err != nil || got.Duration != 2*time.Second) {
+			t.Errorf("%s = %+v, %v; want 2 s", name, got, err)
+		}
+		if tc.want != nil && !errors.Is(err, tc.want) {
+			t.Errorf("%s = %+v, %v; want %v", name, got, err, tc.want)
+		}
+	}
+	// An esds outside its sample entry (ffmpeg reads it wherever it is)
+	// is refused by the placement scan.
+	table := mp4Box("stbl", mp4a(lc48k), stts(93, 1024), stsz(93), chunkTable(93), esds(lc24k))
+	hidden := bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), track(2000),
+		trak(tkhd0(2000), mdia(48000, 93*1024, table))), mdat(8)}, nil)
+	if _, err := probe(hidden); !errors.Is(err, ErrUnsupportedStructure) {
+		t.Errorf("esds in stbl: %v; want ErrUnsupportedStructure", err)
+	}
+}
+
+func TestProbeMP4ChunkOffsetsFillBox(t *testing.T) {
+	// Two samples of 1 s, one per chunk; stco counts two chunks.
+	file := func(stco []byte) []byte {
+		table := mp4Box("stbl", videoStsd(), stts(2, 1000), stsz(2),
+			mp4Box("stsc", u32(0), u32(1), u32(1), u32(1), u32(1)), stco)
+		return bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), trak(tkhd0(2000), mdia(1000, 2000, table))), mdat(8)}, nil)
+	}
+	if got, err := probe(file(mp4Box("stco", u32(0), u32(2), u32(0), u32(0)))); err != nil || got.Duration != 2*time.Second {
+		t.Fatalf("two entries = %+v, %v; want 2 s", got, err)
+	}
+	for name, stco := range map[string][]byte{
+		"one entry for two chunks": mp4Box("stco", u32(0), u32(2), u32(0)),
+		"three entries for two":    mp4Box("stco", u32(0), u32(2), u32(0), u32(0), u32(0)),
+		"co64 one entry for two":   mp4Box("co64", u32(0), u32(2), u64(0)),
+	} {
+		if _, err := probe(file(stco)); !errors.Is(err, ErrMalformed) {
+			t.Errorf("%s: %v; want ErrMalformed", name, err)
 		}
 	}
 }

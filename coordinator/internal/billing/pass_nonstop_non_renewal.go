@@ -69,6 +69,17 @@ BEFORE DELETE ON pass_nonstop_non_renewals BEGIN SELECT RAISE(ABORT, 'pass_nonst
 `
 
 const (
+	// passNonstopUndoneSQL ends with the account: the newest slowdown that an undo
+	// covers. It and everything before it count for nothing any more, neither as a
+	// first time nor as a warning.
+	passNonstopUndoneSQL = `SELECT COALESCE(MAX(u.event_id), 0) FROM pass_nonstop_non_renewals u WHERE u.undone_at_ms > 0 AND u.account_id = `
+	// nonstopLockSQL ends with the id of a lock: the nonstop rule decided it.
+	nonstopLockSQL = `EXISTS (SELECT 1 FROM pass_nonstop_non_renewals nn WHERE nn.lock_id > 0 AND nn.lock_id = `
+	// passPeriodBookedSQL: a payment for the period that began at ?2 is on record.
+	// Stripe's clock can be a few seconds behind ours.
+	passPeriodBookedSQL = `
+SELECT EXISTS(SELECT 1 FROM pass_subscription_invoices WHERE stripe_subscription_id = ?1 AND granted = 1
+   AND CAST(strftime('%s', created_at_utc) AS INTEGER) * 1000 >= ?2 - 10000)`
 	passNonstopStoppedSQL = `
 SELECT EXISTS(SELECT 1 FROM pass_nonstop_non_renewals n CROSS JOIN plan_renewal_locks l ON l.id = n.lock_id
  WHERE n.account_id = ? AND n.stripe_subscription_id = ? AND n.lock_id > 0 AND l.released_at_utc = '')`
@@ -76,7 +87,7 @@ SELECT EXISTS(SELECT 1 FROM pass_nonstop_non_renewals n CROSS JOIN plan_renewal_
 	// before the nonstop use began.
 	passNonstopWarnedSQL = `
 SELECT w.sent_at_ms FROM pass_pace_events e JOIN pass_nonstop_warnings w ON w.event_id = e.id
- WHERE e.account_id = ? AND e.source = 'nonstop' AND +e.created_at_ms > ? AND e.to_pace = 'soft' AND w.sent_at_ms < ?
+ WHERE e.account_id = ?1 AND e.source = 'nonstop' AND +e.created_at_ms > ?2 AND e.to_pace = 'soft' AND w.sent_at_ms < ?3 AND e.id > (` + passNonstopUndoneSQL + `?1)
  ORDER BY e.id DESC LIMIT 1`
 )
 
@@ -249,6 +260,7 @@ type PassNonRenewalUndo struct {
 	ID             int64
 	SubscriptionID string
 	TurnRenewalOn  bool
+	Ended          bool // the Pass is over: the customer can only buy a new one
 	Changed        bool
 }
 
@@ -278,9 +290,9 @@ SELECT id, lock_id, stripe_subscription_id, renewal_was_on, undone_at_ms, renewa
 		if err != nil {
 			return fmt.Errorf("pass nonstop: read non-renewal: %w", err)
 		}
+		at := now.Format(time.RFC3339Nano)
 		if undoneMs == 0 {
 			out.Changed = true
-			at := now.Format(time.RFC3339Nano)
 			if _, err := conn.ExecContext(ctx, `UPDATE plan_renewal_locks SET released_at_utc = ?, release_note = ? WHERE id = ? AND released_at_utc = ''`, at, note, lockID); err != nil {
 				return fmt.Errorf("pass nonstop: release lock: %w", err)
 			}
@@ -292,9 +304,22 @@ INSERT INTO pass_nonstop_exemptions (account_id, until_ms, note, created_at_ms) 
 				return fmt.Errorf("pass nonstop: record exemption: %w", err)
 			}
 		}
-		sub, active, err := currentPassSubscriptionTx(ctx, conn, accountID, now.UnixMilli())
-		if err != nil || !active || sub.StripeSubscriptionID != out.SubscriptionID {
+		// Locks that an older coordinator derived from this one go with it.
+		if err := releaseMatchLocksTx(ctx, conn, at, note); err != nil {
 			return err
+		}
+		// A refusal by staff, or a match with one, is not undone here. Everything
+		// above is rolled back.
+		if err := planRenewalAllowedQ(ctx, conn, accountID, RenewalLockPlanPass, out.SubscriptionID); err != nil {
+			return err
+		}
+		sub, active, err := currentPassSubscriptionTx(ctx, conn, accountID, now.UnixMilli())
+		if err != nil {
+			return err
+		}
+		if !active || sub.StripeSubscriptionID != out.SubscriptionID {
+			out.Ended = restoredMs == 0
+			return nil
 		}
 		out.TurnRenewalOn = wasOn && restoredMs == 0
 		owner, _, err := passPaceOwnerQ(ctx, conn, sub)
@@ -304,6 +329,26 @@ INSERT INTO pass_nonstop_exemptions (account_id, until_ms, note, created_at_ms) 
 		return changePassPaceTx(ctx, conn, sub, PassAbusePaceNone, passPaceSourceOperator, note, false, now)
 	})
 	return out, err
+}
+
+// RecordPassRenewalDeclined notes that the customer cancelled the Pass, so that
+// an undo does not turn its renewal back on.
+func (s *Store) RecordPassRenewalDeclined(ctx context.Context, subID string) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `UPDATE pass_nonstop_non_renewals SET renewal_was_on = 0 WHERE lock_id > 0 AND stripe_subscription_id = ? AND renewal_was_on = 1 AND renewal_restored_at_ms = 0`, subID)
+		if err != nil {
+			return fmt.Errorf("pass nonstop: record declined renewal: %w", err)
+		}
+		return nil
+	})
+}
+
+// replaceNonstopLockTx releases the lock of the nonstop rule, so that a refusal
+// of the Pass that staff decide now is recorded as theirs.
+func replaceNonstopLockTx(ctx context.Context, conn *sql.Conn, accountID, at string) error {
+	return txExec(ctx, conn, "replace nonstop lock", `
+UPDATE plan_renewal_locks INDEXED BY idx_plan_renewal_locks_operator SET released_at_utc = ?2, release_note = 'replaced by a refusal by staff'
+ WHERE account_id = ?1 AND plan = 'pass' AND source = 'operator' AND released_at_utc = '' AND `+nonstopLockSQL+`plan_renewal_locks.id)`, accountID, at)
 }
 
 // RecordPassRenewalRestored notes that renewal is on again after an undo, so

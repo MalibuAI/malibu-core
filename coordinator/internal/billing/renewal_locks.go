@@ -167,7 +167,8 @@ type PlanNonRenewalNotice struct {
 	// Source is "operator" while an operator lock refuses to sell the plan again,
 	// also when an automatic lock came first; otherwise "automatic".
 	Source string `json:"source"`
-	// Reason is "nonstop_use" when the nonstop rule decided it after a warning.
+	// Reason is "nonstop_use" when the nonstop rule decided it after a warning
+	// and the account may still buy Unlimited, which that email offers.
 	Reason string `json:"reason,omitempty"`
 }
 
@@ -677,7 +678,9 @@ SELECT id, account_id, tier, CASE WHEN ended THEN 'now' ELSE 'period_end' END, C
        CASE WHEN nonstop THEN '` + PlanNonRenewalReasonNonstop + `' ELSE '' END
   FROM (SELECT *, NOT (mode = 'period_end' AND runs_to_ms > ?2) AS ended FROM (
     SELECT l.id, l.account_id, l.mode, l.locked_at_utc,
-           EXISTS (SELECT 1 FROM pass_nonstop_non_renewals nn WHERE nn.lock_id = l.id AND nn.lock_id > 0) AS nonstop,
+           ` + nonstopLockSQL + `l.id)
+             AND NOT EXISTS (SELECT 1 FROM plan_renewal_locks o INDEXED BY idx_plan_renewal_locks_operator
+                    WHERE o.account_id = l.account_id AND o.plan = 'unlimited' AND o.source = 'operator' AND o.released_at_utc = '' AND ` + lockCountsSQL + `) AS nonstop,
            CASE l.plan WHEN 'pass' THEN COALESCE(p.tier, '') ELSE 'unlimited' END AS tier,
            (EXISTS (SELECT 1 FROM subscription_bans b WHERE b.account_id = l.account_id AND b.released_at_utc = '')
              OR (` + banMatchingOnSQL + ` AND EXISTS (` + activeBanMatchSQL + ` AND m.account_id = l.account_id))) AS banned,

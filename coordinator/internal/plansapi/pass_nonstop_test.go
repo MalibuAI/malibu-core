@@ -176,13 +176,14 @@ func TestPassNonstopNonRenewalRoutes(t *testing.T) {
 		{nil, http.MethodGet, AdminPassNonstopUndoPath, "op-tok", "", http.StatusMethodNotAllowed},
 		{nil, http.MethodPost, AdminPassNonstopUndoPath, "op-tok", `{"account_id":"acct_ns","note":"x"}`, http.StatusBadRequest},
 		{prepaid.ErrStripeUpstream, http.MethodPost, AdminPassNonstopUndoPath, "op-tok", undo, http.StatusBadGateway},
+		{billing.ErrPlanNotRenewed, http.MethodPost, AdminPassNonstopUndoPath, "op-tok", undo, http.StatusConflict},
 		{billing.ErrAllSubscriptionsRefused, http.MethodPost, AdminPassNonstopUndoPath, "op-tok", undo, http.StatusConflict},
 	} {
 		if code, body := call(admin(tc.err), tc.method, tc.path, tc.key, tc.body); code != tc.want {
 			t.Fatalf("%s %s: %d %s, want %d", tc.method, tc.path, code, body, tc.want)
 		}
 	}
-	if code, body := call(admin(prepaid.ErrPassNotResumable), http.MethodPost, AdminPassNonstopUndoPath, "op-tok", undo); code != http.StatusOK || !strings.Contains(body, "could not be turned back on") {
+	if code, body := call(admin(prepaid.ErrPassNotResumable), http.MethodPost, AdminPassNonstopUndoPath, "op-tok", undo); code != http.StatusOK || !strings.Contains(body, "this Pass will not renew") {
 		t.Fatalf("not resumable: %d %s", code, body)
 	}
 	if code, body := call(admin(nil), http.MethodPost, AdminPassNonstopUndoPath, "op-tok", undo); code != http.StatusOK || !strings.Contains(body, `"changed":true`) || !strings.Contains(body, `"active":false`) {

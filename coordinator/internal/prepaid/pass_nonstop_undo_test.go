@@ -111,3 +111,60 @@ func TestPassNonstopNonRenewalAndUndo(t *testing.T) {
 		t.Fatalf("the customer's own choice was overridden: %v", err)
 	}
 }
+
+// An account that may not be charged, or a Pass that Stripe would not renew in
+// the usual way, keeps its renewal off.
+func TestResumePassRefusals(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *billing.Store, map[string]any, time.Time)
+		want  error // nil: renewal is turned on
+	}{
+		{"running", func(*testing.T, *billing.Store, map[string]any, time.Time) {}, nil},
+		{"frozen", func(t *testing.T, s *billing.Store, _ map[string]any, now time.Time) {
+			if _, err := s.FreezeAccount(ctx, "acct_r", "fraud", now); err != nil {
+				t.Fatal(err)
+			}
+		}, billing.ErrStripeAccountFrozen},
+		{"cards blocked", func(t *testing.T, s *billing.Store, _ map[string]any, now time.Time) {
+			if _, err := s.BlockAccountCards(ctx, "acct_r", "fraud", now); err != nil {
+				t.Fatal(err)
+			}
+		}, billing.ErrStripeCardsDisabled},
+		{"past due", func(_ *testing.T, _ *billing.Store, sub map[string]any, _ time.Time) { sub["status"] = "past_due" }, ErrPassNotResumable},
+		{"own end date", func(_ *testing.T, _ *billing.Store, sub map[string]any, now time.Time) {
+			sub["cancel_at"] = now.AddDate(0, 0, 3).Unix()
+		}, ErrPassNotResumable},
+		{"refused by staff", func(t *testing.T, s *billing.Store, _ map[string]any, now time.Time) {
+			if _, err := s.RefusePlan(ctx, "acct_r", "pass", "staff", now); err != nil {
+				t.Fatal(err)
+			}
+		}, billing.ErrPlanNotRenewed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, store, fake, now := newUnlimitedTestService(t)
+			cfg := enablePassForTest(store)
+			end := now.AddDate(0, 0, 20)
+			if _, _, err := store.CheckAndMintPassInvoice(ctx, billing.PassInvoiceInput{
+				InvoiceID: "in_r", SubscriptionID: "sub_r", AccountID: "acct_r", CustomerID: "cus_r", Tier: billing.PassTierStandard,
+				PaymentIntentID: "pi_r", AmountCents: cfg.Tiers.Pass.PriceCents, PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+				Card: billing.PassCardTelemetry{Fingerprint: "fp_r"},
+			}, *now); err != nil {
+				t.Fatal(err)
+			}
+			fake.addSub("sub_r", "acct_r", "", "active", 1, *now, end)
+			sub := fake.subs["sub_r"]
+			sub["metadata"] = map[string]any{"account_id": "acct_r", "malibu_product": "pass", "pass_tier": "pass"}
+			sub["cancel_at_period_end"] = true
+			tc.setup(t, store, sub, *now)
+			err := svc.resumePass(ctx, "acct_r", "sub_r")
+			if !errors.Is(err, tc.want) || (tc.want == nil) != (err == nil) {
+				t.Fatalf("error %v, want %v", err, tc.want)
+			}
+			if on := fake.subs["sub_r"]["cancel_at_period_end"] == false; on != (tc.want == nil) {
+				t.Fatalf("renewal on %v", on)
+			}
+		})
+	}
+}

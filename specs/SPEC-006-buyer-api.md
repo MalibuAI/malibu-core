@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.237 (2027-01-02, offline admit v3: Malibu Pass `offline_class: "pass"`)
+**Version:** 0.9.238 (2027-01-02, emails about repeated nonstop use of a Pass)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.238 (2027-01-02):** `pass_nonstop_slowdown` is also sent for a repeat whose customer was not warned yet, and the gateway reports each one that its log shows as sent with `POST /internal/plans/pass-nonstop-notices`. `plan_non_renewal` has its own text when the notice carries `reason: "nonstop_use"` (SPEC-005 v0.6.131 §2.1l items 8 and 13). No route or cache change for buyers.
 
 **Change log v0.9.237 (2027-01-02):** `SPEC-006-R030` item 3: offline admit v3 adds `offline_class: "pass"`, enabled strictly from snapshots with `offline_admit_version >= 3` and `pass_applied: true` (deploy Coordinator before Gateway). Tracks per-`(account, key, model)` Pass offline snapshot (`pass_offline_units`, `pass_input_weight_ppm`, `pass_cached_weight_ppm`, `pass_max_concurrent_slots`, `pass_rpm_limit`, `pass_tier`), cleared on `pass_slots_busy`, `pass_slow_lane_paced`, `pass_period_cap_reached`, `pass_rolling_cap_reached`, `402`, revocation, or any non-Pass live admit (including PAYG fallback). During Coordinator outage, admits Pass locally with `offline_bound_credits: 0` inside the nearest-cap remainder, `passEntitledFor`, and the local per-account Pass slot pool (`passOfflineSlots`, counting both online and offline in-flight Pass streams against `max_concurrent_slots`). Writes an fsynced `EffectRoutedOfflineAdmit` record with `offline_class: "pass"` and `offline_bound_credits: 0`; refuses Pass offline on EHBP. Exposes `gateway_routed_offline_class_units{class="pass"}`.
 

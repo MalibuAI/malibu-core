@@ -463,7 +463,7 @@ SELECT source, created_at_ms, stripe_subscription_id, to_pace FROM pass_pace_eve
 SELECT until_ms FROM pass_nonstop_exemptions WHERE account_id = ? ORDER BY id DESC LIMIT 1`
 	passNonstopRecentSQL = `
 SELECT EXISTS(SELECT 1 FROM pass_pace_events
- WHERE account_id = ? AND source = 'nonstop' AND +created_at_ms > ? AND to_pace = 'soft')`
+ WHERE account_id = ?1 AND source = 'nonstop' AND +created_at_ms > ?2 AND to_pace = 'soft' AND id > (` + passNonstopUndoneSQL + `?1))`
 	passNonstopSeenSQL = `SELECT EXISTS(SELECT 1 FROM pass_nonstop_days WHERE account_id = ? AND day_start_ms = ?)`
 )
 
@@ -500,6 +500,11 @@ func (s *Store) evaluatePassNonstop(ctx context.Context, cfg config.PassPlanConf
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		sub, active, err := currentPassSubscriptionTx(ctx, conn, accountID, nowMs)
 		if err != nil || !active || sub.ID != rowID {
+			return err
+		}
+		// Stripe can announce the next period before its payment is booked.
+		booked, err := hasRow(ctx, conn, "pass nonstop period", passPeriodBookedSQL, sub.StripeSubscriptionID, sub.CurrentPeriodStartMs)
+		if err != nil || !booked {
 			return err
 		}
 		use := summarizePassHours(n, n.MinUnitsPerDay.For(sub.Tier), cfg.AbusePacing.SoftPaceFor(sub.Tier), hours)
@@ -600,7 +605,8 @@ SELECT e.id, e.account_id, p.tier, e.created_at_ms, p.payg_fallback
   JOIN pass_subscriptions p ON p.stripe_subscription_id = e.stripe_subscription_id
  WHERE e.source = 'nonstop' AND e.to_pace = 'soft'
    AND NOT EXISTS (SELECT 1 FROM pass_pace_events w JOIN pass_nonstop_warnings s ON s.event_id = w.id
-        WHERE w.account_id = e.account_id AND w.id <= e.id AND w.created_at_ms > e.created_at_ms - ?5)
+        WHERE w.account_id = e.account_id AND w.id <= e.id AND w.created_at_ms > e.created_at_ms - ?5
+          AND w.id > (` + passNonstopUndoneSQL + `e.account_id))
    AND NOT EXISTS (SELECT 1 FROM plan_renewal_locks l WHERE l.account_id = e.account_id AND l.plan = 'pass' AND l.source = 'operator' AND l.released_at_utc = '' AND ` + lockCountsSQL + `)
    AND e.created_at_ms > ?1 AND +e.id > ?2
    AND p.abuse_pace_tier = 'soft' AND p.status IN (` + passLiveStatusSQL + `) AND p.current_period_end_ms > ?3

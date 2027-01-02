@@ -447,6 +447,11 @@ func (s *Service) CancelPass(ctx context.Context, accountID string) error {
 	if !found {
 		return ErrPassNoSubscription
 	}
+	if us, ok := s.store.(passUndoStore); ok {
+		if err := us.RecordPassRenewalDeclined(ctx, sub.StripeSubscriptionID); err != nil {
+			return err
+		}
+	}
 	st, err := s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, sub.StripeSubscriptionID, true)
 	if err != nil {
 		return fmt.Errorf("%w: cancel pass subscription: %v", ErrStripeUpstream, err)

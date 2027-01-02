@@ -342,6 +342,7 @@ func (s *Service) stopPass(ctx context.Context, accountID, subID string, atOnce 
 type passUndoStore interface {
 	UndoPassNonstopNonRenewal(ctx context.Context, accountID string, exemptUntil time.Time, note string, now time.Time) (billing.PassNonRenewalUndo, error)
 	RecordPassRenewalRestored(ctx context.Context, id int64, now time.Time) error
+	RecordPassRenewalDeclined(ctx context.Context, subID string) error
 }
 
 var _ passUndoStore = (*billing.Store)(nil)
@@ -358,6 +359,9 @@ func (s *Service) UndoPassNonstopNonRenewal(ctx context.Context, accountID strin
 		return false, ErrRenewalLockStoreUnavailable
 	}
 	undo, err := us.UndoPassNonstopNonRenewal(ctx, accountID, exemptUntil, note, s.now().UTC())
+	if err == nil && undo.Ended {
+		err = ErrPassNotResumable
+	}
 	if err != nil || !undo.TurnRenewalOn {
 		return undo.Changed, err
 	}
@@ -389,8 +393,10 @@ func (s *Service) resumePass(ctx context.Context, accountID, subID string) error
 	if bal.StripeBlocked() {
 		return fmt.Errorf("%w: %w", ErrPassNotResumable, billing.ErrStripeAccountFrozen)
 	}
-	if err := ss.CardPaymentsAllowed(ctx, accountID); err != nil {
+	if err := ss.CardPaymentsAllowed(ctx, accountID); errors.Is(err, billing.ErrStripeAccountFrozen) || errors.Is(err, billing.ErrStripeCardsDisabled) {
 		return fmt.Errorf("%w: %w", ErrPassNotResumable, err)
+	} else if err != nil {
+		return err
 	}
 	st, err := s.stripeClient.RetrieveSubscription(ctx, subID)
 	if err != nil {

@@ -18,7 +18,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
-// Start frames for image-to-video (SPEC-006-R033 item 2a).
+// Start and end frames for image-to-video (SPEC-006-R033 item 2a).
 //
 // The video upstream takes a start frame only as an https URL it downloads
 // itself; it refuses file uploads and data URLs. The gateway therefore
@@ -29,7 +29,8 @@ import (
 //   - memory: every held frame counts against one global byte budget
 //     (router_backend.video_input_reference_max_total_bytes), and an
 //     account holds at most inputRefPerAccount frames at a time, so uploads
-//     cannot exhaust the gateway's RAM;
+//     cannot exhaust the gateway's RAM. A create with both a start and an
+//     end frame holds two frames, each with its own reservation;
 //   - lifetime: a frame is dropped when the upstream create fails, when the
 //     job reaches a decided close, after inputRefTTL, or after
 //     inputRefMaxFetches GETs, whichever comes first;
@@ -39,12 +40,17 @@ import (
 const (
 	inputRefPathPrefix = "/v1/videos/input-reference/"
 	inputRefTTL        = 15 * time.Minute
-	inputRefMaxFetches = 5
-	inputRefPerAccount = 2
+	// inputRefMaxFetches bounds the GETs (and HEADs) of one frame. Some
+	// upstreams fetch a frame several times for one job (a probe, a worker
+	// fetch, a retry), so the cap leaves room above the most seen.
+	inputRefMaxFetches = 10
+	// inputRefPerAccount is two frames (start and end) for each of the
+	// default two active video jobs of one account.
+	inputRefPerAccount = 4
 	// inputRefTokenBytes of randomness: 256 bits, base64url without padding.
 	inputRefTokenBytes = 32
 	// inputRefMultipartOverhead covers the text fields and part headers of
-	// a multipart create that carries a start frame.
+	// a multipart create that carries a start or end frame.
 	inputRefMultipartOverhead = 64 << 10
 	// inputRefChunk is the read and storage unit of a frame. A frame is
 	// kept as the chunks it was read into, never copied, so it holds at
@@ -256,6 +262,13 @@ func (s *Server) videoInputReferenceEnabled(m config.RouterBackendVideoModelConf
 	return m.InputReference && s.inputRefPublicBase() != ""
 }
 
+// videoEndReferenceEnabled reports whether model m accepts an end frame on
+// this gateway. End frames ride on the start-frame machinery, so they need
+// it enabled too (config validation also requires input_reference).
+func (s *Server) videoEndReferenceEnabled(m config.RouterBackendVideoModelConfig) bool {
+	return m.EndReference && s.videoInputReferenceEnabled(m)
+}
+
 func (s *Server) inputRefURL(h *inputRefHandle) string {
 	return s.inputRefPublicBase() + inputRefPathPrefix + h.token
 }
@@ -328,6 +341,18 @@ func (s *Server) anyVideoInputReferenceEnabled() bool {
 func (s *Server) anyVideoInputReferenceEnabledForAccount(accountID string) bool {
 	for _, m := range s.videoModels() {
 		if m.AllowsAccount(accountID) && s.videoInputReferenceEnabled(m) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyVideoEndReferenceEnabledForAccount reports whether some video model
+// the account may use takes end frames, so a create may declare room for
+// two frames.
+func (s *Server) anyVideoEndReferenceEnabledForAccount(accountID string) bool {
+	for _, m := range s.videoModels() {
+		if m.AllowsAccount(accountID) && s.videoEndReferenceEnabled(m) {
 			return true
 		}
 	}

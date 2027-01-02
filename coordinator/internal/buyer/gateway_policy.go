@@ -134,7 +134,10 @@ type GatewayPolicyVideoRelayRoute struct {
 	ContentTTLSeconds  int      `json:"content_ttl_s,omitempty"`
 	InputReference     bool     `json:"input_reference,omitempty"`
 	InputReferenceMode string   `json:"input_reference_mode,omitempty"`
-	BuyerRef           bool     `json:"buyer_ref,omitempty"`
+	// EndReference needs InputReference. A gateway older than this field
+	// refuses the whole policy (unknown field), so roll gateways first.
+	EndReference bool `json:"end_reference,omitempty"`
+	BuyerRef     bool `json:"buyer_ref,omitempty"`
 }
 
 // GatewayPolicyEnvelope is returned by GET /internal/gateway-policy over mTLS
@@ -1028,6 +1031,9 @@ func validateGatewayPolicyVideoRelayRoutes(routes []GatewayPolicyVideoRelayRoute
 		}
 		if r.InputReferenceMode != "" && !r.InputReference {
 			return fmt.Errorf("video_relay_routes[%d].input_reference_mode requires input_reference: true", i)
+		}
+		if r.EndReference && !r.InputReference {
+			return fmt.Errorf("video_relay_routes[%d].end_reference requires input_reference: true", i)
 		}
 		if len(r.Aliases) > gatewayPolicyMaxRelayAliases {
 			return fmt.Errorf("video_relay_routes[%d].aliases exceeds %d entries", i, gatewayPolicyMaxRelayAliases)

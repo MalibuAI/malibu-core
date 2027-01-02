@@ -246,6 +246,10 @@ var videoErrorMessages = map[string]string{
 	"video_upstream_error":    "Video generation could not be started; you were not charged",
 	"video_upstream_lost":     "The video job expired before it could be delivered; you were not charged",
 	"video_billing_failed":    "Video billing could not confirm the charge, so the video was not delivered; you were not charged",
+	// Upstream refusals of an end frame (videoUpstreamBadRequest).
+	"end_reference_not_supported": "This model cannot take end_reference with these inputs; some models need input_reference with it. You were not charged",
+	"video_frame_rejected":        "The video service could not use the supplied frame images; try different images. You were not charged",
+	"video_end_frame_unavailable": "End frames are temporarily unavailable for this model; text-to-video still works. You were not charged",
 }
 
 // videoBuyerStatus is the status a buyer sees. A decided refund shows as
@@ -467,9 +471,11 @@ type videoRequest struct {
 	prompt  string
 	seconds int
 	size    string
-	// ref is the held start frame, or nil. createVideo owns it: it is
-	// released on every path except a successful upstream create.
-	ref *inputRefHandle
+	// ref is the held start frame, or nil; endRef the held end frame, or
+	// nil. createVideo owns both: they are released on every path except a
+	// successful upstream create.
+	ref    *inputRefHandle
+	endRef *inputRefHandle
 	// accountID keys the relay buyer reference; empty sends none.
 	accountID string
 }
@@ -538,12 +544,13 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	// drain of any bytes a client declared but never sent.
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(videoCreateDrainTimeout))
 	w.Header().Del("Connection")
-	// A held start frame is dropped on every path but a successful
-	// upstream create, which hands it to the job.
+	// Held frames are dropped on every path but a successful upstream
+	// create, which hands them to the job.
 	keepRef := false
 	defer func() {
 		if !keepRef {
 			s.inputRefs.release(req.ref)
+			s.inputRefs.release(req.endRef)
 		}
 	}()
 
@@ -656,6 +663,9 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	if req.ref != nil {
 		s.inputRefs.bind(req.ref, job.JobID)
 	}
+	if req.endRef != nil {
+		s.inputRefs.bind(req.endRef, job.JobID)
+	}
 
 	upCtx, cancelUp := context.WithTimeout(ctx, videoUpstreamCreateTimeout)
 	stopAbort := context.AfterFunc(s.imageDrain.aborted(), cancelUp)
@@ -679,8 +689,8 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	next.LeaseOwner, next.LeaseUntil = "", time.Time{}
 	ok, err := vs.UpdateVideoJob(ctx, next)
 	if err == nil && ok {
-		// The job owns its frame now; it is dropped when the job's close
-		// is decided, after its TTL, or after its fetch cap.
+		// The job owns its frames now; each is dropped when the job's
+		// close is decided, after its TTL, or after its fetch cap.
 		keepRef = true
 		next.Version++
 		writeVideoObject(w, http.StatusOK, next)
@@ -730,12 +740,18 @@ type videoCreateBody struct {
 
 // videoCreateMaxDeclared is the largest Content-Length a create may
 // declare: a frame plus its form fields when some model takes start frames
-// and the body is multipart, else the plain create limit. The body itself
-// starts at the plain limit either way (createBodyLimit).
+// and the body is multipart (two frames when some model also takes end
+// frames), else the plain create limit. The body itself starts at the
+// plain limit either way (createBodyLimit).
 func (s *Server) videoCreateMaxDeclared(r *http.Request, accountID string) int64 {
 	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if ct == "multipart/form-data" && s.anyVideoInputReferenceEnabledForAccount(accountID) {
-		return config.MaxVideoInputReferenceBytes + inputRefMultipartOverhead
+	if ct == "multipart/form-data" {
+		if s.anyVideoEndReferenceEnabledForAccount(accountID) {
+			return 2*config.MaxVideoInputReferenceBytes + inputRefMultipartOverhead
+		}
+		if s.anyVideoInputReferenceEnabledForAccount(accountID) {
+			return config.MaxVideoInputReferenceBytes + inputRefMultipartOverhead
+		}
 	}
 	return videoCreateMaxBody
 }
@@ -752,10 +768,11 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	var model, prompt, seconds string
 	var size *string
-	var ref *inputRefHandle
+	var ref, endRef *inputRefHandle
 	defer func() {
-		if reqErr != nil && ref != nil {
+		if reqErr != nil && (ref != nil || endRef != nil) {
 			s.inputRefs.release(ref)
+			s.inputRefs.release(endRef)
 			// A request that reserved frame memory and then failed counts
 			// toward the account's refusal budget, so slots cannot be
 			// held by failing uploads for free.
@@ -822,34 +839,48 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 				return videoRequest{}, badImageRequest(name + " must be sent once")
 			}
 			seen[name] = true
-			if part.FileName() != "" || name == "input_reference" {
-				if name != "input_reference" {
+			if part.FileName() != "" || name == "input_reference" || name == "end_reference" {
+				if name != "input_reference" && name != "end_reference" {
 					_ = part.Close()
 					return videoRequest{}, badImageRequest("file fields are not accepted")
 				}
+				isEnd := name == "end_reference"
 				// Everything that can refuse the frame runs before memory is
 				// reserved for it, so the frame must follow the model field.
 				m, ok := s.matchVideoModelForAccount(model, accountID)
 				switch {
 				case !s.anyVideoInputReferenceEnabledForAccount(accountID):
-					return videoRequest{}, badImageRequest("input_reference is not supported for this model")
+					return videoRequest{}, badImageRequest(name + " is not supported for this model")
 				case strings.TrimSpace(model) == "":
-					return videoRequest{}, badImageRequest("send the model field before input_reference")
+					return videoRequest{}, badImageRequest("send the model field before " + name)
 				case !ok:
 					return videoRequest{}, &imageRequestError{status: http.StatusNotFound, typ: "invalid_request_error", code: "video_model_not_found", msg: "Unknown video model"}
 				case !s.videoInputReferenceEnabled(m):
-					return videoRequest{}, badImageRequest("input_reference is not supported for this model")
+					return videoRequest{}, badImageRequest(name + " is not supported for this model")
+				case isEnd && !s.videoEndReferenceEnabled(m):
+					return videoRequest{}, badImageRequest("end_reference is not supported for this model")
 				case s.videoStartFrameRefused(m, accountID):
 					return videoRequest{}, videoStartFrameUnavailable()
 				}
-				if beforeFrame != nil {
+				// Each frame is reserved only once the other frame (if any)
+				// is stored, so a create never reads two frames at a time;
+				// the first frame's reservation has already shrunk to its
+				// chunks. The per-key and per-account gates run once.
+				if beforeFrame != nil && ref == nil && endRef == nil {
 					if perr := beforeFrame(m); perr != nil {
 						return videoRequest{}, perr
 					}
 				}
-				ref = s.inputRefs.reserve(accountID, s.routerBackend.cfg.VideoInputReferenceTotalBytes(), s.now().UTC())
-				if ref == nil {
+				h := s.inputRefs.reserve(accountID, s.routerBackend.cfg.VideoInputReferenceTotalBytes(), s.now().UTC())
+				if h == nil {
 					return videoRequest{}, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Too many start frames are being processed; retry shortly"}
+				}
+				// Owned by the parse from here on: the deferred release
+				// drops it on any error.
+				if isEnd {
+					endRef = h
+				} else {
+					ref = h
 				}
 				// Only now may the body grow past the plain create limit.
 				body.raiseBy(config.MaxVideoInputReferenceBytes + inputRefMultipartOverhead)
@@ -857,26 +888,26 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 				chunks, _, tooLarge, rerr := readInputRefChunks(part)
 				_ = part.Close()
 				if tooLarge {
-					return videoRequest{}, &imageRequestError{status: http.StatusRequestEntityTooLarge, typ: "invalid_request_error", code: "request_too_large", msg: fmt.Sprintf("input_reference must be at most %d MB", config.MaxVideoInputReferenceBytes>>20)}
+					return videoRequest{}, &imageRequestError{status: http.StatusRequestEntityTooLarge, typ: "invalid_request_error", code: "request_too_large", msg: fmt.Sprintf("%s must be at most %d MB", name, config.MaxVideoInputReferenceBytes>>20)}
 				}
 				if rerr != nil {
 					return videoRequest{}, badImageRequest("request body must be multipart form fields model, prompt, and optional seconds, size and input_reference")
 				}
 				if len(chunks) == 0 {
-					return videoRequest{}, badImageRequest("input_reference must not be empty")
+					return videoRequest{}, badImageRequest(name + " must not be empty")
 				}
 				ctype, fw, fh, frame, ferr := sniffStartFrame(chunks)
 				if errors.Is(ferr, errFrameAnimated) {
-					return videoRequest{}, badImageRequest("input_reference must be a still PNG, JPEG or WebP image")
+					return videoRequest{}, badImageRequest(name + " must be a still PNG, JPEG or WebP image")
 				}
 				if ferr != nil {
-					return videoRequest{}, badImageRequest("input_reference must be a valid PNG, JPEG or WebP image")
+					return videoRequest{}, badImageRequest(name + " must be a valid PNG, JPEG or WebP image")
 				}
 				if dim := s.routerBackend.cfg.VideoInputReferenceDimension(); fw > dim || fh > dim {
-					return videoRequest{}, badImageRequest(fmt.Sprintf("input_reference must be at most %dx%d pixels", dim, dim))
+					return videoRequest{}, badImageRequest(fmt.Sprintf("%s must be at most %dx%d pixels", name, dim, dim))
 				}
 				// Only the validated image is stored and served.
-				s.inputRefs.store(ref, frame, ctype)
+				s.inputRefs.store(h, frame, ctype)
 				// The stored frame holds only its chunks; the rest of the
 				// body is back to the form-field allowance.
 				body.limit = body.read + inputRefMultipartOverhead
@@ -927,10 +958,13 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 	if ref != nil && !s.videoInputReferenceEnabled(m) {
 		return videoRequest{}, badImageRequest("input_reference is not supported for this model")
 	}
-	if ref != nil && s.videoStartFrameRefused(m, accountID) {
+	if endRef != nil && !s.videoEndReferenceEnabled(m) {
+		return videoRequest{}, badImageRequest("end_reference is not supported for this model")
+	}
+	if (ref != nil || endRef != nil) && s.videoStartFrameRefused(m, accountID) {
 		return videoRequest{}, videoStartFrameUnavailable()
 	}
-	out = videoRequest{model: m, prompt: prompt, seconds: m.Seconds[0], size: m.Sizes[0], ref: ref, accountID: accountID}
+	out = videoRequest{model: m, prompt: prompt, seconds: m.Seconds[0], size: m.Sizes[0], ref: ref, endRef: endRef, accountID: accountID}
 	if seconds != "" {
 		n, err := strconv.Atoi(seconds)
 		if err != nil || !m.HasSeconds(n) {
@@ -1003,20 +1037,36 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 	if !ok {
 		return upstreamVideo{}, videoUpstreamFailed()
 	}
-	// A start frame never goes to a relay without the buyer reference.
-	if req.ref != nil && s.videoStartFrameRefused(req.model, req.accountID) {
+	// A start or end frame never goes to a relay without the buyer
+	// reference.
+	hasFrame := req.ref != nil || req.endRef != nil
+	if hasFrame && s.videoStartFrameRefused(req.model, req.accountID) {
 		return upstreamVideo{}, videoStartFrameUnavailable()
+	}
+	// An end frame is sent only for a model that takes one (the parse
+	// refused it otherwise; this keeps the upstream create fail-closed).
+	if req.endRef != nil && !s.videoEndReferenceEnabled(req.model) {
+		return upstreamVideo{}, videoUpstreamFailed()
 	}
 	var body bytes.Buffer
 	contentType := ""
-	if req.ref != nil && req.model.InputReferenceModeOrDefault() == config.InputReferenceModeMetadataContent {
-		// The upstream takes the frame as a URL inside metadata.content.
+	if hasFrame && req.model.InputReferenceModeOrDefault() == config.InputReferenceModeMetadataContent {
+		// The upstream takes the frames as URLs inside metadata.content.
+		content := make([]any, 0, 2)
+		if req.ref != nil {
+			content = append(content, map[string]any{
+				"type": "image_url", "image_url": map[string]any{"url": s.inputRefURL(req.ref)}, "role": "first_frame",
+			})
+		}
+		if req.endRef != nil {
+			content = append(content, map[string]any{
+				"type": "image_url", "image_url": map[string]any{"url": s.inputRefURL(req.endRef)}, "role": "last_frame",
+			})
+		}
 		payload := map[string]any{
 			"model": req.model.UpstreamID, "prompt": req.prompt,
 			"seconds": strconv.Itoa(req.seconds), "size": req.size,
-			"metadata": map[string]any{"content": []any{map[string]any{
-				"type": "image_url", "image_url": map[string]any{"url": s.inputRefURL(req.ref)}, "role": "first_frame",
-			}}},
+			"metadata": map[string]any{"content": content},
 		}
 		if err := json.NewEncoder(&body).Encode(payload); err != nil {
 			return upstreamVideo{}, videoUpstreamFailed()
@@ -1027,6 +1077,9 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 		fields := [][2]string{{"model", req.model.UpstreamID}, {"prompt", req.prompt}, {"seconds", strconv.Itoa(req.seconds)}, {"size", req.size}}
 		if req.ref != nil {
 			fields = append(fields, [2]string{"input_reference", s.inputRefURL(req.ref)})
+		}
+		if req.endRef != nil {
+			fields = append(fields, [2]string{"end_reference", s.inputRefURL(req.endRef)})
 		}
 		for _, kv := range fields {
 			if err := mw.WriteField(kv[0], kv[1]); err != nil {
@@ -1059,7 +1112,7 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 	case resp.StatusCode == http.StatusTooManyRequests:
 		return upstreamVideo{}, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Service is temporarily busy. Please try again shortly. You were not charged"}
 	case resp.StatusCode == http.StatusBadRequest:
-		return upstreamVideo{}, &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "video_request_rejected", msg: videoErrorMessages["video_request_rejected"]}
+		return upstreamVideo{}, videoUpstreamBadRequest(raw)
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		return upstreamVideo{}, videoUpstreamFailed()
 	}
@@ -1083,6 +1136,32 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 // buyer reference is not configured; text-to-video still works.
 func videoStartFrameUnavailable() *imageRequestError {
 	return &imageRequestError{status: http.StatusServiceUnavailable, typ: "server_error", code: "video_start_frame_unavailable", msg: "Start frames are temporarily unavailable for this model; text-to-video still works. You were not charged"}
+}
+
+// videoUpstreamBadRequest maps an upstream 400 to the buyer error. Only
+// the upstream's error code is read, never its message, and only the
+// end-frame codes get their own answer; every other 400 stays the generic
+// video_request_rejected.
+func videoUpstreamBadRequest(raw []byte) *imageRequestError {
+	var b struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &b)
+	switch b.Error.Code {
+	case "video_end_frame_not_supported":
+		// No upstream route takes this frame combination right now, for
+		// example an end frame alone where a start frame is required.
+		return &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "end_reference_not_supported", msg: videoErrorMessages["end_reference_not_supported"]}
+	case "video_end_frame_rejected", "video_frame_rejected":
+		return &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "video_frame_rejected", msg: videoErrorMessages["video_frame_rejected"]}
+	case "video_end_frame_host_not_allowed":
+		// The upstream refuses this gateway's frame URLs: an operator
+		// setting, not the buyer's request.
+		return &imageRequestError{status: http.StatusServiceUnavailable, typ: "server_error", code: "video_end_frame_unavailable", msg: videoErrorMessages["video_end_frame_unavailable"]}
+	}
+	return &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "video_request_rejected", msg: videoErrorMessages["video_request_rejected"]}
 }
 
 func videoUpstreamFailed() *imageRequestError {

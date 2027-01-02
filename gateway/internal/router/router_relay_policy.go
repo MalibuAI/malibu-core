@@ -816,6 +816,7 @@ func hydrateDynamicVideoRelayRouteModels(
 			ContentTTLSeconds:  r.ContentTTLSeconds,
 			InputReference:     r.InputReference,
 			InputReferenceMode: r.InputReferenceMode,
+			EndReference:       r.EndReference,
 			BuyerRef:           r.BuyerRef,
 		})
 	}

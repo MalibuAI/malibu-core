@@ -97,3 +97,15 @@ func TestVideoModelsAllowedAccounts(t *testing.T) {
 		t.Fatal("duplicate video allowed_accounts accepted")
 	}
 }
+
+func TestValidateRouterBackendVideoModelEndReference(t *testing.T) {
+	m := RouterBackendVideoModelConfig{ID: "org/vid", UpstreamID: "up", Sizes: []string{"720x1280"}, Seconds: []int{4}, EndReference: true}
+	err := ValidateRouterBackendVideoModels(RouterBackendConfig{VideoModels: []RouterBackendVideoModelConfig{m}})
+	if err == nil || !strings.Contains(err.Error(), "end_reference requires input_reference") {
+		t.Fatalf("end_reference without input_reference: %v", err)
+	}
+	m.InputReference = true
+	if err := ValidateRouterBackendVideoModels(RouterBackendConfig{VideoModels: []RouterBackendVideoModelConfig{m}}); err != nil {
+		t.Fatalf("end_reference with input_reference: %v", err)
+	}
+}

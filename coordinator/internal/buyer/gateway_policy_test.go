@@ -556,6 +556,7 @@ func TestLoadGatewayPolicyVideoRelayRoutes(t *testing.T) {
 		"timeout too high":                `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5],"timeout_s":14401}]}`,
 		"ttl below min":                   `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5],"content_ttl_s":3600}]}`,
 		"mode without input_ref":          `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5],"input_reference_mode":"form_url"}]}`,
+		"end_ref without input_ref":       `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5],"end_reference":true}]}`,
 		"bad input_ref mode":              `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5],"input_reference":true,"input_reference_mode":"raw"}]}`,
 		"dup route id":                    `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5]},{"id":"v1","upstream_id":"v2","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5]}]}`,
 		"alias == id":                     `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","aliases":["v1"],"sizes":["720x1280"],"seconds":[5]}]}`,
@@ -574,6 +575,17 @@ func TestLoadGatewayPolicyVideoRelayRoutes(t *testing.T) {
 		if _, err := LoadAndVerifyGatewayPolicy(bp, bs, map[string]ed25519.PublicKey{keyID: pub}, nil, now); err == nil {
 			t.Fatalf("%s: expected rejection, got nil", name)
 		}
+	}
+
+	// end_reference with input_reference is accepted and kept.
+	er := []byte(`{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"end-vid","upstream_id":"ev","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5],"input_reference":true,"end_reference":true}]}`)
+	erp, ers := writeSignedGatewayPolicyFiles(t, t.TempDir(), er, keyID, priv)
+	erPol, err := LoadAndVerifyGatewayPolicy(erp, ers, map[string]ed25519.PublicKey{keyID: pub}, nil, now)
+	if err != nil {
+		t.Fatalf("end_reference with input_reference rejected: %v", err)
+	}
+	if erPol == nil || len(erPol.VideoRelayRoutes) != 1 || !erPol.VideoRelayRoutes[0].EndReference {
+		t.Fatalf("end_reference not kept: %+v", erPol)
 	}
 
 	// "default-video" is allowed (only exact "default" is reserved).

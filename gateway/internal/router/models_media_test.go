@@ -142,7 +142,7 @@ func TestModelsListsRoutedImageAndVideoModels(t *testing.T) {
 		"object": "model", "owned_by": "acme", "available": true, "routed": true,
 		"modality": "video", "output_modalities": []any{"video"}, "aliases": []any{"vid-alias"},
 		"capabilities": map[string]any{
-			"video_generation": true, "input_reference": false,
+			"video_generation": true, "input_reference": false, "end_reference": false,
 			"sizes": []any{"720x1280", "1280x720"}, "seconds": []any{float64(4), float64(8), float64(12)},
 		},
 	}

@@ -1075,7 +1075,9 @@ func newPromoteHarness(t *testing.T) *promoteHarness {
 	dbs := map[string]string{"gateway": standbyDB}
 	status := newStandbyStatus([]string{"gateway"}, false, "test")
 	ctrl := newStandbyController(opts, dbs, "op-token", status)
-	ctrl.journal = newStandbyJournal(opts, standbyDB, p.client)
+	if ctrl.journal, err = newStandbyJournal(opts, standbyDB, p.client); err != nil {
+		t.Fatal(err)
+	}
 	status.journal = ctrl.journal.f
 	t.Cleanup(func() { _ = ctrl.journal.f.Close() })
 	return &promoteHarness{p: p, ctrl: ctrl, mirror: replica.JournalMirrorDir(standbyDB)}

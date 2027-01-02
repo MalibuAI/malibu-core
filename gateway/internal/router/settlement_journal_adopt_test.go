@@ -6,11 +6,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -595,6 +597,22 @@ func TestAdoptedJournalPacesRedrivesPerEffect(t *testing.T) {
 			t.Fatalf("%s tried %d times in five 1 s passes, want once (calls %v)", path, first[path], first)
 		}
 	}
+	// A handle reopened on the same mirror (the adopter reopens it after a
+	// failed pass) keeps the pacing: still once within the interval.
+	if err := mirror.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if mirror, err = journal.Open(journal.Options{Dir: dir, Fsync: true, Adopter: true, Now: fixedNow}); err != nil {
+		t.Fatal(err)
+	}
+	reopened := mirror
+	t.Cleanup(func() { _ = reopened.Close() })
+	for i := 5; i < 8; i++ {
+		pass(start.Add(time.Duration(i) * time.Second))
+	}
+	if got := snapshot(); !maps.Equal(got, first) {
+		t.Fatalf("a reopened handle on the same mirror re-drove within the interval: %v, before %v", got, first)
+	}
 	// A wall clock stepped back does not stall the effect for the step.
 	pass(start.Add(-time.Hour))
 	if back := snapshot(); back[routedBillingClosePath] <= first[routedBillingClosePath] {
@@ -745,6 +763,21 @@ func TestAdminAdoptJournalRoute(t *testing.T) {
 	if adopted.Load() != 0 || discarded.Load() != 0 {
 		t.Fatal("a refused request reached a hook")
 	}
+	// POST only: any other method with a valid body reaches no hook.
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		for _, body := range []string{force, disc} {
+			req := httptest.NewRequest(method, "/admin/replication/adopt-journal", bytes.NewBufferString(body))
+			req.Header.Set("Authorization", "Bearer op_secret")
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code != http.StatusMethodNotAllowed || !strings.Contains(rr.Body.String(), "method_not_allowed") {
+				t.Fatalf("%s %s: %d %s, want 405 method_not_allowed", method, body, rr.Code, rr.Body.String())
+			}
+		}
+	}
+	if adopted.Load() != 0 || discarded.Load() != 0 {
+		t.Fatal("a non-POST request reached a hook")
+	}
 	// A fenced primary adopts and discards nothing.
 	srv.SetReplicationFenced(true)
 	for _, body := range []string{force, disc} {
@@ -787,5 +820,68 @@ func TestAdminAdoptJournalRoute(t *testing.T) {
 	h = h2
 	if status, code := call(force); status != http.StatusConflict || code != "journal_replication_off" {
 		t.Fatalf("without the discard hook: %d %s", status, code)
+	}
+}
+
+// A video create the coordinator refuses finally is sealed as refused: an
+// adopting gateway has no hold to check, so it neither waits out the video
+// grace over it (buyers can cause such refusals at will) nor re-sends it.
+func TestAdoptedJournalSkipsRefusalSealedVideoAdmits(t *testing.T) {
+	// A refusal that is not final seals nothing (the hold may exist).
+	nf := newVideoRig(t)
+	nf.admitFn = func(mediaBillingAdmitRequest, int) (int, any) {
+		return http.StatusConflict, map[string]any{"error": map[string]string{"code": "media_hold_conflict"}}
+	}
+	if rec := nf.create(`{"model":"VID-ALIAS","prompt":"a wave","size":"1280X720"}`); rec.Code == http.StatusOK {
+		t.Fatalf("conflicting create: %d", rec.Code)
+	}
+	if res, err := nf.jnl.ScanWith(journal.ScanOptions{Revalidate: true}); err != nil || len(res.Unsealed) != 1 || res.Seals != 0 {
+		t.Fatalf("non-final refusal: unsealed %d seals %d err %v, want the admit unsealed", len(res.Unsealed), res.Seals, err)
+	}
+	vr := newVideoRig(t)
+	vr.admitFn = func(mediaBillingAdmitRequest, int) (int, any) {
+		return http.StatusPaymentRequired, map[string]any{"error": map[string]string{"code": "insufficient_balance"}}
+	}
+	if rec := vr.create(`{"model":"VID-ALIAS","prompt":"a wave","size":"1280X720"}`); rec.Code != http.StatusPaymentRequired {
+		t.Fatalf("refused create: %d %s", rec.Code, rec.Body.String())
+	}
+	admits := len(vr.admits)
+	if admits == 0 {
+		t.Fatal("setup: the create never asked the coordinator")
+	}
+	dir := vr.jnl.Dir()
+	if err := vr.jnl.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// On disk: the admit effect and its seal saying refused.
+	var raw []byte
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if journal.ValidSegmentName(e.Name()) {
+			b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = append(raw, b...)
+		}
+	}
+	if !bytes.Contains(raw, []byte(`"effect":"media_admit"`)) || !bytes.Contains(raw, []byte(`"result":"refused"`)) {
+		t.Fatalf("journal does not hold a refused media admit seal:\n%s", raw)
+	}
+	mirror, err := journal.Open(journal.Options{Dir: dir, Fsync: true, Adopter: true, Now: vr.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mirror.Close() })
+	res, err := mirror.ScanWith(journal.ScanOptions{Revalidate: true})
+	if err != nil || res.RevalidateTotal != 0 || len(res.Unsealed) != 0 {
+		t.Fatalf("revalidate %d unsealed %d err %v, want nothing left for an adoption", res.RevalidateTotal, len(res.Unsealed), err)
+	}
+	vr.advance(adoptedVideoAdmitGrace + time.Minute)
+	if _, err := vr.srv.RecoverAdoptedSettlementJournal(context.Background(), mirror, 0, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(vr.admits) != admits {
+		t.Fatalf("the adoption re-sent a refused admit (%d admits, had %d)", len(vr.admits), admits)
 	}
 }

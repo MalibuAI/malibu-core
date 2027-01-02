@@ -394,6 +394,8 @@ func internConst(v string) string {
 		return SealSettled
 	case SealUsageEvent:
 		return SealUsageEvent
+	case SealRefused:
+		return SealRefused
 	}
 	return v
 }
@@ -641,7 +643,8 @@ type payloadRef struct {
 // revalidate returns the keys ScanOptions.Revalidate selects: EffectSettle
 // or EffectMediaAdmit,
 // an effect record, seals only, none in an adopter segment, the newest at or
-// after since (zero: any).
+// after since (zero: any). A media admit whose every seal is SealRefused is
+// left out: the coordinator refused it, so no hold exists to check.
 func (ix *index) revalidate(since time.Time) map[*keyState]struct{} {
 	out := map[*keyState]struct{}{}
 	for _, ks := range ix.keys {
@@ -655,15 +658,16 @@ func (ix *index) revalidate(since time.Time) map[*keyState]struct{} {
 				continue
 			}
 		}
-		adopted, newest := false, int64(0)
+		adopted, refused, newest := false, true, int64(0)
 		for _, r := range ks.res {
 			if IsAdopterSegment(r.seg.name) {
 				adopted = true
 				break
 			}
+			refused = refused && r.result == SealRefused
 			newest = max(newest, r.writtenAt)
 		}
-		if adopted || (!since.IsZero() && newest < since.UnixMilli()) {
+		if adopted || (ks.key.Effect == EffectMediaAdmit && refused) || (!since.IsZero() && newest < since.UnixMilli()) {
 			continue
 		}
 		out[ks] = struct{}{}

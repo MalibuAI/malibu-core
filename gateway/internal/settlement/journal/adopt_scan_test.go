@@ -2,6 +2,7 @@ package journal
 
 import (
 	"errors"
+	"math"
 	"os"
 	"slices"
 	"sort"
@@ -204,5 +205,190 @@ func TestAdopterSealHeadroomIsBounded(t *testing.T) {
 	a.mu.Unlock()
 	if n > 2*4096 {
 		t.Fatalf("adopter wrote %d bytes, past twice the cap", n)
+	}
+}
+
+// A mirror may open above its cap (held segments): the adopter headroom is
+// then one cap above what was there at open, not twice the cap, so the
+// adopter can still seal; it stays bounded.
+func TestAdopterHeadroomCoversAJournalOpenedPastItsCap(t *testing.T) {
+	dir := t.TempDir()
+	j, err := Open(Options{Dir: dir, Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := Record{AccountID: "a", RequestID: "r", Effect: EffectSettle, TotalTokens: 3}
+	for _, id := range []string{"r", "r2", "r3", "r4"} {
+		r := rec
+		r.RequestID = id
+		if err := j.WriteEffect(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	full := int64(0)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && !e.IsDir() {
+			full += info.Size()
+		}
+	}
+	limit := full / 3 // the journal opens at three times its cap
+	a, err := Open(Options{Dir: dir, Fsync: false, Adopter: true, MaxTotalBytes: limit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.WriteSeal(rec.Key(), SealSettled); err != nil {
+		t.Fatalf("adopter seal on a journal opened at 3x its cap: %v", err)
+	}
+	if res, err := a.Scan(); err != nil || len(res.Unsealed) != 3 {
+		t.Fatalf("unsealed %d err %v after the seal, want 3", len(res.Unsealed), err)
+	}
+	var refused error
+	for i := 0; i < 1000 && refused == nil; i++ {
+		refused = a.WriteSeal(rec.Key(), SealSettled)
+	}
+	a.mu.Lock()
+	n := a.totalBytes
+	a.mu.Unlock()
+	if !errors.Is(refused, ErrFull) || n > full+limit {
+		t.Fatalf("repeated seals: %v, %d bytes; want ErrFull within %d", refused, n, full+limit)
+	}
+}
+
+// The cap has no configured upper bound: the headroom saturates instead of
+// overflowing (2 x MaxInt64 would refuse every adopter seal).
+func TestAdopterHeadroomSaturates(t *testing.T) {
+	for _, tc := range []struct{ cap, open, want int64 }{
+		{100, 0, 200}, {100, 150, 250},
+		{math.MaxInt64, 0, math.MaxInt64}, {math.MaxInt64/2 + 1, 0, math.MaxInt64},
+		{100, math.MaxInt64 - 50, math.MaxInt64},
+	} {
+		if got := adopterHeadroom(tc.cap, tc.open); got != tc.want {
+			t.Fatalf("adopterHeadroom(%d, %d) = %d, want %d", tc.cap, tc.open, got, tc.want)
+		}
+	}
+	dir := t.TempDir()
+	rec := Record{AccountID: "a", RequestID: "r", Effect: EffectSettle}
+	j, err := Open(Options{Dir: dir, Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.WriteEffect(rec); err != nil {
+		t.Fatal(err)
+	}
+	_ = j.Close()
+	a, err := Open(Options{Dir: dir, Fsync: true, Adopter: true, MaxTotalBytes: math.MaxInt64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if err := a.WriteSeal(rec.Key(), SealSettled); err != nil {
+		t.Fatalf("adopter seal with the largest cap: %v", err)
+	}
+	if res, err := a.Scan(); err != nil || len(res.Unsealed) != 0 {
+		t.Fatalf("unsealed %d err %v, want the seal written", len(res.Unsealed), err)
+	}
+}
+
+// A media admit the coordinator refused (every seal SealRefused) holds no
+// hold and is not re-checked; one with any other seal of the same key, or a
+// refused seal on a settle effect, still is.
+func TestRevalidateSkipsRefusalSealedMediaAdmits(t *testing.T) {
+	dir := t.TempDir()
+	j, err := Open(Options{Dir: dir, Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admit := func(id string) Record {
+		return Record{AccountID: "a", RequestID: id, Effect: EffectMediaAdmit, MediaKind: "video", MediaModel: "m", MediaUnits: 1}
+	}
+	for _, w := range []struct {
+		rec     Record
+		results []string
+	}{
+		{admit("refused"), []string{SealRefused, SealRefused}},
+		{admit("refused-then-created"), []string{SealRefused, SealSettled}},
+		{admit("created"), []string{SealSettled}},
+		{admit("created-then-refused"), []string{SealSettled, SealRefused}},
+		{Record{AccountID: "a", RequestID: "settle", Effect: EffectSettle}, []string{SealRefused}},
+	} {
+		if err := j.WriteEffect(w.rec); err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range w.results {
+			if err := j.WriteSeal(w.rec.Key(), r); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	check := func(j *Journal, when string) {
+		t.Helper()
+		res, err := j.ScanWith(ScanOptions{Revalidate: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, r := range res.Revalidate {
+			got = append(got, r.RequestID)
+		}
+		sort.Strings(got)
+		if want := []string{"created", "created-then-refused", "refused-then-created", "settle"}; res.RevalidateTotal != 4 || !slices.Equal(got, want) {
+			t.Fatalf("%s: revalidate %v (total %d), want %v", when, got, res.RevalidateTotal, want)
+		}
+	}
+	check(j, "live index")
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err := Open(Options{Dir: dir, Fsync: true, Adopter: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	check(a, "reopened from disk")
+}
+
+// Reopening an adopted journal does not grant another cap of headroom over
+// an earlier adopter's writes: the bound is the adopted instance's bytes
+// plus one cap, across handles.
+func TestAdopterHeadroomDoesNotGrowOnReopen(t *testing.T) {
+	dir := t.TempDir()
+	rec := Record{AccountID: "a", RequestID: "r", Effect: EffectSettle, TotalTokens: 3}
+	j, err := Open(Options{Dir: dir, Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.WriteEffect(rec); err != nil {
+		t.Fatal(err)
+	}
+	_ = j.Close()
+	const limit = 4096
+	fill := func() int64 {
+		t.Helper()
+		a, err := Open(Options{Dir: dir, Fsync: false, Adopter: true, MaxTotalBytes: limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.Close()
+		var refused error
+		for i := 0; i < 200 && refused == nil; i++ {
+			refused = a.WriteSeal(rec.Key(), SealSettled)
+		}
+		if !errors.Is(refused, ErrFull) {
+			t.Fatalf("seals never refused: %v", refused)
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.totalBytes
+	}
+	first := fill()
+	for i := 0; i < 3; i++ {
+		if n := fill(); n > 2*limit || n > first+512 {
+			t.Fatalf("reopen %d: %d bytes after the first handle stopped at %d (cap %d)", i+1, n, first, limit)
+		}
 	}
 }

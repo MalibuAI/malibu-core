@@ -34,11 +34,15 @@
 // (ErrNoVideoTrack). ffmpeg types a track from every hdlr it finds in
 // the trak, so hdlr is a scanned type: only mdia > hdlr, a QuickTime data
 // handler in minf and a metadata handler opening a meta box may carry
-// one. A wfex box (a WAVEFORMATEX, which makes ffmpeg read the track as
-// PCM audio) is a scanned type with no canonical place. A video entry's
-// esds must name a visual codec, and a video entry may not carry sound
-// entry extensions (audioEntryBoxes). A clip with no video track is
-// ErrNoVideoTrack, checked before the audio and other-track refusals. A clip whose media runs longer
+// one. These rules are pinned to the ffmpeg 8.1.x mov demuxer: every box
+// type it applies to a stream or the movie wherever the box sits (codec
+// parameters, new streams or stream groups, timing) is a scanned type
+// (placementTypes), refused outside its checked place; wfex (read as PCM
+// audio), iacb (read as IAMF audio) and the other sound configurations
+// have no place at all. A video entry may carry only the children in
+// videoEntryChildren, none nested, and its esds must name a visual codec.
+// A clip with no video track is ErrNoVideoTrack, checked before the
+// audio and other-track refusals. A clip whose media runs longer
 // than it states by more than DurationTolerance is refused
 // (ErrDurationMismatch), so the reported duration is never more than
 // DurationTolerance short of the media. An edit list that can replay or
@@ -1069,12 +1073,59 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 // or at least 8 (a box a demuxer would read) is refused unless it is a
 // canonical box or lies in metadata text (textPayloads).
 var (
+	// placementTypes are the box types a demuxer can apply to the movie
+	// or the current track wherever they sit in moov. The list is pinned
+	// to the ffmpeg 8.1.x mov demuxer (libavformat/mov.c at n8.1.1; line
+	// numbers from that file): every mov_default_parse_table handler
+	// that writes a stream's codec type, codec id, extradata, sample rate
+	// or channel layout, adds streams or stream groups, or sets timing.
+	//
+	// Canonical only in the checked layout (canonicalTimingBoxes):
+	// moov L1602, mvhd L1952, trak L5190, tkhd L5564, edts/elst L6322,
+	// mdia, mdhd L1906, hdlr L782 (also a minf data handler and a meta
+	// handler), minf, stbl, stsd L3200, stts L3556, ctts L3724, stsc
+	// L3266, stco/co64 L2597, stsz/stz2 L3463. Canonical only as a direct
+	// child of the video sample entry (videoEntryChildren): esds L848,
+	// avcC/hvcC/av1C/glbl (mov_read_glbl L2475), lhvC L8665, colr L2106
+	// (a second one replaces the color fields or fails the file). In
+	// minf > dinf only: dref L638 (another one points the track's
+	// samples at an external file).
+	//
+	// Refused anywhere: fragments and movie wrappers (mvex, moof L1850,
+	// traf, trun L5802, tfdt L5763, tfhd L5669, trex L5737, mehd, sidx
+	// L6110, mfra, hoov, cmov L6269, rmra); media data inside moov (mdat
+	// L1404); sound and other codec configuration (wfex L1258, iacb L892
+	// which also adds IAMF stream groups, wave L2418, frma L7429, enda
+	// L2020, chan L1207, chnl L1226, srat L1077, dac3 L853, dec3 L1111,
+	// ddts L1154, dfLa L8101, dOps L8557, dmlp L8610, alac L2285, pcmC
+	// L2029, SA3D L8805, ACLR L2370, APRG/AALP L2305, ARES L2327, avss
+	// L2290, DpxE L2300, jp2h L2295, SMI L2413, strf L2575, dvc1 L2521,
+	// Cin\x8e L2313, vvcC/evcC/lvcC/apvC L2475); boxes that add streams
+	// (iloc L8954 and iinf L9125, whose items become streams at L10930);
+	// and a chapter reference (chap L5716, which turns a video track into
+	// thumbnails at L9892).
+	//
+	// Left unscanned, as they set only dispositions, side data, display
+	// fields or keyframe flags: pasp, clap, fiel, mdcv, clli, CoLL,
+	// SmDm, st3d, sv3d, vexu, hfov, amve, dvcC/dvvC/dvwC, vpcC, kind,
+	// SAND, stss, stps, sdtp, sbgp, sgpd, tmcd (a timecode track id),
+	// uuid (XMP, spherical, ISM bitrate), and ---- (iTunSMPB, start
+	// padding under 16384 samples, which only trims). covr is not a
+	// handler: an ilst cover item adds a still picture stream (MJPEG, PNG
+	// or BMP, L231), which has no timing and cannot carry sound.
 	placementTypes = map[string]bool{
 		"mvhd": true, "trak": true, "tkhd": true, "edts": true, "elst": true, "mdia": true, "mdhd": true,
 		"minf": true, "stbl": true, "stts": true, "ctts": true, "stsz": true, "stz2": true, "moov": true,
-		"stsc": true, "stco": true, "co64": true, "stsd": true, "esds": true, "hdlr": true, "wfex": true,
+		"stsc": true, "stco": true, "co64": true, "stsd": true, "esds": true, "hdlr": true,
+		"avcC": true, "hvcC": true, "av1C": true, "glbl": true, "lhvC": true,
 		"mvex": true, "moof": true, "traf": true, "trun": true, "tfdt": true, "sidx": true, "mfra": true,
-		"trex": true, "tfhd": true, "mehd": true, "hoov": true, "cmov": true, "rmra": true,
+		"trex": true, "tfhd": true, "mehd": true, "hoov": true, "cmov": true, "rmra": true, "mdat": true,
+		"wfex": true, "iacb": true, "wave": true, "frma": true, "enda": true, "chan": true, "chnl": true,
+		"srat": true, "dac3": true, "dec3": true, "ddts": true, "dfLa": true, "dOps": true, "dmlp": true,
+		"alac": true, "pcmC": true, "SA3D": true, "ACLR": true, "APRG": true, "AALP": true, "ARES": true,
+		"avss": true, "DpxE": true, "jp2h": true, "SMI ": true, "strf": true, "dvc1": true, "Cin\x8e": true,
+		"vvcC": true, "evcC": true, "lvcC": true, "apvC": true, "iloc": true, "iinf": true,
+		"chap": true, "dref": true, "colr": true,
 	}
 	// placementSorted holds placementTypes as big-endian words, sorted.
 	placementSorted = func() (w []uint32) {
@@ -1175,7 +1226,9 @@ func canonicalTimingBoxes(r io.ReaderAt, size int64, moov box) (map[int64]bool, 
 		return nil
 	}
 	stbl := map[string]func(box) error{"stts": nil, "ctts": nil, "stsz": nil, "stz2": nil, "stsc": nil, "stco": nil, "co64": nil, "stsd": nil}
-	minf := map[string]func(box) error{"stbl": func(b box) error { return walk(b, stbl) }, "hdlr": dataHandler}
+	dinf := map[string]func(box) error{"dref": nil}
+	minf := map[string]func(box) error{"stbl": func(b box) error { return walk(b, stbl) }, "hdlr": dataHandler,
+		"dinf": func(b box) error { return walk(b, dinf) }}
 	mdia := map[string]func(box) error{"mdhd": nil, "hdlr": nil, "minf": func(b box) error { return walk(b, minf) }}
 	edts := map[string]func(box) error{"elst": nil}
 	trak := map[string]func(box) error{
@@ -1261,8 +1314,10 @@ func checkTimingPlacement(r io.ReaderAt, size int64, moov box, extra []int64) er
 
 // textPayloads returns the byte ranges of metadata text that demuxers
 // read as strings, never as boxes: the strings of QuickTime udta atoms
-// whose type starts with 0xA9, after their 2-byte length and language
-// (ffmpeg 8.1.1 applies nothing hidden there). It looks only in
+// whose type starts with 0xA9, after their 2-byte length and language,
+// and of XMP_ boxes, whole (ffmpeg 8.1.1 reads a udta child that is not
+// in its parse table as a string, XMP_ raw, and applies nothing hidden
+// there). It looks only in
 // moov > udta and moov > trak > udta. iTunes ilst values are not
 // skipped: ffmpeg parses some item types (meta) as boxes. A box the walk
 // cannot read ends the search in that container, and past maxTextRanges
@@ -1284,8 +1339,11 @@ func textPayloads(r io.ReaderAt, size int64, moov box) (out, meta [][2]int64) {
 	udta := func(u box) {
 		meta = append(meta, [2]int64{u.typeOff, u.end})
 		walk(u, func(c box) {
-			if c.typ[0] == 0xA9 && c.end-c.bodyStart >= 4 {
+			switch {
+			case c.typ[0] == 0xA9 && c.end-c.bodyStart >= 4:
 				out = append(out, [2]int64{c.bodyStart + 4, c.end})
+			case c.typ == "XMP_":
+				out = append(out, [2]int64{c.bodyStart, c.end})
 			}
 		})
 	}
@@ -1388,51 +1446,91 @@ func checkSampleEntry(r io.ReaderAt, size int64, tt *trackTiming) ([]int64, erro
 		return nil, ErrUnsupportedCodec
 	}
 	if tt.handler == "vide" {
-		return videoEsds(r, size, entry)
+		return videoEntry(r, size, entry)
 	}
 	return nil, nil
 }
 
-// videoEsds returns the type offset of the esds in a video sample entry
-// (MPEG-4 Part 2 keeps its decoder configuration there), or nothing if
-// the entry has none or its extension boxes do not parse (the placement
-// scan then refuses any esds in it). ffmpeg takes the track's codec from
-// the esds objectTypeIndication, so it must name a visual codec.
-func videoEsds(r io.ReaderAt, size int64, entry box) ([]int64, error) {
-	var found []box
+// videoEntry checks a video sample entry's children against
+// videoEntryChildren and returns the type offsets of those that are
+// placement types (canonical there). An esds must be single and name a
+// visual codec: ffmpeg takes the codec from it. Children that do not
+// parse are refused, except a terminator of fewer than 8 zero bytes.
+func videoEntry(r io.ReaderAt, size int64, entry box) ([]int64, error) {
+	var canonical []int64
+	var esds []box
 	off := entry.bodyStart + 78 // the visual sample entry fields
-	for i := 0; off < entry.end && i < maxChildBoxes; i++ {
+	if off > entry.end {
+		return nil, ErrMalformed
+	}
+	for i := 0; off < entry.end; i++ {
+		if i >= maxChildBoxes {
+			return nil, ErrUnsupportedCodec
+		}
 		b, err := nextAnyBox(r, size, off, entry.end)
 		if err != nil {
-			return nil, nil
+			if rest := entry.end - off; rest < 8 && zeroBytes(r, size, off, rest) {
+				break
+			}
+			return nil, ErrUnsupportedCodec
+		}
+		if !videoEntryChildren[b.typ] {
+			return nil, ErrUnsupportedCodec
+		}
+		if b.typ == "uuid" {
+			var u [16]byte
+			if b.end-b.bodyStart < 16 || readAt(r, size, b.bodyStart, u[:]) != nil || u != ipodUUID {
+				return nil, ErrUnsupportedCodec
+			}
 		}
 		if b.typ == "esds" {
-			found = append(found, b)
+			esds = append(esds, b)
 		}
-		if audioEntryBoxes[b.typ] {
-			return nil, ErrUnsupportedCodec
+		if placementTypes[b.typ] {
+			canonical = append(canonical, b.typeOff)
 		}
 		off = b.end
 	}
-	if len(found) != 1 {
-		return nil, nil
+	if len(esds) > 1 {
+		return nil, ErrUnsupportedCodec
 	}
-	if err := checkVisualEsds(r, size, found[0]); err != nil {
-		return nil, err
+	if len(esds) == 1 {
+		if err := checkVisualEsds(r, size, esds[0]); err != nil {
+			return nil, err
+		}
 	}
-	return []int64{found[0].typeOff}, nil
+	return canonical, nil
 }
 
-// audioEntryBoxes are sound sample entry extensions (QuickTime wave and
-// its frma/enda, channel layouts, codec configurations, sample rate). A
-// video entry carrying one is refused: none of them retypes a track in
-// ffmpeg 8.1.1 (wfex, which does, is refused anywhere in moov), but none
-// belongs in a video entry either.
-var audioEntryBoxes = map[string]bool{
-	"wave": true, "frma": true, "enda": true, "chan": true, "chnl": true, "srat": true,
-	"dac3": true, "dec3": true, "dac4": true, "dfLa": true, "dOps": true, "alac": true, "wfex": true,
-	"pcmC": true, "ddts": true, "dmlp": true, "iacb": true, "SA3D": true,
+// zeroBytes reports whether the n bytes at off are all zero.
+func zeroBytes(r io.ReaderAt, size int64, off, n int64) bool {
+	var b [8]byte
+	if readAt(r, size, off, b[:n]) != nil {
+		return false
+	}
+	for _, c := range b[:n] {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
 }
+
+// videoEntryChildren are the boxes a video sample entry may carry after
+// its fixed fields: codec configurations (canonical there for the
+// placement scan when they are placement types), and display, color,
+// HDR, stereo and bitrate boxes. Anything else, including a nested
+// container (sinf, schi, wave), is refused: the check is an allowlist.
+var videoEntryChildren = map[string]bool{
+	"avcC": true, "hvcC": true, "av1C": true, "vpcC": true, "esds": true, "glbl": true, "lhvC": true, "d263": true,
+	"btrt": true, "pasp": true, "colr": true, "clap": true, "fiel": true, "gama": true, "chrm": true, "ccst": true,
+	"mdcv": true, "clli": true, "CoLL": true, "SmDm": true, "amve": true, "dvcC": true, "dvvC": true, "dvwC": true,
+	"st3d": true, "sv3d": true, "vexu": true, "hfov": true, "uuid": true,
+}
+
+// ipodUUID is the uuid box ffmpeg's ipod muxer writes in a video entry,
+// which ffmpeg ignores on reading; no other uuid is allowed there.
+var ipodUUID = [16]byte{0x6b, 0x68, 0x40, 0xf2, 0x5f, 0x24, 0x4f, 0xc5, 0xba, 0x39, 0xa5, 0x1b, 0xcf, 0x03, 0x23, 0xf3}
 
 // visualObjectTypes are the esds objectTypeIndication values ffmpeg maps
 // to video codecs that clips carry: MPEG-4 Part 2, H.264, MPEG-2 and

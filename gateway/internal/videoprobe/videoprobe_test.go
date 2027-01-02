@@ -598,7 +598,8 @@ func TestProbeMP4TimingPlacement(t *testing.T) {
 	for _, c := range chain {
 		binary.BigEndian.PutUint32(ext[c[0]:], uint32(c[1]+len(elst)))
 	}
-	if got, err := probe(ext); !errors.Is(err, ErrUnsupportedStructure) {
+	// The entry allowlist refuses it before the placement scan.
+	if got, err := probe(ext); !errors.Is(err, ErrUnsupportedCodec) {
 		t.Fatalf("elst in avc1 = %+v, %v", got, err)
 	}
 	// A size no demuxer reads is not a box. Honest metadata and a second
@@ -1090,6 +1091,7 @@ func TestProbeMP4WaveFormat(t *testing.T) {
 	if got, err := probe(secondTrack([][]byte{hdlr("vide")}, avc1(mp4Box("btrt", make([]byte, 12))))); err != nil || got.Duration != 2*time.Second {
 		t.Errorf("avc1 with btrt = %+v, %v; want 2 s", got, err)
 	}
+	// Sound entry extensions are outside the video entry allowlist.
 	for _, typ := range []string{"wfex", "wave", "frma", "enda", "chan", "chnl", "srat", "dac3", "dec3", "dac4", "dfLa", "dOps", "alac", "pcmC", "ddts", "dmlp", "iacb", "SA3D"} {
 		ext := mp4Box(typ, make([]byte, 20))
 		if typ == "wfex" {
@@ -1170,7 +1172,7 @@ func TestProbeMP4VideoOnly(t *testing.T) {
 		"mp4v, audio stream type":    {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), esdsBox(0x20, 0x05)))), ErrUnsupportedCodec},
 		"mp4v, no decoder config":    {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), mp4Box("esds", u32(0), []byte{3, 5, 0, 1, 0, 6, 1, 2})))), ErrUnsupportedCodec},
 		"mp4v, esds not parseable":   {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), mp4Box("esds", make([]byte, 20))))), ErrUnsupportedCodec},
-		"hdlr in the sample entry":   {secondTrack(h("vide"), stsd(mp4Box("avc1", make([]byte, 78), handlerBox("dhlr", "soun")))), ErrUnsupportedStructure},
+		"hdlr in the sample entry":   {secondTrack(h("vide"), stsd(mp4Box("avc1", make([]byte, 78), handlerBox("dhlr", "soun")))), ErrUnsupportedCodec},
 		"timecode track alone":       {bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), trak(tkhd0(2000), mp4Box("mdia", mdhd0(1000, 2000), hdlr("tmcd"), mp4Box("minf", mp4Box("stbl", tmcd, stts(1, 2000), stsz(1), chunkTable(1)))))), mdat(8)}, nil), ErrNoVideoTrack},
 		"sound track":                {secondTrack(h("soun"), stsd(entry("mp4a", 28))), ErrAudioTrack},
 		"sound track with avc1":      {secondTrack(h("soun"), avc1), ErrAudioTrack},
@@ -1229,6 +1231,151 @@ func TestProbeMP4ChunkOffsetsFillBox(t *testing.T) {
 	} {
 		if _, err := probe(file(stco)); !errors.Is(err, ErrMalformed) {
 			t.Errorf("%s: %v; want ErrMalformed", name, err)
+		}
+	}
+}
+
+// Every box type the ffmpeg 8.1.x mov demuxer applies wherever it sits
+// (placementTypes) is refused outside its checked place, iacb included:
+// ffmpeg writes IAMF audio parameters into the last stream from an iacb
+// anywhere in moov.
+func TestProbeMP4PlacementTypesAnywhere(t *testing.T) {
+	base := testFile(t, "base.mp4")
+	iacb := mp4Box("iacb", []byte{1, 20}, make([]byte, 20))
+	for name, f := range map[string][]byte{
+		"iacb at trak end":  insertBox(t, base, iacb, "moov", "trak"),
+		"iacb at stbl end":  insertBox(t, base, iacb, "moov", "trak", "mdia", "minf", "stbl"),
+		"iacb at moov end":  insertBox(t, base, iacb, "moov"),
+		"iacb in trak udta": insertBox(t, base, mp4Box("udta", iacb), "moov", "trak"),
+		"mdat in trak":      insertBox(t, base, mdat(16), "moov", "trak"),
+		"mdat in minf":      insertBox(t, base, mdat(16), "moov", "trak", "mdia", "minf"),
+		"colr at moov end":  insertBox(t, base, mp4Box("colr", []byte("nclx"), make([]byte, 7)), "moov"),
+		"dref at trak end":  insertBox(t, base, mp4Box("dref", u32(0), u32(0)), "moov", "trak"),
+		"chap reference":    insertBox(t, base, mp4Box("tref", mp4Box("chap", u32(1))), "moov", "trak"),
+	} {
+		if got, err := probe(f); !errors.Is(err, ErrUnsupportedStructure) {
+			t.Errorf("%s = %+v, %v; want ErrUnsupportedStructure", name, got, err)
+		}
+	}
+	for typ := range placementTypes {
+		ext := mp4Box(typ, make([]byte, 16))
+		for _, path := range [][]string{{"moov"}, {"moov", "trak"}, {"moov", "trak", "mdia", "minf", "stbl"}} {
+			if got, err := probe(insertBox(t, base, ext, path...)); err == nil {
+				t.Errorf("%q at the end of %v = %+v; want a refusal", typ, path, got)
+			}
+		}
+	}
+}
+
+// Metadata that ffmpeg reads only as text or as a cover picture passes
+// even when it spells a scanned box name: an XMP_ packet in udta and an
+// iTunes cover item. The same words elsewhere in udta are refused.
+func TestProbeMP4MetadataWords(t *testing.T) {
+	base := testFile(t, "base.mp4")
+	xmp := mp4Box("XMP_", []byte(`<x:xmpmeta><stEvt:changed>/</stEvt:changed><dc:title>chapter, calendar, wave, iacb</dc:title></x:xmpmeta>`))
+	cover := isoMeta(mp4Box("ilst", mp4Box("covr", mp4Box("data", u32(13), u32(0), make([]byte, 16)))))
+	for name, f := range map[string][]byte{
+		"XMP_ in moov udta": insertBox(t, base, mp4Box("udta", xmp), "moov"),
+		"XMP_ in trak udta": insertBox(t, base, mp4Box("udta", xmp), "moov", "trak"),
+		"cover art":         insertBox(t, base, mp4Box("udta", cover), "moov"),
+	} {
+		if got, err := probe(f); err != nil || got.Duration != 2*time.Second {
+			t.Errorf("%s = %+v, %v; want 2 s", name, got, err)
+		}
+	}
+	// Outside udta the packet is not text to ffmpeg, and a udta child it
+	// parses as a box is not text either.
+	for name, f := range map[string][]byte{
+		"XMP_ in trak":      insertBox(t, base, xmp, "moov", "trak"),
+		"iacb after XMP_":   insertBox(t, base, mp4Box("udta", xmp, mp4Box("iacb", make([]byte, 8))), "moov"),
+		"iacb in udta XMPx": insertBox(t, base, mp4Box("udta", mp4Box("XMPx", mp4Box("iacb", make([]byte, 8)))), "moov"),
+		"iacb in udta free": insertBox(t, base, mp4Box("udta", mp4Box("free", mp4Box("iacb", make([]byte, 8)))), "moov"),
+	} {
+		if got, err := probe(f); !errors.Is(err, ErrUnsupportedStructure) {
+			t.Errorf("%s = %+v, %v; want ErrUnsupportedStructure", name, got, err)
+		}
+	}
+}
+
+// A video sample entry may carry only the extensions in
+// videoEntryChildren, with no nesting.
+func TestProbeMP4VideoEntryChildren(t *testing.T) {
+	entry := func(format string, ext ...[]byte) []byte {
+		return mp4Box("stsd", u32(0), u32(1), mp4Box(format, append([][]byte{make([]byte, 78)}, ext...)...))
+	}
+	file := func(stsd []byte) []byte { return secondTrack([][]byte{hdlr("vide")}, stsd) }
+	box := func(typ string, n int) []byte { return mp4Box(typ, make([]byte, n)) }
+	iacb := mp4Box("iacb", []byte{1, 20}, make([]byte, 20))
+	ipod := mp4Box("uuid", ipodUUID[:], u32(0))
+	for name, tc := range map[string]struct {
+		file []byte
+		want error
+	}{
+		"avcC, btrt, pasp, colr":  {file(entry("avc1", box("avcC", 16), box("btrt", 12), box("pasp", 8), mp4Box("colr", []byte("nclx"), make([]byte, 7)))), nil},
+		"hvcC with Dolby Vision":  {file(entry("hvc1", box("hvcC", 23), box("dvcC", 24))), nil},
+		"ProRes with colr, fiel":  {file(entry("apcn", mp4Box("colr", []byte("nclc"), make([]byte, 6)), box("fiel", 2), box("pasp", 8))), nil},
+		"H.263 with d263":         {file(entry("h263", box("d263", 7))), nil},
+		"ipod uuid":               {file(entry("avc1", box("avcC", 16), ipod, box("pasp", 8))), nil},
+		"zero terminator":         {file(entry("avc1", box("avcC", 16), make([]byte, 4))), nil},
+		"other uuid":              {file(entry("avc1", box("avcC", 16), mp4Box("uuid", make([]byte, 20)))), ErrUnsupportedCodec},
+		"nonzero tail":            {file(entry("avc1", box("avcC", 16), []byte{0, 0, 0, 1})), ErrUnsupportedCodec},
+		"unknown child":           {file(entry("avc1", box("avcC", 16), box("abcd", 8))), ErrUnsupportedCodec},
+		"iacb in avc1":            {file(entry("avc1", iacb)), ErrUnsupportedCodec},
+		"iacb in jpeg":            {file(entry("jpeg", box("fiel", 2), iacb)), ErrUnsupportedCodec},
+		"iacb in ProRes":          {file(entry("apcn", iacb)), ErrUnsupportedCodec},
+		"iacb in entry sinf":      {file(entry("avc1", box("avcC", 16), mp4Box("sinf", iacb))), ErrUnsupportedCodec},
+		"iacb in entry sinf/schi": {file(entry("avc1", mp4Box("sinf", mp4Box("schi", iacb)))), ErrUnsupportedCodec},
+		"empty sinf":              {file(entry("avc1", box("sinf", 0))), ErrUnsupportedCodec},
+		"wave with btrt":          {file(entry("avc1", mp4Box("wave", box("btrt", 12)))), ErrUnsupportedCodec},
+		"two esds":                {file(entry("mp4v", esdsBox(0x20, 0x04), esdsBox(0x20, 0x04))), ErrUnsupportedCodec},
+	} {
+		got, err := probe(tc.file)
+		if tc.want == nil && (err != nil || got.Duration != 2*time.Second) {
+			t.Errorf("%s = %+v, %v; want 2 s", name, got, err)
+		}
+		if tc.want != nil && !errors.Is(err, tc.want) {
+			t.Errorf("%s = %+v, %v; want %v", name, got, err, tc.want)
+		}
+	}
+}
+
+// The ES_Descriptor is read the way ffmpeg reads it: each optional field
+// its flags name is skipped before the decoder configuration. Each case
+// pairs a layout that passes only when the skip is right with one where
+// only a wrong skip finds a visual configuration.
+func TestProbeMP4ESDescriptor(t *testing.T) {
+	visual := []byte{4, 13, 0x20, 0x04<<2 | 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	decoy := []byte{4, 13, 0x20, 0x04<<2 | 1} // a configuration at the wrong offset
+	es := func(length []byte, flags byte, rest ...[]byte) []byte {
+		body := append(append(append([]byte{3}, length...), 0, 1, flags), bytes.Join(rest, nil)...)
+		return mp4Box("esds", u32(0), body)
+	}
+	file := func(esds []byte) []byte {
+		return secondTrack([][]byte{hdlr("vide")}, mp4Box("stsd", u32(0), u32(1), mp4Box("mp4v", make([]byte, 78), esds)))
+	}
+	for name, tc := range map[string]struct {
+		esds []byte
+		ok   bool
+	}{
+		"dependsOn skipped":        {es([]byte{20}, 0x80, []byte{0xff, 0xff}, visual), true},
+		"dependsOn not read":       {es([]byte{20}, 0x80, decoy[:2], decoy[2:]), false},
+		"URL skipped":              {es([]byte{21}, 0x40, []byte{2, 0xff, 0xff}, visual), true},
+		"URL length only skipped":  {es([]byte{21}, 0x40, []byte{2}, decoy[:2], decoy[2:]), false},
+		"OCR stream skipped":       {es([]byte{20}, 0x20, []byte{0xff, 0xff}, visual), true},
+		"OCR stream not read":      {es([]byte{20}, 0x20, decoy[:2], decoy[2:]), false},
+		"all three skipped":        {es([]byte{24}, 0xe0, []byte{0xff, 0xff, 1, 0xff, 0xff, 0xff}, visual), true},
+		"four-byte lengths":        {es([]byte{0x80, 0x80, 0x80, 18}, 0, []byte{4, 0x80, 0x80, 0x80, 13}, visual[2:]), true},
+		"not an ES_Descriptor":     {mp4Box("esds", u32(0), []byte{5, 18, 0, 1, 0}, visual), false},
+		"truncated ES_Descriptor":  {mp4Box("esds", u32(0), []byte{3, 5, 0, 1}), false},
+		"truncated after the URL":  {es([]byte{5}, 0x40, []byte{9}), false},
+		"decoder config truncated": {es([]byte{5}, 0, []byte{4, 13, 0x20}), false},
+	} {
+		got, err := probe(file(tc.esds))
+		if tc.ok && (err != nil || got.Duration != 2*time.Second) {
+			t.Errorf("%s = %+v, %v; want 2 s", name, got, err)
+		}
+		if !tc.ok && !errors.Is(err, ErrUnsupportedCodec) {
+			t.Errorf("%s = %+v, %v; want ErrUnsupportedCodec", name, got, err)
 		}
 	}
 }

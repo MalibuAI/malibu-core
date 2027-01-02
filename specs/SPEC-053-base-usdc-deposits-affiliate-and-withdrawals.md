@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.11
+**Version:** 0.3.12
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.11",
+  "version": "0.3.12",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -369,6 +369,17 @@ USDT on Tron (6 decimals; `1 USDT base unit = 1 credit = $0.000001`):
     A pass that could not finish the addresses it picked up, or found a transfer
     missing on an endpoint, logs one warning with counts
     (v0.3.10).
+  - Tron endpoints limit requests per second. Requests to one endpoint start
+    at least 350 ms apart, and after an HTTP 429 no request is sent to it until
+    the time it asked for has passed (at most a minute). A refused listing ends
+    the checks of that group (recently opened addresses, or the others) for the
+    pass, and the address keeps its place unless it was the first one checked.
+    For an address that is not checked every tick, a failed listing also ends
+    them. Running out of time because of the spacing is not a refusal and
+    leaves the time kept for the others. Submitted transactions are looked up
+    one at a time. They answer `503 prepaid_unavailable` when their turn does
+    not come within 4 seconds or the lookup cannot finish within 8 seconds
+    (v0.3.12).
 
 ### SPEC-053-R007 - Watch-only Base USDC per-account HD deposits (`prepaid.base_hd`)
 

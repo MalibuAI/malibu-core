@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -40,6 +41,11 @@ type mockTronRPCState struct {
 	recentErr     bool
 	recentValue   map[string]string // listed value per txid, when set
 	hangTx        map[string]bool   // lookups of these txids never answer
+	limited       bool              // refuse requests once allowance is used up
+	refuseListOf  string            // always refuse to list this address
+	allowance     int
+	served        int
+	refused       int
 	txLookupCalls map[string]int
 	seenAPIKey    string
 }
@@ -51,7 +57,18 @@ func newMockTronRPCServer(t *testing.T, state *mockTronRPCState) *httptest.Serve
 		if k := r.Header.Get("TRON-PRO-API-KEY"); k != "" {
 			state.seenAPIKey = k
 		}
+		refuse := state.limited && state.allowance <= 0 || state.refuseListOf != "" && strings.Contains(r.URL.Path, state.refuseListOf)
+		if refuse {
+			state.refused++
+		} else {
+			state.allowance--
+			state.served++
+		}
 		state.mu.Unlock()
+		if refuse {
+			http.Error(w, `{"Error":"request credit rate exceeded, and the query server is suspended for 5 s"}`, http.StatusTooManyRequests)
+			return
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -209,6 +226,9 @@ func newTestTronService(t *testing.T, s1, s2 *mockTronRPCState) (*Service, *bill
 		},
 		Logger: zerolog.Nop(),
 	}, store)
+	for _, rpc := range svc.tronRPCs {
+		rpc.(*httpTronRPCClient).pace.gap = 0
+	}
 	return svc, store, srv1, srv2
 }
 
@@ -1703,5 +1723,254 @@ func TestTronDeposits_SubmittedLookupsHaveOneHourlyLimit(t *testing.T) {
 	sim.now = sim.now.Add(time.Hour)
 	if code := submit("acct_flood", over); code != http.StatusAccepted {
 		t.Fatalf("an hour later: status %d, want 202", code)
+	}
+}
+
+func TestTronDeposits_KeepsCheckingWhenTheProviderRefuses(t *testing.T) {
+	sim := newTronDepositSim(t)
+	const idle = 69
+	addresses := make([]string, idle)
+	for i := range addresses {
+		addresses[i] = sim.open(fmt.Sprintf("acct_idle_%d", i))
+	}
+	sim.now = sim.now.Add(3 * time.Hour)
+	for i, address := range addresses {
+		sim.pay(address, simTxID("a", i+1), simFinalBlock, sim.s1, sim.s2)
+	}
+	// Endpoint 1 accepts 8 requests per pass, endpoint 2 has no list.
+	sim.s1.limited, sim.s2.recentErr = true, true
+	tick := func() {
+		sim.s1.mu.Lock()
+		sim.s1.allowance = 8
+		sim.s1.mu.Unlock()
+		sim.svc.tronRPCs[0].(*httpTronRPCClient).pace.pausedUntil = time.Time{} // 20 seconds passed
+		sim.tick()
+	}
+	paid := func() (n int) {
+		for i := range addresses {
+			if sim.paid(fmt.Sprintf("acct_idle_%d", i)) > 0 {
+				n++
+			}
+		}
+		return n
+	}
+	// 4 requests per deposit: 2 deposits per pass.
+	for range idle/2 + 5 {
+		tick()
+	}
+	if got := paid(); got != idle {
+		t.Fatalf("%d of %d deposits credited", got, idle)
+	}
+	// One refused request ends a pass: no further ones are sent.
+	if most := idle/2 + 5; sim.s1.refused > most {
+		t.Fatalf("%d refused requests, want at most %d", sim.s1.refused, most)
+	}
+	// An open page is checked first even while the provider keeps refusing.
+	active := sim.open("acct_active")
+	sim.pay(active, simTxID("b", 1), simFinalBlock, sim.s1, sim.s2)
+	tick()
+	if got := sim.paid("acct_active"); got != 10_000_000 {
+		t.Fatalf("PaidCredits = %d, want 10000000", got)
+	}
+}
+
+func TestTronDeposits_RefusedPassIsLoggedWithTheEndpoint(t *testing.T) {
+	sim := newTronDepositSim(t)
+	var out bytes.Buffer
+	sim.svc.cfg.Logger = zerolog.New(&out)
+	sim.open("acct_a")
+	sim.s1.limited, sim.s2.recentErr = true, true
+	sim.tick()
+	for _, want := range []string{`"refused":1`, "endpoint 1: tron rpc rate limited: HTTP 429", "endpoint 2: tron rpc HTTP 503"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("log lacks %q: %s", want, out.String())
+		}
+	}
+}
+
+func TestTronRPCClient_SpacesRequestsAndWaitsOutARefusal(t *testing.T) {
+	var mu sync.Mutex
+	var starts []time.Time
+	refuse := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		starts = append(starts, time.Now())
+		if refuse {
+			http.Error(w, "suspended for 1 s", http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{"block_header":{"raw_data":{"number":1}}}`))
+	}))
+	t.Cleanup(srv.Close)
+	client := newHTTPTronRPCClient(TronRPCEndpointConfig{URL: srv.URL})
+	if client.pace.gap != tronRPCRequestGap {
+		t.Fatalf("gap = %v, want %v", client.pace.gap, tronRPCRequestGap)
+	}
+	client.pace.gap = 60 * time.Millisecond
+	began := time.Now()
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() { _, _ = client.GetNowBlock(context.Background()) })
+	}
+	wg.Wait()
+	if took := time.Since(began); took < 240*time.Millisecond {
+		t.Fatalf("5 requests took %v, want at least 240ms", took)
+	}
+
+	mu.Lock()
+	refuse, starts = true, nil
+	mu.Unlock()
+	if _, err := client.GetNowBlock(context.Background()); !errors.Is(err, errTronRateLimited) {
+		t.Fatalf("err = %v, want rate limited", err)
+	}
+	mu.Lock()
+	refuse = false
+	mu.Unlock()
+	short, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	began = time.Now()
+	if _, err := client.GetNowBlock(short); !errors.Is(err, errTronRateLimited) || time.Since(began) > 200*time.Millisecond {
+		t.Fatalf("err = %v after %v, want an immediate refusal", err, time.Since(began))
+	}
+	if _, err := client.GetNowBlock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(starts) != 2 || starts[1].Sub(starts[0]) < 900*time.Millisecond {
+		t.Fatalf("requests sent at %v, want 2 about a second apart", starts)
+	}
+}
+
+func TestTronPauseFor(t *testing.T) {
+	for _, tc := range []struct {
+		header, body string
+		want         time.Duration
+	}{
+		{"", `{"Error":"request credit rate exceeded the allowed_credit(300 credits/s), and the query server is suspended for 4 s. To"}`, 4 * time.Second},
+		{"7", "", 7 * time.Second},
+		{"", "slow down", tronRPCDefaultPause},
+		{"-1", "", tronRPCDefaultPause},
+		{"9999999", "", tronRPCMaxPause},
+	} {
+		header := http.Header{}
+		if tc.header != "" {
+			header.Set("Retry-After", tc.header)
+		}
+		if got := tronPauseFor(header, []byte(tc.body)); got != tc.want {
+			t.Errorf("tronPauseFor(%q, %q) = %v, want %v", tc.header, tc.body, got, tc.want)
+		}
+	}
+}
+
+func TestTronDeposits_SubmissionsAreLookedUpOneAtATime(t *testing.T) {
+	sim := newTronDepositSim(t)
+	sim.open("acct_busy")
+	submit := func(ctx context.Context) int {
+		body := strings.NewReader(`{"rail":"tron_trc20","tx_hash":"` + simTxID("a", 1) + `"}`)
+		req := httptest.NewRequest(http.MethodPost, Prefix+"deposit-tx", body).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer "+testTronServiceToken)
+		req.Header.Set(AccountIDHeader, "acct_busy")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		sim.svc.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	sim.svc.tronSubmitSlot <- struct{}{}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if code := submit(ctx); code != http.StatusServiceUnavailable {
+		t.Fatalf("while another lookup runs: status %d, want 503", code)
+	}
+	if sim.svc.tronSubmits.used != 0 {
+		t.Fatal("a submission that was never looked up used the hourly allowance")
+	}
+	<-sim.svc.tronSubmitSlot
+	if code := submit(context.Background()); code != http.StatusAccepted {
+		t.Fatalf("status %d, want 202", code)
+	}
+	if len(sim.svc.tronSubmitSlot) != 0 {
+		t.Fatal("the slot was not given back")
+	}
+}
+
+func TestTronDeposits_SpacingKeepsTheTimeForIdleAddresses(t *testing.T) {
+	sim := newTronDepositSim(t)
+	// The real limits, ten times faster.
+	sim.svc.tronTickBudget = tronReconcileTickBudget / 10
+	for _, rpc := range sim.svc.tronRPCs {
+		rpc.(*httpTronRPCClient).pace.gap = tronRPCRequestGap / 10
+	}
+	var out bytes.Buffer
+	sim.svc.cfg.Logger = zerolog.New(&out)
+	const idle = 3
+	for i := range idle {
+		address := sim.open(fmt.Sprintf("acct_idle_%d", i))
+		sim.pay(address, simTxID("a", i+1), simFinalBlock, sim.s1, sim.s2)
+	}
+	sim.now = sim.now.Add(3 * time.Hour)
+	// More open pages with confirming transfers than fit in their share.
+	for i := range 10 {
+		address := sim.open(fmt.Sprintf("acct_active_%d", i))
+		sim.pay(address, simTxID("b", i+1), simConfirmingBlock, sim.s1, sim.s2)
+	}
+	for range 6 {
+		sim.tick()
+	}
+	for i := range idle {
+		if sim.paid(fmt.Sprintf("acct_idle_%d", i)) == 0 {
+			t.Errorf("idle deposit %d not credited", i)
+		}
+	}
+	if !strings.Contains(out.String(), `"refused":0`) || strings.Contains(out.String(), `"refused":1`) {
+		t.Errorf("spacing was logged as a refusal: %s", out.String())
+	}
+}
+
+func TestTronDeposits_OneRefusedAddressDoesNotBlockOthers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+	}{{"open page", 0}, {"idle", 3 * time.Hour}} {
+		t.Run(tc.name, func(t *testing.T) {
+			sim := newTronDepositSim(t)
+			sim.s2.recentErr = true
+			sim.s1.refuseListOf = sim.open("acct_refused")
+			for i := range 4 {
+				address := sim.open(fmt.Sprintf("acct_%d", i))
+				sim.pay(address, simTxID("a", i+1), simFinalBlock, sim.s1, sim.s2)
+			}
+			sim.now = sim.now.Add(tc.age)
+			for range 6 {
+				sim.svc.tronRPCs[0].(*httpTronRPCClient).pace.pausedUntil = time.Time{} // 20 seconds passed
+				sim.tick()
+			}
+			for i := range 4 {
+				if sim.paid(fmt.Sprintf("acct_%d", i)) == 0 {
+					t.Errorf("deposit %d not credited", i)
+				}
+			}
+		})
+	}
+}
+
+func TestTronRequestPace_QueuedRequestWaitsForAPauseThatStartsLater(t *testing.T) {
+	p := &tronRequestPace{gap: 50 * time.Millisecond}
+	if err := p.wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- p.wait(context.Background()) }()
+	time.Sleep(10 * time.Millisecond)
+	p.pause(400 * time.Millisecond)
+	if err := <-done; err != nil || time.Since(began) < 400*time.Millisecond {
+		t.Fatalf("err = %v after %v, want the request to wait for the pause", err, time.Since(began))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := p.wait(ctx); !errors.Is(err, errTronNoTurn) {
+		t.Fatalf("err = %v, want no turn", err)
 	}
 }

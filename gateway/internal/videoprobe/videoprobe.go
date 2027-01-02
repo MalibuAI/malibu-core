@@ -3,8 +3,9 @@
 // It accepts MP4 and QuickTime MOV only.
 //
 // It is built for untrusted input held in memory: every read is a small,
-// bounded ReadAt, every loop has an element cap, and it never panics or
-// allocates in proportion to a size field. It accepts only:
+// bounded ReadAt, every loop has an element cap, it never panics or
+// allocates in proportion to a size field, and a call stops after
+// maxProbeTime (ErrTooComplex). It accepts only:
 //
 //   - MP4 and QuickTime MOV: an ftyp box at offset 0, a box chain that
 //     covers the file exactly, one moov box and a non-empty mdat box
@@ -12,16 +13,19 @@
 //     the longest of the movie header (mvhd), every track header (tkhd)
 //     and every media header (mdhd). Every track must carry a sample
 //     table whose time-to-sample entries (stts) cover as many samples as
-//     its size table (stsz/stz2). A fragmented file (a moof or mfra box,
-//     or moov/mvex) is refused (ErrFragmented): its length lives in the
-//     fragments, not in a header.
+//     its size table (stsz/stz2), and whose chunks (stsc over stco/co64)
+//     hold exactly those samples. The top level holds only ftyp, moov,
+//     mdat, free, skip, wide and one XMP uuid. A fragmented file (a moof
+//     or mfra box, or moov/mvex) is refused (ErrFragmented): its length
+//     lives in the fragments, not in a header.
 //
 // Headers are written by the uploader, so the stated duration is checked
 // against the media's own timing: for an MP4 track, its single edit
 // (edts/elst) when it has one, else the sum of its stts sample durations
-// plus its widest ctts composition offsets (positive and negative). A
-// clip whose media runs longer than
-// it states by more than DurationTolerance is refused
+// plus its widest ctts composition offsets (positive and negative). The
+// samples after an edit's start may not outlast the edit either (a
+// remux that drops the edit plays them). A clip whose media runs longer
+// than it states by more than DurationTolerance is refused
 // (ErrDurationMismatch), so the reported duration is never more than
 // DurationTolerance short of the media. An edit list that can replay or
 // stretch media is refused (ErrUnsupportedTiming), and so is any box a
@@ -88,6 +92,8 @@ var (
 	// that opens with a movie box), or a timing, fragment or compressed
 	// movie box anywhere in moov outside its canonical place.
 	ErrUnsupportedStructure = errors.New("videoprobe: unsupported MP4 structure (a box outside the standard layout)")
+	// ErrTooComplex: checking the file took longer than maxProbeTime.
+	ErrTooComplex = errors.New("videoprobe: the file took too long to check")
 )
 
 // Info describes an accepted clip.
@@ -106,7 +112,34 @@ const (
 	maxSttsEntries = 1 << 18
 	// maxEditEntries: an empty lead-in plus one edit.
 	maxEditEntries = 2
+	// maxTextRanges bounds the metadata strings the placement scan
+	// skips; past it, the rest are scanned like any other bytes.
+	maxTextRanges = 1024
 )
+
+// maxProbeTime bounds one Probe call; past it, Probe returns
+// ErrTooComplex. A variable for tests.
+var maxProbeTime = 5 * time.Second
+
+// xmpUUID is the uuid box type of XMP metadata (ISO/IEC 14496-12 and the
+// XMP specification), which demuxers skip as opaque.
+var xmpUUID = [16]byte{0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8, 0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC}
+
+// deadlineReader fails every read after end, so a crafted file cannot
+// keep a probe busy: every loop in the probe reads as it goes.
+type deadlineReader struct {
+	r   io.ReaderAt
+	end time.Time
+}
+
+var errProbeDeadline = errors.New("videoprobe: deadline")
+
+func (d deadlineReader) ReadAt(p []byte, off int64) (int, error) {
+	if time.Now().After(d.end) {
+		return 0, errProbeDeadline
+	}
+	return d.r.ReadAt(p, off)
+}
 
 // Probe identifies the clip in r (size bytes) and returns its container
 // and duration.
@@ -120,7 +153,7 @@ func Probe(r io.ReaderAt, size int64) (Info, error) {
 	}
 	switch {
 	case string(head[4:8]) == "ftyp":
-		return probeMP4(r, size)
+		return probeMP4(deadlineReader{r: r, end: time.Now().Add(maxProbeTime)}, size)
 	}
 	return Info{}, ErrUnknownContainer
 }
@@ -130,8 +163,12 @@ func readAt(r io.ReaderAt, size, off int64, p []byte) error {
 	if off < 0 || int64(len(p)) > size || off > size-int64(len(p)) {
 		return ErrMalformed
 	}
-	if n, _ := r.ReadAt(p, off); n == len(p) {
+	n, err := r.ReadAt(p, off)
+	if n == len(p) {
 		return nil
+	}
+	if errors.Is(err, errProbeDeadline) {
+		return ErrTooComplex
 	}
 	return ErrMalformed
 }
@@ -223,7 +260,7 @@ func nextAnyBox(r io.ReaderAt, size, off, limit int64) (box, error) {
 func probeMP4(r io.ReaderAt, size int64) (Info, error) {
 	info := Info{Container: ContainerMP4, ContentType: ContentTypeMP4}
 	var moov *box
-	haveMdat := false
+	haveMdat, haveXMP := false, false
 	off := int64(0)
 	for i := 0; off < size; i++ {
 		if i >= maxTopLevelBoxes {
@@ -269,6 +306,20 @@ func probeMP4(r io.ReaderAt, size int64) (Info, error) {
 			if err := checkFreeBox(r, size, b); err != nil {
 				return Info{}, err
 			}
+		case "uuid":
+			// One XMP box (exiftool, Adobe), which ffmpeg skips whatever
+			// it holds; any other uuid is refused.
+			var u [16]byte
+			if haveXMP || b.end-b.bodyStart < 16 {
+				return Info{}, ErrUnsupportedStructure
+			}
+			if err := readAt(r, size, b.bodyStart, u[:]); err != nil {
+				return Info{}, err
+			}
+			if u != xmpUUID {
+				return Info{}, ErrUnsupportedStructure
+			}
+			haveXMP = true
 		default:
 			return Info{}, ErrUnsupportedStructure
 		}
@@ -410,6 +461,91 @@ func sttsTicks(r io.ReaderAt, size int64, b box) (samples, ticks uint64, err err
 	return samples, ticks, nil
 }
 
+// stcoCount reads the chunk count of a chunk offset box (stco or co64)
+// and checks that its entries fill it.
+func stcoCount(r io.ReaderAt, size int64, b box) (uint64, error) {
+	var h [8]byte // version/flags, entry_count
+	if b.end-b.bodyStart < 8 {
+		return 0, ErrMalformed
+	}
+	if err := readAt(r, size, b.bodyStart, h[:]); err != nil {
+		return 0, err
+	}
+	n := int64(binary.BigEndian.Uint32(h[4:8]))
+	entry := int64(4)
+	if b.typ == "co64" {
+		entry = 8
+	}
+	if h[0] != 0 || b.end-b.bodyStart-8 != n*entry {
+		return 0, ErrMalformed
+	}
+	return uint64(n), nil
+}
+
+// stscSamples returns how many samples a sample-to-chunk box (stsc)
+// places in chunks chunks. First chunks must start at 1, rise strictly
+// and lie within the chunk count.
+func stscSamples(r io.ReaderAt, size int64, b box, chunks uint64) (uint64, error) {
+	var h [8]byte // version/flags, entry_count
+	if b.end-b.bodyStart < 8 {
+		return 0, ErrMalformed
+	}
+	if err := readAt(r, size, b.bodyStart, h[:]); err != nil {
+		return 0, err
+	}
+	n := int64(binary.BigEndian.Uint32(h[4:8]))
+	if h[0] != 0 || n > maxSttsEntries || b.end-b.bodyStart-8 != n*12 {
+		return 0, ErrMalformed
+	}
+	if n == 0 {
+		if chunks != 0 {
+			return 0, ErrMalformed
+		}
+		return 0, nil
+	}
+	var (
+		buf          [12 * 512]byte
+		total        uint64
+		prevFirst    uint64
+		prevPerChunk uint64
+		off          = b.bodyStart + 8
+		first        = true
+		remain       = n
+		addRun       = func(chunksInRun, perChunk uint64) bool {
+			p := chunksInRun * perChunk // both < 2^32
+			if total > math.MaxUint64-p {
+				return false
+			}
+			total += p
+			return true
+		}
+	)
+	for remain > 0 {
+		k := min(remain, int64(len(buf)/12))
+		if err := readAt(r, size, off, buf[:k*12]); err != nil {
+			return 0, err
+		}
+		for e := int64(0); e < k; e++ {
+			fc := uint64(binary.BigEndian.Uint32(buf[e*12:]))
+			pc := uint64(binary.BigEndian.Uint32(buf[e*12+4:]))
+			switch {
+			case first && fc != 1, !first && fc <= prevFirst, fc > chunks:
+				return 0, ErrMalformed
+			}
+			if !first && !addRun(fc-prevFirst, prevPerChunk) {
+				return 0, ErrMalformed
+			}
+			prevFirst, prevPerChunk, first = fc, pc, false
+		}
+		off += k * 12
+		remain -= k
+	}
+	if !addRun(chunks+1-prevFirst, prevPerChunk) {
+		return 0, ErrMalformed
+	}
+	return total, nil
+}
+
 // stszCount reads the sample count of a sample size box (stsz or stz2).
 func stszCount(r io.ReaderAt, size int64, b box) (uint64, error) {
 	var h [12]byte // version/flags, sample_size or field_size, sample_count
@@ -467,6 +603,7 @@ func cttsMax(r io.ReaderAt, size int64, b box) (uint64, error) {
 // media to its end.
 type trackEdit struct {
 	lead, segment uint64
+	mediaTime     uint64 // the edit's start, in the media timescale
 }
 
 // readEdits reads edts/elst. It accepts only an optional empty edit
@@ -527,6 +664,7 @@ func readEdits(r io.ReaderAt, size int64, edts box) (*trackEdit, error) {
 				ed.lead = seg // the empty lead-in
 			case last && mediaTime >= 0 && binary.BigEndian.Uint32(rate) == 1<<16:
 				ed.segment = seg
+				ed.mediaTime = uint64(mediaTime)
 			default:
 				return ErrUnsupportedTiming
 			}
@@ -545,6 +683,10 @@ type trackTiming struct {
 	haveMdhd            bool
 	haveStts, haveStsz  bool
 	haveCtts            bool
+	haveStsc, haveStco  bool
+	stscSamples         uint64
+	chunks              uint64
+	stsc                box
 	sttsSamples         uint64
 	sttsTicks           uint64
 	stszSamples         uint64
@@ -611,6 +753,16 @@ func readTrackMedia(r io.ReaderAt, size int64, mdia box, tt *trackTiming) error 
 							return err
 						}
 						tt.cttsMax, err = cttsMax(r, size, t)
+					case "stsc":
+						if err := once(&tt.haveStsc); err != nil {
+							return err
+						}
+						tt.stsc = t // read once the chunk count is known
+					case "stco", "co64":
+						if err := once(&tt.haveStco); err != nil {
+							return err
+						}
+						tt.chunks, err = stcoCount(r, size, t)
 					}
 					return err
 				})
@@ -687,8 +839,17 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 				return err
 			}
 			// Every track needs its media timescale and a sample table
-			// whose timing covers every sample it sizes.
-			if !tt.haveMdhd || !tt.haveStts || !tt.haveStsz || tt.sttsSamples != tt.stszSamples {
+			// whose timing covers every sample it sizes, and whose chunks
+			// hold exactly those samples: ffmpeg reads a PCM track (one
+			// stts entry of delta 1) by chunk, from stsc and stco.
+			if !tt.haveMdhd || !tt.haveStts || !tt.haveStsz || !tt.haveStsc || !tt.haveStco || tt.sttsSamples != tt.stszSamples {
+				return ErrMalformed
+			}
+			n, err := stscSamples(r, size, tt.stsc, tt.chunks)
+			if err != nil {
+				return err
+			}
+			if n != tt.stszSamples {
 				return ErrMalformed
 			}
 			tracks = append(tracks, tt)
@@ -731,6 +892,21 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 				return 0, ErrMalformed
 			}
 			media = max(media, d)
+			// Samples may precede the edit (a trim's pre-roll) but not
+			// run far past it: a remux that drops the edit plays them.
+			if tt.cttsMax > math.MaxUint64-tt.sttsTicks {
+				return 0, ErrMalformed
+			}
+			if end := tt.sttsTicks + tt.cttsMax; end > tt.edit.mediaTime {
+				tail, ok := ticksToDuration(end-tt.edit.mediaTime, tt.mediaTS)
+				if !ok {
+					return 0, ErrMalformed
+				}
+				seg, _ := ticksToDuration(tt.edit.segment, movieTS)
+				if tail > seg+DurationTolerance {
+					return 0, ErrDurationMismatch
+				}
+			}
 			continue
 		}
 		if tt.mediaTicks != 0 {
@@ -785,7 +961,7 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 // its canonical place:
 //
 //	moov > mvhd
-//	moov > trak > {tkhd, edts > elst, mdia > {mdhd, minf > stbl > {stts, ctts, stsz | stz2}}}
+//	moov > trak > {tkhd, edts > elst, mdia > {mdhd, minf > stbl > {stts, ctts, stsz | stz2, stsc, stco | co64}}}
 //
 // and every fragment or compressed-movie box in moov, with
 // ErrUnsupportedStructure. Boxes can hide in payloads the probe does not
@@ -797,6 +973,7 @@ var (
 	placementTypes = map[string]bool{
 		"mvhd": true, "trak": true, "tkhd": true, "edts": true, "elst": true, "mdia": true, "mdhd": true,
 		"minf": true, "stbl": true, "stts": true, "ctts": true, "stsz": true, "stz2": true, "moov": true,
+		"stsc": true, "stco": true, "co64": true,
 		"mvex": true, "moof": true, "traf": true, "trun": true, "tfdt": true, "sidx": true, "mfra": true,
 		"trex": true, "tfhd": true, "mehd": true, "hoov": true, "cmov": true, "rmra": true,
 	}
@@ -835,7 +1012,7 @@ func canonicalTimingBoxes(r io.ReaderAt, size int64, moov box) (map[int64]bool, 
 			return next(b)
 		})
 	}
-	stbl := map[string]func(box) error{"stts": nil, "ctts": nil, "stsz": nil, "stz2": nil}
+	stbl := map[string]func(box) error{"stts": nil, "ctts": nil, "stsz": nil, "stz2": nil, "stsc": nil, "stco": nil, "co64": nil}
 	minf := map[string]func(box) error{"stbl": func(b box) error { return walk(b, stbl) }}
 	mdia := map[string]func(box) error{"mdhd": nil, "minf": func(b box) error { return walk(b, minf) }}
 	edts := map[string]func(box) error{"elst": nil}
@@ -896,12 +1073,14 @@ func checkTimingPlacement(r io.ReaderAt, size int64, moov box) error {
 			if !placementFirst[buf[i]] || !isPlacementType(binary.BigEndian.Uint32(buf[i:i+4])) {
 				continue
 			}
-			off := from + i
-			if i < 4 || canonical[off] || inRanges(text, off) {
-				continue // i < 4: the size field would lie before moov's payload
+			if i < 4 {
+				continue // the size field would lie before moov's payload
 			}
 			if v := binary.BigEndian.Uint32(buf[i-4 : i]); v != 0 && v != 1 && v < 8 {
 				continue // no demuxer reads a box of this size
+			}
+			if off := from + i; canonical[off] || inRanges(text, off) {
+				continue
 			}
 			return ErrUnsupportedStructure
 		}
@@ -910,79 +1089,57 @@ func checkTimingPlacement(r io.ReaderAt, size int64, moov box) error {
 }
 
 // textPayloads returns the byte ranges of metadata text that demuxers
-// read as strings, never as boxes: the value of each data atom under
-// udta > meta > ilst > item, and the strings of QuickTime udta atoms
-// whose type starts with 0xA9 (after their 2-byte length and language).
-// It looks only in moov > udta and moov > trak > udta, and only where
-// its walk and a demuxer's must agree on every box boundary; a box it
-// cannot walk ends the search in that container, so the ranges it
-// misses are simply scanned.
+// read as strings, never as boxes: the strings of QuickTime udta atoms
+// whose type starts with 0xA9, after their 2-byte length and language
+// (ffmpeg 8.1.1 applies nothing hidden there). It looks only in
+// moov > udta and moov > trak > udta. iTunes ilst values are not
+// skipped: ffmpeg parses some item types (meta) as boxes. A box the walk
+// cannot read ends the search in that container, and past maxTextRanges
+// nothing more is skipped; what is not skipped is scanned. The ranges
+// are in file order and do not overlap.
 func textPayloads(r io.ReaderAt, size int64, moov box) [][2]int64 {
 	var out [][2]int64
-	walk := func(parent box, start int64, fn func(box) bool) {
-		off := start
-		for i := 0; off < parent.end && i < maxChildBoxes; i++ {
+	walk := func(parent box, fn func(box)) {
+		off := parent.bodyStart
+		for i := 0; off < parent.end && i < maxChildBoxes && len(out) < maxTextRanges; i++ {
 			b, err := nextAnyBox(r, size, off, parent.end)
-			if err != nil || !fn(b) {
+			if err != nil {
 				return
 			}
+			fn(b)
 			off = b.end
 		}
 	}
 	udta := func(u box) {
-		walk(u, u.bodyStart, func(c box) bool {
-			switch {
-			case c.typ[0] == 0xA9 && c.end-c.bodyStart >= 4:
+		walk(u, func(c box) {
+			if c.typ[0] == 0xA9 && c.end-c.bodyStart >= 4 {
 				out = append(out, [2]int64{c.bodyStart + 4, c.end})
-			case c.typ == "meta":
-				// An ISO meta (version and flags 0) whose first child is
-				// hdlr: ffmpeg finds hdlr at the same offset.
-				var h [12]byte
-				if c.end-c.bodyStart < 12 || readAt(r, size, c.bodyStart, h[:]) != nil ||
-					binary.BigEndian.Uint32(h[0:4]) != 0 || string(h[8:12]) != "hdlr" {
-					return true
-				}
-				walk(c, c.bodyStart+4, func(m box) bool {
-					if m.typ == "ilst" {
-						walk(m, m.bodyStart, func(item box) bool {
-							walk(item, item.bodyStart, func(d box) bool {
-								if d.typ == "data" && d.end-d.bodyStart >= 8 {
-									out = append(out, [2]int64{d.bodyStart + 8, d.end})
-								}
-								return true
-							})
-							return true
-						})
-					}
-					return true
-				})
 			}
-			return true
 		})
 	}
-	walk(moov, moov.bodyStart, func(b box) bool {
+	walk(moov, func(b box) {
 		switch b.typ {
 		case "udta":
 			udta(b)
 		case "trak":
-			walk(b, b.bodyStart, func(c box) bool {
+			walk(b, func(c box) {
 				if c.typ == "udta" {
 					udta(c)
 				}
-				return true
 			})
 		}
-		return true
 	})
 	return out
 }
 
-// inRanges reports whether a 4-byte type at off lies inside one range.
+// inRanges reports whether a 4-byte type at off lies inside one of the
+// sorted, disjoint ranges.
 func inRanges(ranges [][2]int64, off int64) bool {
-	for _, rg := range ranges {
-		if off >= rg[0] && off+4 <= rg[1] {
-			return true
+	i, _ := slices.BinarySearchFunc(ranges, off, func(rg [2]int64, off int64) int {
+		if rg[1] <= off {
+			return -1
 		}
-	}
-	return false
+		return 1
+	})
+	return i < len(ranges) && off >= ranges[i][0] && off+4 <= ranges[i][1]
 }

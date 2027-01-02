@@ -67,14 +67,23 @@ func stts(pairs ...uint32) []byte {
 
 func stsz(count uint32) []byte { return mp4Box("stsz", []byte{0, 0, 0, 0}, u32(0), u32(count)) }
 
+// chunks is an stsc and stco placing n samples in one chunk (none when n
+// is 0).
+func chunks(n uint32) []byte {
+	if n == 0 {
+		return bytes.Join([][]byte{mp4Box("stsc", u32(0), u32(0)), mp4Box("stco", u32(0), u32(0))}, nil)
+	}
+	return bytes.Join([][]byte{mp4Box("stsc", u32(0), u32(1), u32(1), u32(n), u32(1)), mp4Box("stco", u32(0), u32(1), u32(0))}, nil)
+}
+
 // stbl is a sample table whose stts holds (count, delta) pairs and whose
-// stsz sizes exactly those samples.
+// stsz sizes exactly those samples, all in one chunk.
 func stbl(pairs ...uint32) []byte {
 	var n uint32
 	for i := 0; i+1 < len(pairs); i += 2 {
 		n += pairs[i]
 	}
-	return mp4Box("stbl", stts(pairs...), stsz(n))
+	return mp4Box("stbl", stts(pairs...), stsz(n), chunks(n))
 }
 
 // mdia is a media box: mdhd at timescale ts, then a sample table.
@@ -209,13 +218,13 @@ func TestProbeMP4Refusals(t *testing.T) {
 		// 2^64/1e9 rounded up: secs*1e9 would wrap to about 0.29 s.
 		{"duration that wraps", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd1(1, 18446744074), trak(tkhd0(0), mdia(1000, 0, stbl()))), mdat(8)}, nil), ErrMalformed},
 		{"no tracks", bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 5000)), mdat(8)}, nil), ErrMalformed},
-		{"track without stts", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", stsz(0))))), ErrMalformed},
-		{"track without stsz", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", stts(1, 5000))))), ErrMalformed},
+		{"track without stts", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", stsz(0), chunks(0))))), ErrMalformed},
+		{"track without stsz", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", stts(1, 5000), chunks(1))))), ErrMalformed},
 		{"track without mdhd", withTrak(trak(tkhd0(5000), mp4Box("mdia", mp4Box("minf", stbl(1, 5000))))), ErrMalformed},
-		{"stts covers fewer samples than stsz", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", stts(1, 5000), stsz(500))))), ErrMalformed},
-		{"stts entry count past the box", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", mp4Box("stts", []byte{0, 0, 0, 0}, u32(9), u32(1), u32(5000)), stsz(1))))), ErrMalformed},
-		{"stts entries past its count", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", mp4Box("stts", []byte{0, 0, 0, 0}, u32(0), u32(1), u32(5000)), stsz(0))))), ErrMalformed},
-		{"two stts", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", stts(1, 5000), stts(1, 1), stsz(1))))), ErrMalformed},
+		{"stts covers fewer samples than stsz", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", stts(1, 5000), stsz(500), chunks(500))))), ErrMalformed},
+		{"stts entry count past the box", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", mp4Box("stts", []byte{0, 0, 0, 0}, u32(9), u32(1), u32(5000)), stsz(1), chunks(1))))), ErrMalformed},
+		{"stts entries past its count", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", mp4Box("stts", []byte{0, 0, 0, 0}, u32(0), u32(1), u32(5000)), stsz(0), chunks(0))))), ErrMalformed},
+		{"two stts", withTrak(trak(tkhd0(5000), mdia(1000, 5000, mp4Box("stbl", stts(1, 5000), stts(1, 1), stsz(1), chunks(1))))), ErrMalformed},
 		{"two mdhd", withTrak(trak(tkhd0(5000), mp4Box("mdia", mdhd0(1000, 5000), mdhd0(1000, 5000), mp4Box("minf", stbl(1, 5000))))), ErrMalformed},
 		{"two mdia", withTrak(trak(tkhd0(5000), mdia(1000, 5000, stbl(1, 5000)), mdia(1000, 5000, stbl(1, 5000)))), ErrMalformed},
 		{"too many tracks", func() []byte {
@@ -315,7 +324,7 @@ func FuzzProbe(f *testing.F) {
 	f.Fuzz(func(t *testing.T, b []byte) {
 		info, err := probe(b)
 		if err != nil {
-			for _, want := range []error{ErrUnknownContainer, ErrMalformed, ErrNoDuration, ErrFragmented, ErrDurationMismatch, ErrUnsupportedTiming, ErrUnsupportedStructure} {
+			for _, want := range []error{ErrUnknownContainer, ErrMalformed, ErrNoDuration, ErrFragmented, ErrDurationMismatch, ErrUnsupportedTiming, ErrUnsupportedStructure, ErrTooComplex} {
 				if errors.Is(err, want) {
 					return
 				}
@@ -347,7 +356,7 @@ const rate1 = 1 << 16
 // editedFile is an MP4 whose headers say 2 s over a track holding media
 // of sampleMs with the given edts.
 func editedFile(edts []byte, sampleMs uint32, extra ...[]byte) []byte {
-	table := mp4Box("stbl", append([][]byte{stts(1, sampleMs), stsz(1)}, extra...)...)
+	table := mp4Box("stbl", append([][]byte{stts(1, sampleMs), stsz(1), chunks(1)}, extra...)...)
 	return bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000),
 		trak(tkhd0(2000), edts, mdia(1000, sampleMs, table))), mdat(8)}, nil)
 }
@@ -644,7 +653,7 @@ func TestProbeMP4NegativeComposition(t *testing.T) {
 		for _, o := range tc.offsets {
 			body = append(body, u32(1), u32(uint32(o)))
 		}
-		table := mp4Box("stbl", stts(uint32(len(tc.offsets)), 2000/uint32(len(tc.offsets))), stsz(uint32(len(tc.offsets))), mp4Box("ctts", body...))
+		table := mp4Box("stbl", stts(uint32(len(tc.offsets)), 2000/uint32(len(tc.offsets))), stsz(uint32(len(tc.offsets))), chunks(uint32(len(tc.offsets))), mp4Box("ctts", body...))
 		f := bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), trak(tkhd0(2000), mdia(1000, 2000, table))), mdat(8)}, nil)
 		if got, err := probe(f); !errors.Is(err, tc.want) {
 			t.Fatalf("%s = %+v, %v; want %v", name, got, err, tc.want)
@@ -767,26 +776,28 @@ func insertTop(t *testing.T, f []byte, before string, payload []byte) []byte {
 	return out
 }
 
-// Metadata text is read as strings, never as boxes, so box names inside
-// it ("Belstaff" holds elst, "traffic" traf) do not refuse a clip: the
-// value of an ilst data atom and a QuickTime udta string are not scanned.
-// ffmpeg 8.1.1 ignores even a whole elst box placed in either. Anything
-// else in udta is still scanned.
+// QuickTime udta strings (types starting with 0xA9) are read as strings,
+// never as boxes, so box names inside them ("trakt", "traffic") do not
+// refuse a clip; ffmpeg 8.1.1 applies nothing hidden there, not even a
+// whole elst, an hdlr plus elst or a data box holding one. iTunes ilst
+// values are scanned: ffmpeg parses an item of type meta as boxes, from
+// an hdlr word inside its data value, so an elst there replaces the
+// track's own. Anything else in udta is scanned too.
 func TestProbeMP4MetadataText(t *testing.T) {
 	base := testFile(t, "base.mp4")
 	item := func(typ, text string) []byte {
 		return mp4Box(typ, mp4Box("data", u32(1), u32(0), []byte(text)))
 	}
-	qtString := func(typ, text string) []byte {
-		return mp4Box(typ, []byte{byte(len(text) >> 8), byte(len(text)), 0x55, 0xC4}, []byte(text))
+	qtString := func(typ string, text []byte) []byte {
+		return mp4Box(typ, []byte{byte(len(text) >> 8), byte(len(text)), 0x55, 0xC4}, text)
 	}
 	elst := replayElst(nil)
+	hdlr := mp4Box("hdlr", make([]byte, 8), []byte("mdir"), make([]byte, 13))
 	for name, udta := range map[string][]byte{
-		"title Belstaff jacket review":   mp4Box("udta", isoMeta(mp4Box("ilst", item("\xa9nam", "Belstaff jacket review"), item("\xa9too", "Lavf62")))),
-		"titles with box names":          mp4Box("udta", isoMeta(mp4Box("ilst", item("\xa9nam", "traffic cam moov edit"), item("\xa9cmt", "Strak tkhd trunk road")))),
-		"QuickTime comment trakt":        mp4Box("udta", qtString("\xa9cmt", "shot on the trakt set"), qtString("\xa9des", "stuck in traffic")),
-		"elst inside a data value":       mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", mp4Box("data", u32(1), u32(0), elst))))),
-		"elst inside a QuickTime string": mp4Box("udta", mp4Box("\xa9nam", []byte{0, byte(len(elst)), 0x55, 0xC4}, elst)),
+		"QuickTime comment trakt":        mp4Box("udta", qtString("\xa9cmt", []byte("shot on the trakt set")), qtString("\xa9des", []byte("stuck in traffic"))),
+		"elst inside a QuickTime string": mp4Box("udta", qtString("\xa9nam", elst)),
+		"hdlr and elst in a string":      mp4Box("udta", qtString("\xa9xyz", append(append(make([]byte, 4), hdlr...), elst...))),
+		"data box with elst in a string": mp4Box("udta", mp4Box("\xa9nam", mp4Box("data", u32(1), u32(0), elst))),
 	} {
 		for _, path := range [][]string{{"moov"}, {"moov", "trak"}} {
 			if got, err := probe(insertBox(t, base, udta, path...)); err != nil || got.Duration != 2*time.Second {
@@ -795,18 +806,171 @@ func TestProbeMP4MetadataText(t *testing.T) {
 		}
 	}
 	for name, udta := range map[string][]byte{
-		// Beside the data atom, not inside its value.
-		"elst in an ilst item": mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", mp4Box("data", u32(1), u32(0), []byte("x")), elst)))),
-		// A QuickTime meta (no version): ffmpeg's handler search and a box
-		// walk may disagree, so its text is scanned.
-		"QuickTime meta text traf": mp4Box("udta", qtMeta(mp4Box("ilst", item("\xa9nam", "traffic")))),
-		// A meta without a leading hdlr: the walk only trusts meta whose
-		// layout ffmpeg and the probe agree on.
-		"meta without hdlr, elst in a data value": mp4Box("udta", mp4Box("meta", u32(0), mp4Box("ilst", mp4Box("\xa9nam", mp4Box("data", u32(1), u32(0), elst))))),
-		// Text in an atom that is not a string.
-		"name atom traffic": mp4Box("udta", mp4Box("name", []byte("traffic"))),
+		// ffmpeg parses this item's value as boxes: 2 s billed, 45 s
+		// decoded.
+		"elst behind hdlr in a meta item": mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("meta", mp4Box("data", u32(1), u32(0), append(append([]byte{}, hdlr...), elst...)))))),
+		"elst inside an ilst data value":  mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", mp4Box("data", u32(1), u32(0), elst))))),
+		"ilst title Belstaff":             mp4Box("udta", isoMeta(mp4Box("ilst", item("\xa9nam", "Belstaff jacket review")))),
+		"elst in an ilst item":            mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9nam", mp4Box("data", u32(1), u32(0), []byte("x")), elst)))),
+		"QuickTime meta text traf":        mp4Box("udta", qtMeta(mp4Box("ilst", item("\xa9nam", "traffic")))),
+		"name atom traffic":               mp4Box("udta", mp4Box("name", []byte("traffic"))),
 	} {
 		if got, err := probe(insertBox(t, base, udta, "moov", "trak")); !errors.Is(err, ErrUnsupportedStructure) {
+			t.Errorf("%s = %+v, %v; want ErrUnsupportedStructure", name, got, err)
+		}
+	}
+	// A title in an ilst without box names passes.
+	if got, err := probe(insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", item("\xa9nam", "holiday video")))), "moov", "trak")); err != nil || got.Duration != 2*time.Second {
+		t.Errorf("plain ilst title = %+v, %v", got, err)
+	}
+}
+
+// Many metadata strings cannot make the scan quadratic: at most
+// maxTextRanges strings are skipped, the rest are scanned, and the
+// skipped ones are searched in order. Every string here holds box-sized
+// trak words that reach the range check.
+func TestProbeMP4TextRangesBounded(t *testing.T) {
+	base := testFile(t, "base.mp4")
+	file := func(strings, words int) []byte {
+		str := mp4Box("\xa9nam", u32(0), bytes.Repeat([]byte("\x00\x00\x00\x10trak"), words))
+		var udtas [][]byte
+		for left := strings; left > 0; left -= maxChildBoxes {
+			udtas = append(udtas, mp4Box("udta", bytes.Repeat(str, min(left, maxChildBoxes))))
+		}
+		return insertBox(t, base, bytes.Join(udtas, nil), "moov")
+	}
+	start := time.Now()
+	if got, err := probe(file(maxTextRanges, 200)); err != nil || got.Duration != 2*time.Second {
+		t.Fatalf("%d strings = %+v, %v; want 2 s", maxTextRanges, got, err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("probe of %d strings took %v", maxTextRanges, d)
+	}
+	if got, err := probe(file(maxTextRanges+1, 1)); !errors.Is(err, ErrUnsupportedStructure) {
+		t.Fatalf("%d strings = %+v, %v; want the string past the cap scanned", maxTextRanges+1, got, err)
+	}
+}
+
+// A probe past maxProbeTime stops with ErrTooComplex.
+func TestProbeDeadline(t *testing.T) {
+	old := maxProbeTime
+	t.Cleanup(func() { maxProbeTime = old })
+	maxProbeTime = -time.Second
+	if got, err := probe(testFile(t, "base.mp4")); !errors.Is(err, ErrTooComplex) {
+		t.Fatalf("Probe past the deadline = %+v, %v; want ErrTooComplex", got, err)
+	}
+}
+
+// ffmpeg reads a PCM track (one stts entry of delta 1) by chunk: stsc
+// samples per chunk over stco's chunks. Those must hold exactly the
+// samples stsz sizes, or a 2 s header plays 45 s of audio.
+func TestProbeMP4ChunkTable(t *testing.T) {
+	pcm := func(chunkTable []byte) []byte {
+		table := mp4Box("stbl", stts(96000, 1), stsz(96000), chunkTable)
+		return bytes.Join([][]byte{ftyp("qt  "), mp4Box("moov", mvhd0(1000, 2000), trak(tkhd0(2000), mdia(48000, 96000, table))), mdat(64)}, nil)
+	}
+	stsc := func(entries ...uint32) []byte {
+		return mp4Box("stsc", append([][]byte{u32(0), u32(uint32(len(entries) / 3))}, func() (b [][]byte) {
+			for _, e := range entries {
+				b = append(b, u32(e))
+			}
+			return
+		}()...)...)
+	}
+	stco := func(n int) []byte { return mp4Box("stco", u32(0), u32(uint32(n)), make([]byte, 4*n)) }
+	co64 := func(n int) []byte { return mp4Box("co64", u32(0), u32(uint32(n)), make([]byte, 8*n)) }
+	for name, tc := range map[string]struct {
+		table []byte
+		want  error
+	}{
+		"48 chunks of 2000":           {bytes.Join([][]byte{stsc(1, 2000, 1), stco(48)}, nil), nil},
+		"runs of 4000 then 1000":      {bytes.Join([][]byte{stsc(1, 4000, 1, 21, 1000, 1), stco(36)}, nil), nil},
+		"co64":                        {bytes.Join([][]byte{stsc(1, 2000, 1), co64(48)}, nil), nil},
+		"chunks hold 45 s":            {bytes.Join([][]byte{stsc(1, 45000, 1), stco(48)}, nil), ErrMalformed},
+		"a last run too long":         {bytes.Join([][]byte{stsc(1, 2000, 1, 48, 90000, 1), stco(48)}, nil), ErrMalformed},
+		"first chunk not 1":           {bytes.Join([][]byte{stsc(2, 2000, 1), stco(49)}, nil), ErrMalformed}, // 48 runs of 2000 all the same
+		"first chunks not rising":     {bytes.Join([][]byte{stsc(1, 2000, 1, 1, 2000, 1), stco(48)}, nil), ErrMalformed},
+		"first chunk past the chunks": {bytes.Join([][]byte{stsc(1, 2000, 1, 49, 2000, 1), stco(48)}, nil), ErrMalformed},
+		"no stsc":                     {stco(48), ErrMalformed},
+		"no stco":                     {stsc(1, 2000, 1), ErrMalformed},
+		"two stco":                    {bytes.Join([][]byte{stsc(1, 2000, 1), stco(48), co64(48)}, nil), ErrMalformed},
+	} {
+		got, err := probe(pcm(tc.table))
+		if tc.want == nil && (err != nil || got.Duration != 2*time.Second) {
+			t.Errorf("%s = %+v, %v; want 2 s", name, got, err)
+		}
+		if tc.want != nil && !errors.Is(err, tc.want) {
+			t.Errorf("%s = %+v, %v; want %v", name, got, err, tc.want)
+		}
+	}
+	// A stray chunk table is a placement refusal like any timing box.
+	if got, err := probe(insertBox(t, testFile(t, "base.mp4"), mp4Box("udta", mp4Box("stsc", u32(0), u32(0))), "moov", "trak")); !errors.Is(err, ErrUnsupportedStructure) {
+		t.Errorf("stray stsc = %+v, %v", got, err)
+	}
+}
+
+// Samples may precede a single edit (a trim's pre-roll) but not run past
+// its end by more than DurationTolerance: ffmpeg -c copy drops the edit's
+// end and plays them.
+func TestProbeMP4EditTail(t *testing.T) {
+	// One edit of 2 s starting at media time mt, over samples of total ms.
+	file := func(mt int32, sampleMs uint32, extra ...[]byte) []byte {
+		return editedFile(elst([3]int64{2000, int64(mt), 1 << 16}), sampleMs, extra...)
+	}
+	// A composition offset delays the samples past the edit too.
+	ctts := mp4Box("ctts", u32(0), u32(1), u32(1), u32(1000))
+	if got, err := probe(file(0, 2000, ctts)); !errors.Is(err, ErrDurationMismatch) {
+		t.Errorf("a 1 s composition offset past the edit = %+v, %v; want ErrDurationMismatch", got, err)
+	}
+	for name, tc := range map[string]struct {
+		mt   int32
+		ms   uint32
+		want error
+	}{
+		"samples match the edit":        {0, 2000, nil},
+		"tail within the tolerance":     {0, 2500, nil},
+		"pre-roll before the edit":      {4000, 6000, nil},
+		"pre-roll and a tolerated tail": {4000, 6500, nil},
+		"tail past the tolerance":       {0, 2501, ErrDurationMismatch},
+		"43 s hidden past the edit":     {0, 45000, ErrDurationMismatch},
+		"pre-roll and a hidden tail":    {4000, 9000, ErrDurationMismatch},
+	} {
+		got, err := probe(file(tc.mt, tc.ms))
+		if tc.want == nil && (err != nil || got.Duration != 2*time.Second) {
+			t.Errorf("%s = %+v, %v; want 2 s", name, got, err)
+		}
+		if tc.want != nil && !errors.Is(err, tc.want) {
+			t.Errorf("%s = %+v, %v; want %v", name, got, err, tc.want)
+		}
+	}
+}
+
+// One top-level XMP uuid (exiftool, Adobe) passes: ffmpeg skips it
+// whatever it holds (checked with an elst, a trak and a whole moov
+// inside). Any other uuid, or a second XMP box, is refused.
+func TestProbeMP4TopLevelXMP(t *testing.T) {
+	base := testFile(t, "base.mp4")
+	xmp := func(payload []byte) []byte { return mp4Box("uuid", xmpUUID[:], payload) }
+	moovC := boxChain(t, base, "moov")[0]
+	moov := base[moovC[0] : moovC[0]+moovC[1]]
+	for name, f := range map[string][]byte{
+		"XMP packet at the end": append(append([]byte{}, base...), xmp([]byte("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>"))...),
+		"XMP before mdat":       insertTop(t, base, "mdat", xmp([]byte("<x:xmpmeta/>"))),
+		"XMP holding a moov":    append(append([]byte{}, base...), xmp(moov)...),
+		"XMP holding an elst":   append(append([]byte{}, base...), xmp(replayElst(nil))...),
+	} {
+		if got, err := probe(f); err != nil || got.Duration != 2*time.Second {
+			t.Errorf("%s = %+v, %v; want 2 s", name, got, err)
+		}
+	}
+	other := append([]byte{}, xmpUUID[:]...)
+	other[15] ^= 1
+	for name, f := range map[string][]byte{
+		"another uuid":  append(append([]byte{}, base...), mp4Box("uuid", other, []byte("x"))...),
+		"two XMP boxes": append(append(append([]byte{}, base...), xmp(nil)...), xmp(nil)...),
+		"a short uuid":  append(append([]byte{}, base...), mp4Box("uuid", xmpUUID[:15])...),
+	} {
+		if got, err := probe(f); !errors.Is(err, ErrUnsupportedStructure) {
 			t.Errorf("%s = %+v, %v; want ErrUnsupportedStructure", name, got, err)
 		}
 	}

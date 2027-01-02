@@ -30,7 +30,11 @@
 // every track's handler (mdia > hdlr, exactly one) must be vide or tmcd
 // (ErrAudioTrack for soun, ErrNonVideoTrack for any other), with one
 // sample description of a known video codec (or tmcd) format
-// (ErrUnsupportedCodec). A clip whose media runs longer
+// (ErrUnsupportedCodec), and at least one track must be video
+// (ErrNoVideoTrack). ffmpeg types a track from every hdlr it finds in
+// the trak, so hdlr is a scanned type: only mdia > hdlr, a QuickTime data
+// handler in minf and a metadata handler opening a meta box may carry
+// one. A video entry's esds must name a visual codec. A clip whose media runs longer
 // than it states by more than DurationTolerance is refused
 // (ErrDurationMismatch), so the reported duration is never more than
 // DurationTolerance short of the media. An edit list that can replay or
@@ -110,6 +114,8 @@ var (
 	// ErrAudioTrack: a sound track (handler soun). It wraps
 	// ErrNonVideoTrack.
 	ErrAudioTrack = fmt.Errorf("%w: an audio track", ErrNonVideoTrack)
+	// ErrNoVideoTrack: no track is video (a timecode track alone).
+	ErrNoVideoTrack = errors.New("videoprobe: the clip has no video track")
 	// ErrUnsupportedCodec: a video track whose sample format is not a
 	// known video codec, or a track with other than one sample
 	// description.
@@ -917,6 +923,9 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 	if !haveMvhd || len(tracks) == 0 {
 		return 0, ErrMalformed
 	}
+	if !slices.ContainsFunc(tracks, func(t trackTiming) bool { return t.handler == "vide" }) {
+		return 0, ErrNoVideoTrack
+	}
 	if err := checkTimingPlacement(r, size, moov, extraCanonical); err != nil {
 		return 0, err
 	}
@@ -1029,7 +1038,9 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 //	moov > mvhd
 //	moov > trak > {tkhd, edts > elst, mdia > {mdhd, minf > stbl > {stsd, stts, ctts, stsz | stz2, stsc, stco | co64}}}
 //
-// plus the esds of a video sample entry (checkSampleEntry)
+// plus the esds of a video sample entry (checkSampleEntry), mdia > hdlr,
+// a minf > hdlr data handler and the hdlr opening a meta box
+// (canonicalTimingBoxes)
 //
 // and every fragment or compressed-movie box in moov, with
 // ErrUnsupportedStructure. Boxes can hide in payloads the probe does not
@@ -1041,7 +1052,7 @@ var (
 	placementTypes = map[string]bool{
 		"mvhd": true, "trak": true, "tkhd": true, "edts": true, "elst": true, "mdia": true, "mdhd": true,
 		"minf": true, "stbl": true, "stts": true, "ctts": true, "stsz": true, "stz2": true, "moov": true,
-		"stsc": true, "stco": true, "co64": true, "stsd": true, "esds": true,
+		"stsc": true, "stco": true, "co64": true, "stsd": true, "esds": true, "hdlr": true,
 		"mvex": true, "moof": true, "traf": true, "trun": true, "tfdt": true, "sidx": true, "mfra": true,
 		"trex": true, "tfhd": true, "mehd": true, "hoov": true, "cmov": true, "rmra": true,
 	}
@@ -1062,6 +1073,48 @@ var (
 	}()
 )
 
+// Handler subtypes ffmpeg ignores (it types a track from vide, soun,
+// subp, clcp and m1a), allowed outside mdia only where honest files
+// carry them: a QuickTime data handler (minf > hdlr, component dhlr) and
+// a metadata handler (meta > hdlr).
+var (
+	dataHandlerTypes = map[string]bool{"alis": true, "url ": true, "url\x00": true, "rsrc": true}
+	metaHandlerTypes = map[string]bool{"mdir": true, "mdta": true, "ID32": true}
+)
+
+// walkLenient calls fn for each child box of parent it can read (any
+// type bytes), and stops at the first it cannot.
+func walkLenient(r io.ReaderAt, size int64, parent box, fn func(box)) {
+	off := parent.bodyStart
+	for i := 0; off < parent.end && i < maxChildBoxes; i++ {
+		b, err := nextAnyBox(r, size, off, parent.end)
+		if err != nil {
+			return
+		}
+		fn(b)
+		off = b.end
+	}
+}
+
+// markMetaHandler marks a meta box's handler canonical: its first child
+// (after the ISO version and flags, or at once in a QuickTime meta)
+// when that is an hdlr with a metadata subtype.
+func markMetaHandler(r io.ReaderAt, size int64, meta box, seen map[int64]bool) {
+	for _, start := range []int64{meta.bodyStart + 4, meta.bodyStart} {
+		if start >= meta.end {
+			continue
+		}
+		b, err := nextAnyBox(r, size, start, meta.end)
+		if err != nil || b.typ != "hdlr" {
+			continue
+		}
+		if _, sub, err := readHandlerTypes(r, size, b); err == nil && metaHandlerTypes[sub] {
+			seen[b.typeOff] = true
+		}
+		return
+	}
+}
+
 // canonicalTimingBoxes returns the type-field offsets of the timing boxes
 // in their canonical places. moov has already passed moovDuration's walk.
 func canonicalTimingBoxes(r io.ReaderAt, size int64, moov box) (map[int64]bool, error) {
@@ -1080,16 +1133,39 @@ func canonicalTimingBoxes(r io.ReaderAt, size int64, moov box) (map[int64]bool, 
 			return next(b)
 		})
 	}
+	// A QuickTime data handler in minf, whose subtype ffmpeg ignores.
+	dataHandler := func(b box) error {
+		ctype, sub, err := readHandlerTypes(r, size, b)
+		if err != nil || ctype != "dhlr" || !dataHandlerTypes[sub] {
+			delete(seen, b.typeOff)
+		}
+		return nil
+	}
+	// A meta box's handler: its first child, with a metadata subtype.
+	meta := func(b box) error {
+		markMetaHandler(r, size, b, seen)
+		return nil
+	}
+	udta := func(b box) error {
+		walkLenient(r, size, b, func(c box) {
+			if c.typ == "meta" {
+				markMetaHandler(r, size, c, seen)
+			}
+		})
+		return nil
+	}
 	stbl := map[string]func(box) error{"stts": nil, "ctts": nil, "stsz": nil, "stz2": nil, "stsc": nil, "stco": nil, "co64": nil, "stsd": nil}
-	minf := map[string]func(box) error{"stbl": func(b box) error { return walk(b, stbl) }}
-	mdia := map[string]func(box) error{"mdhd": nil, "minf": func(b box) error { return walk(b, minf) }}
+	minf := map[string]func(box) error{"stbl": func(b box) error { return walk(b, stbl) }, "hdlr": dataHandler}
+	mdia := map[string]func(box) error{"mdhd": nil, "hdlr": nil, "minf": func(b box) error { return walk(b, minf) }}
 	edts := map[string]func(box) error{"elst": nil}
 	trak := map[string]func(box) error{
 		"tkhd": nil,
 		"edts": func(b box) error { return walk(b, edts) },
 		"mdia": func(b box) error { return walk(b, mdia) },
+		"meta": meta,
+		"udta": udta,
 	}
-	top := map[string]func(box) error{"mvhd": nil, "trak": func(b box) error { return walk(b, trak) }}
+	top := map[string]func(box) error{"mvhd": nil, "trak": func(b box) error { return walk(b, trak) }, "meta": meta, "udta": udta}
 	return seen, walk(moov, top)
 }
 
@@ -1246,14 +1322,21 @@ var (
 
 // readHandler reads an hdlr box's handler type.
 func readHandler(r io.ReaderAt, size int64, b box) (string, error) {
+	_, sub, err := readHandlerTypes(r, size, b)
+	return sub, err
+}
+
+// readHandlerTypes reads an hdlr box's QuickTime component type and its
+// handler (component subtype).
+func readHandlerTypes(r io.ReaderAt, size int64, b box) (ctype, sub string, err error) {
 	var h [12]byte // version/flags, pre_defined (QuickTime component type), handler type
 	if b.end-b.bodyStart < int64(len(h)) {
-		return "", ErrMalformed
+		return "", "", ErrMalformed
 	}
 	if err := readAt(r, size, b.bodyStart, h[:]); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return string(h[8:12]), nil
+	return string(h[4:8]), string(h[8:12]), nil
 }
 
 // checkSampleEntry checks a track's handler and its single sample
@@ -1285,29 +1368,98 @@ func checkSampleEntry(r io.ReaderAt, size int64, tt *trackTiming) ([]int64, erro
 		return nil, ErrUnsupportedCodec
 	}
 	if tt.handler == "vide" {
-		return videoEsds(r, size, entry), nil
+		return videoEsds(r, size, entry)
 	}
 	return nil, nil
 }
 
 // videoEsds returns the type offset of the esds in a video sample entry
 // (MPEG-4 Part 2 keeps its decoder configuration there), or nothing if
-// the entry has none or its extension boxes do not parse.
-func videoEsds(r io.ReaderAt, size int64, entry box) []int64 {
-	var out []int64
+// the entry has none or its extension boxes do not parse (the placement
+// scan then refuses any esds in it). ffmpeg takes the track's codec from
+// the esds objectTypeIndication, so it must name a visual codec.
+func videoEsds(r io.ReaderAt, size int64, entry box) ([]int64, error) {
+	var found []box
 	off := entry.bodyStart + 78 // the visual sample entry fields
 	for i := 0; off < entry.end && i < maxChildBoxes; i++ {
 		b, err := nextAnyBox(r, size, off, entry.end)
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 		if b.typ == "esds" {
-			out = append(out, b.typeOff)
+			found = append(found, b)
 		}
 		off = b.end
 	}
-	if len(out) > 1 {
-		return nil
+	if len(found) != 1 {
+		return nil, nil
 	}
-	return out
+	if err := checkVisualEsds(r, size, found[0]); err != nil {
+		return nil, err
+	}
+	return []int64{found[0].typeOff}, nil
+}
+
+// visualObjectTypes are the esds objectTypeIndication values ffmpeg maps
+// to video codecs that clips carry: MPEG-4 Part 2, H.264, MPEG-2 and
+// MPEG-1 video, and Motion JPEG.
+var visualObjectTypes = map[byte]bool{
+	0x20: true, 0x21: true, 0x60: true, 0x61: true, 0x62: true, 0x63: true, 0x64: true, 0x65: true, 0x6A: true, 0x6C: true,
+}
+
+// checkVisualEsds reads an esds the way ffmpeg does (an ES descriptor,
+// then the decoder configuration, in sequence) and requires a visual
+// objectTypeIndication and stream type.
+func checkVisualEsds(r io.ReaderAt, size int64, esds box) error {
+	n := esds.end - esds.bodyStart
+	if n < 4 || n > 512 {
+		return ErrUnsupportedCodec
+	}
+	var buf [512]byte
+	b := buf[:n]
+	if err := readAt(r, size, esds.bodyStart, b); err != nil {
+		return err
+	}
+	p := 4 // version and flags
+	tag := func(want byte) bool {
+		if p >= len(b) || b[p] != want {
+			return false
+		}
+		p++
+		for i := 0; i < 4; i++ { // the length, which ffmpeg does not bound the fields by
+			if p >= len(b) {
+				return false
+			}
+			c := b[p]
+			p++
+			if c&0x80 == 0 {
+				break
+			}
+		}
+		return true
+	}
+	if !tag(3) || p+3 > len(b) {
+		return ErrUnsupportedCodec
+	}
+	flags := b[p+2]
+	p += 3
+	if flags&0x80 != 0 {
+		p += 2
+	}
+	if flags&0x40 != 0 {
+		if p >= len(b) {
+			return ErrUnsupportedCodec
+		}
+		p += 1 + int(b[p])
+	}
+	if flags&0x20 != 0 {
+		p += 2
+	}
+	if !tag(4) || p+2 > len(b) {
+		return ErrUnsupportedCodec
+	}
+	if !visualObjectTypes[b[p]] || b[p+1]>>2 != 0x04 {
+		return ErrUnsupportedCodec
+	}
+	return nil
 }

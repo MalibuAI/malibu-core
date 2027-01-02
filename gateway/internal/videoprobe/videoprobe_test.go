@@ -330,7 +330,7 @@ func FuzzProbe(f *testing.F) {
 	f.Fuzz(func(t *testing.T, b []byte) {
 		info, err := probe(b)
 		if err != nil {
-			for _, want := range []error{ErrUnknownContainer, ErrMalformed, ErrNoDuration, ErrFragmented, ErrDurationMismatch, ErrUnsupportedTiming, ErrUnsupportedStructure, ErrUnsupportedCodec, ErrNonVideoTrack, ErrTooComplex} {
+			for _, want := range []error{ErrUnknownContainer, ErrMalformed, ErrNoDuration, ErrFragmented, ErrDurationMismatch, ErrUnsupportedTiming, ErrUnsupportedStructure, ErrUnsupportedCodec, ErrNonVideoTrack, ErrNoVideoTrack, ErrTooComplex} {
 				if errors.Is(err, want) {
 					return
 				}
@@ -1000,6 +1000,58 @@ func chunkTable(n uint32) []byte {
 	return bytes.Join([][]byte{mp4Box("stsc", u32(0), u32(1), u32(1), u32(n), u32(1)), mp4Box("stco", u32(0), u32(1), u32(0))}, nil)
 }
 
+// esdsBox is an esds whose decoder configuration has the given
+// objectTypeIndication and stream type.
+func esdsBox(oti, streamType byte) []byte {
+	dcd := []byte{4, 13, oti, streamType<<2 | 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	return mp4Box("esds", u32(0), append([]byte{3, byte(3 + len(dcd)), 0, 1, 0}, dcd...))
+}
+
+// handlerBox is an hdlr box with a QuickTime component type and subtype.
+func handlerBox(ctype, sub string) []byte {
+	return mp4Box("hdlr", u32(0), []byte(ctype), []byte(sub), make([]byte, 13))
+}
+
+// A track's media type comes from every hdlr ffmpeg finds in the trak
+// (the last wins), so an hdlr outside mdia may only be a QuickTime data
+// handler in minf or a metadata handler opening a meta box.
+func TestProbeMP4HandlerPlacement(t *testing.T) {
+	base := testFile(t, "base.mp4")
+	soun := handlerBox("dhlr", "soun")
+	for name, f := range map[string][]byte{
+		"data handler url in minf":  insertBox(t, base, handlerBox("dhlr", "url "), "moov", "trak", "mdia", "minf"),
+		"data handler alis in minf": insertBox(t, base, handlerBox("dhlr", "alis"), "moov", "trak", "mdia", "minf"),
+		"mdir meta in moov udta":    insertBox(t, base, mp4Box("udta", isoMeta()), "moov"),
+		"mdir meta in trak udta":    insertBox(t, base, mp4Box("udta", isoMeta()), "moov", "trak"),
+		"QuickTime mdta meta":       insertBox(t, base, qtMeta(), "moov"),
+		"mdta meta in trak":         insertBox(t, base, qtMeta(), "moov", "trak"),
+	} {
+		if got, err := probe(f); err != nil || got.Duration != 2*time.Second {
+			t.Errorf("%s = %+v, %v; want 2 s", name, got, err)
+		}
+	}
+	for name, f := range map[string][]byte{
+		"soun in minf, after stbl": insertBox(t, base, soun, "moov", "trak", "mdia", "minf"),
+		"soun in minf > dinf":      insertBox(t, base, soun, "moov", "trak", "mdia", "minf", "dinf"),
+		"soun at the end of trak":  insertBox(t, base, soun, "moov", "trak"),
+		"soun in stbl":             insertBox(t, base, soun, "moov", "trak", "mdia", "minf", "stbl"),
+		"soun in a trak udta meta": insertBox(t, base, mp4Box("udta", mp4Box("meta", u32(0), soun)), "moov", "trak"),
+		"soun after a meta's mdir": insertBox(t, base, mp4Box("udta", isoMeta(soun)), "moov", "trak"),
+		"soun in a free box":       insertBox(t, base, mp4Box("free", soun), "moov", "trak"),
+		"vide in minf":             insertBox(t, base, handlerBox("dhlr", "vide"), "moov", "trak", "mdia", "minf"),
+		"url without dhlr in minf": insertBox(t, base, handlerBox("mhlr", "url "), "moov", "trak", "mdia", "minf"),
+		"subp meta handler":        insertBox(t, base, mp4Box("udta", mp4Box("meta", u32(0), handlerBox("mhlr", "subp"))), "moov"),
+	} {
+		if got, err := probe(f); !errors.Is(err, ErrUnsupportedStructure) {
+			t.Errorf("%s = %+v, %v; want ErrUnsupportedStructure", name, got, err)
+		}
+	}
+	// A second handler in mdia is malformed.
+	if _, err := probe(insertBox(t, base, handlerBox("mhlr", "soun"), "moov", "trak", "mdia")); !errors.Is(err, ErrMalformed) {
+		t.Errorf("second hdlr in mdia: %v; want ErrMalformed", err)
+	}
+}
+
 // secondTrack is a 2 s file whose second track has the given mdia
 // children before minf and the given stbl boxes before stts.
 func secondTrack(mdiaHead [][]byte, stsd ...[]byte) []byte {
@@ -1031,7 +1083,17 @@ func TestProbeMP4VideoOnly(t *testing.T) {
 	}{
 		"second video track":         {secondTrack(h("vide"), avc1), nil},
 		"timecode track":             {secondTrack(h("tmcd"), tmcd), nil},
-		"MPEG-4 video with its esds": {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), mp4Box("esds", make([]byte, 20))))), nil},
+		"MPEG-4 video with its esds": {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), esdsBox(0x20, 0x04)))), nil},
+		"MPEG-2 video in mp4v":       {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), esdsBox(0x61, 0x04)))), nil},
+		"mp4v carrying AAC":          {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), esdsBox(0x40, 0x05)))), ErrUnsupportedCodec},
+		"mp4v with an AAC OTI":       {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), esdsBox(0x40, 0x04)))), ErrUnsupportedCodec},
+		"mp4v carrying MP3":          {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), esdsBox(0x6B, 0x04)))), ErrUnsupportedCodec},
+		"mp4v, unknown OTI":          {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), esdsBox(0x99, 0x04)))), ErrUnsupportedCodec},
+		"mp4v, audio stream type":    {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), esdsBox(0x20, 0x05)))), ErrUnsupportedCodec},
+		"mp4v, no decoder config":    {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), mp4Box("esds", u32(0), []byte{3, 5, 0, 1, 0, 6, 1, 2})))), ErrUnsupportedCodec},
+		"mp4v, esds not parseable":   {secondTrack(h("vide"), stsd(mp4Box("mp4v", make([]byte, 78), mp4Box("esds", make([]byte, 20))))), ErrUnsupportedCodec},
+		"hdlr in the sample entry":   {secondTrack(h("vide"), stsd(mp4Box("avc1", make([]byte, 78), handlerBox("dhlr", "soun")))), ErrUnsupportedStructure},
+		"timecode track alone":       {bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), trak(tkhd0(2000), mp4Box("mdia", mdhd0(1000, 2000), hdlr("tmcd"), mp4Box("minf", mp4Box("stbl", tmcd, stts(1, 2000), stsz(1), chunkTable(1)))))), mdat(8)}, nil), ErrNoVideoTrack},
 		"sound track":                {secondTrack(h("soun"), stsd(entry("mp4a", 28))), ErrAudioTrack},
 		"sound track with avc1":      {secondTrack(h("soun"), avc1), ErrAudioTrack},
 		"subtitle track":             {secondTrack(h("subt"), stsd(entry("tx3g", 30))), ErrNonVideoTrack},

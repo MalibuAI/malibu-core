@@ -32,24 +32,39 @@ when both exist.
 | Source | What it shows |
 |---|---|
 | `GET <primary-instance>/admin/replication/status` (monitor or replication key) | `journal_adoption`: `state` (`none`, `blocked`, `pending`, `done`), `reason` (when blocked), `unsealed`, `revalidate_remaining`, `quarantined`, `source_database`, `held_mirror`, `last_error` (`adoption_pass_failed`), and from the promotion `promoted_at`, `promote_mirror_lag_bytes`, `promote_mirror_lag_seconds`, `promote_mirror_last_error`. A pending adoption also counts in `journal_pending` (at least 1) and `journal_quarantined`. |
-| Primary `/metrics` (loopback scraper or read key) | `gateway_settlement_journal_adoption_state{state}`, `gateway_settlement_journal_adoption_blocked{reason}`, `_unsealed`, `_revalidate_remaining`, `_quarantined`, `_age_seconds`, `_held_mirror`, `_pass_failures_total`. |
+| Primary `/metrics` (loopback scraper or read key) | `gateway_settlement_journal_adoption_state{state}`, `gateway_settlement_journal_adoption_blocked{reason}`, `_unsealed`, `_revalidate_remaining`, `_quarantined`, `_age_seconds`, `_held_mirror`, `_pass_failures_total`. The three counts come from the last successful pass: they read 0 after a start until a pass has scanned the mirror and while every pass fails, so the state, not the counts, says whether an adoption is done. |
 | Standby status and `/metrics` | `journal_replica.held_for_adoption`, `held_source_database`, `last_error`; `gateway_settlement_journal_replica_held`, `_lag_seconds`, `_lag_bytes`. |
 | `gateway -journal-status <data-dir>/settlement-journal` | Read-only counts for a journal and the mirror beside it and its held copy (section 9). |
 | `gateway-roll.sh` | Warns on a pending or blocked adoption and on held mirrors in its status checks; names `journal_adoption_pending` when a fence is refused for it. |
 
-The `promote_mirror_*` fields tell how complete the mirror was when the
-standby took over: a lag of some seconds and `promote_mirror_last_error:
-"unreachable"` are normal for a primary that died; a large byte lag means the
-mirror misses the newest effects, which then need settling by hand (the
-coordinator's reapers close their holds in the end).
+The `promote_mirror_*` fields say how complete the mirror may be. Read them
+with care:
+
+- `promote_mirror_lag_bytes` is only as fresh as the follower's last
+  successful listing. When the final pull failed (`promote_mirror_last_error`
+  set, typically `unreachable` for a primary that died) it is a lower bound,
+  often 0, even if the former primary wrote more after that listing.
+- `promote_mirror_lag_seconds` is the time from the mirror's last complete
+  catch-up to the promotion (absent: it never caught up). Whatever the former
+  primary wrote in that window, plus one pull interval, may be missing from
+  the mirror, whatever `lag_bytes` says.
+
+So when `promote_mirror_last_error` is set, or `promote_mirror_lag_seconds`
+is more than a few seconds, or absent, reconcile the coordinator's holds and
+bills of that window by hand: the adoption cannot settle effects the mirror
+never received (the coordinator's reapers close their holds in the end, at
+the buyer's expense or Malibu's).
 
 Suggested alerts:
 
 - `gateway_settlement_journal_adoption_state{state="blocked"} == 1` for more
   than 15 minutes: an operator decision is waiting.
-- `gateway_settlement_journal_adoption_state{state="pending"} == 1` and
-  `gateway_settlement_journal_adoption_age_seconds > 16200` (4 h 30 min, past
-  the longest grace of section 4): the adoption is stuck.
+- `gateway_settlement_journal_adoption_state{state="pending"} == 1` held for
+  4 h 30 min (past the longest grace of section 4): the adoption is stuck.
+  Alert on how long the state stays pending, not on `_age_seconds`: that
+  counts from the promotion recorded in the marker, so it is absent for a
+  forced adoption of a mirror without a readable marker, and already large
+  for a mirror force-adopted long after its promotion.
 - `gateway_settlement_journal_adoption_quarantined > 0`: see section 6.
 - `increase(gateway_settlement_journal_adoption_pass_failures_total[15m]) > 0`
   with `journal_adoption.last_error` set: passes fail (the log line
@@ -65,7 +80,7 @@ Suggested alerts:
 | `peer_answered` | The former primary still answered on the peer channel at the promotion. | Force-adopt once it is stopped (section 5), or discard. |
 | `not_automatic_role` | The promoted standby had no automatic role, so no peer verdict was recorded. | Force-adopt once the former primary is stopped, or discard. |
 | `promote_retried` | The promotion finished on a retry after a partial commit; its peer verdict may be stale. | Force-adopt once the former primary is stopped, or discard. |
-| `stale_marker` | The mirror already carried a marker from an earlier promotion, or a gateway starting as a standby blocked a pending one. | Check `-journal-status` on the mirror: nothing unsealed, discard; else force-adopt once the former primary is stopped. |
+| `stale_marker` | The mirror already carried a marker from an earlier promotion, or a gateway starting as a standby blocked a pending one. | Force-adopt once the former primary is stopped (an adoption of already settled effects only re-checks them), or discard and settle by hand. |
 | `held_while_standby` | A mirror that was pending when this gateway became a standby (held copy), or a blocked marker without a reason. | Force-adopt once the former primary is stopped, or discard. |
 | `marker_unreadable` | A marker could not be read. | Force-adopt (no watermark is known, so every sealed settle effect is re-checked: slower, same result), or discard. |
 | `planned_mark_present` | The mirror's primary left through a planned switch (`sync_final`) and settled its own effects. | The route refuses adoption (`journal_mirror_planned_promote`). Discard. |
@@ -85,10 +100,26 @@ mirror's source): discard and settle by hand.
 `other` in the metric label is a reason this build does not write (a marker
 edited by hand).
 
-"Settle by hand" means: every effect still unsealed in the discarded mirror
-is a bill or hold the former primary did not finish; reconcile each against
-the coordinator before it counts as done. `gateway -journal-status
-<mirror-dir>` gives the counts; the discarded directory keeps the records.
+For an adoptable reason, prefer force-adopting once the former primary is
+stopped: the adoption also re-checks sealed effects, which a discard does
+not. Discard is for the refused reasons, or when the mirror must not touch
+this database.
+
+"Settle by hand" covers two sets of the discarded mirror's effects:
+
+- every effect still unsealed: a bill or hold the former primary did not
+  finish;
+- every settle effect and video admit sealed at or after the marker's
+  `db_watermark` less `revalidate_margin_seconds` (at least 5 minutes), or
+  every sealed one when the marker has no `db_watermark`: a seal proves only
+  that the former primary's database had the bill, and the promoted copy may
+  predate it.
+
+Reconcile each against the coordinator and this database before it counts as
+done. `gateway -journal-status <mirror-dir>` counts only the first set
+(unsealed and quarantined), so "nothing unsealed" does not mean nothing to
+settle. The discarded directory keeps the records. Add to both sets the
+window of section 2 when the mirror may be incomplete.
 
 ## 4. Pending adoption and the switch-back window
 
@@ -104,14 +135,18 @@ for anything that may still have been running on the former primary:
 So a switch back to the former primary (or any roll) is refused with
 `409 journal_adoption_pending` for about 1 h after an unplanned promotion,
 and up to about 4 h 10 min when a video job was in flight. This is expected.
-`gateway-roll.sh --mode fence|switch|roll` stops with `the primary has not
-finished adopting the former primary's settlement journal
-(journal_adoption_pending); it is NOT fenced and still serves`: the primary
+`gateway-roll.sh --mode fence` (and `switch` when the adoption starts after
+its status check) stops with `the primary has not finished adopting the
+former primary's settlement journal (journal_adoption_pending); it is NOT
+fenced and still serves`: the primary
 still serves, nothing needs undoing. Wait until `journal_adoption.state` is
-`done`, then roll again. If the script instead says the primary `did not
-report itself unfenced` (the adoption started while a fence drained), read
-`/admin/replication/status` and either fence again once the adoption is done
-or unfence.
+`done`, then roll again. `--mode switch` and `--mode roll` check the primary's status first and stop
+before deploying or fencing anything while `journal_adoption.state` is
+`pending` (`Nothing was deployed or fenced`). If the script instead says the
+primary `did not report itself unfenced` (the primary was already fenced,
+for example by an earlier attempt, or an adoption was started during the
+fence's preparation), read `/admin/replication/status` and either fence
+again once the adoption is done or unfence.
 
 ## 5. Force-adopting a blocked mirror
 
@@ -135,11 +170,14 @@ about the former primary. Send it only when all of these hold:
   otherwise with `journal_mirror_source_mismatch`).
 
 The adoption then runs as pending (section 4) and resumes after a restart.
-Refusals: `journal_adoption_needs_force`, `journal_adoption_running`,
-`journal_adoption_done`, `journal_mirror_absent`,
-`journal_mirror_source_unknown`, `journal_mirror_planned_promote`,
-`journal_mirror_source_mismatch`, `journal_mirror_not_adoptable`,
-`journal_replication_off`, `replication_not_primary`, `replication_fenced`.
+Refusals: `400 invalid_adopt_confirmation` (wrong phrase, or no `force`),
+and `409` with `journal_adoption_running`, `journal_adoption_done`,
+`journal_adoption_not_blocked` (discard of a mirror that is not blocked),
+`journal_mirror_absent`, `journal_mirror_source_unknown`,
+`journal_mirror_planned_promote`, `journal_mirror_source_mismatch`,
+`journal_mirror_not_adoptable`, `journal_replication_off`,
+`replication_not_primary`, `replication_fenced`. `500 adopt_journal_failed`
+means writing the marker or renaming failed (the log has the cause).
 
 To discard a blocked mirror instead (its effects are then settled by hand):
 
@@ -209,7 +247,7 @@ gateway -journal-status <data-dir>/settlement-journal
 |---|---|---|
 | 0 | Nothing unsealed, quarantined, unreadable or torn, and no mirror awaits adoption. | Go on. |
 | 1 | The check could not run (for example the mirror cannot be read). | Fix the cause and run it again. |
-| 3 | Unsealed or quarantined effects, or a mirror (or held copy) with `adoption=pending` or `blocked`. | Do not snapshot. Let a pending adoption finish, adopt or discard a blocked mirror (section 5), settle by hand what was discarded, and run it again. |
+| 3 | Unsealed, quarantined, malformed or torn records, or a mirror (or held copy) with `adoption=pending` or `blocked`. | Do not snapshot. Let a pending adoption finish, adopt or discard a blocked mirror (section 5), settle by hand what was discarded, and run it again. |
 
 The mirror is looked up beside the journal directory (the default layout:
 journal and mirror beside the main database). A database imported under a
@@ -264,9 +302,13 @@ Remedy, with the gateway stopped:
 1. Make the mirror directory (and `.held`) searchable and writable by the
    gateway user (directory `0700`, files `0600`, the filesystem writable),
    then start again; or
-2. once the former primary is known to be stopped, do what the standby could
-   not: remove `adopt.pending` by hand, or write `adopt.blocked` beside it
-   with `{"v":1,"reason":"stale_marker","source_database":"<database_id from
-   source.json>"}` and remove `adopt.pending`.
+2. if the directory cannot be made writable for the gateway but can be
+   edited by hand, do what the standby could not: write `adopt.blocked`
+   beside `adopt.pending` with `{"v":1,"reason":"stale_marker",
+   "source_database":"<database_id from source.json>"}`, then remove
+   `adopt.pending`. Blocking is safe whatever the other gateway does.
 
-A mirror without a marker is never adopted on its own.
+Do not only remove `adopt.pending`: the mirror then carries no marker, is no
+longer held aside, may be archived at the next identity change (archives are
+never adopted), and its effects would have to be settled by hand (section 3)
+after a `-journal-status` of the mirror.

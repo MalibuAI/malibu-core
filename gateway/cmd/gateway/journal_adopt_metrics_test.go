@@ -218,6 +218,17 @@ func TestJournalAdoptMetricsFollowAPendingAdoption(t *testing.T) {
 	wantMetric(t, s, "gateway_settlement_journal_adoption_quarantined", float64(st.Quarantined))
 	wantMetric(t, s, "gateway_settlement_journal_adoption_pass_failures_total", 1)
 
+	// Distinct counts, each to its own series.
+	a.mu.Lock()
+	pub := a.status()
+	pub.Unsealed, pub.RevalidateRemaining, pub.Quarantined = 7, 11, 13
+	a.set(pub)
+	a.mu.Unlock()
+	s = metrics()
+	wantMetric(t, s, "gateway_settlement_journal_adoption_unsealed", 7)
+	wantMetric(t, s, "gateway_settlement_journal_adoption_revalidate_remaining", 11)
+	wantMetric(t, s, "gateway_settlement_journal_adoption_quarantined", 13)
+
 	a.limit = 100
 	a.startup(context.Background())
 	s = metrics()
@@ -247,6 +258,7 @@ func TestJournalAdoptMetricsShowABlockedAdoption(t *testing.T) {
 
 	m, _, _ := readJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile)
 	m.Reason = `by hand"}` + "\n" + `injected 1`
+	m.PromotedAt = time.Now().Add(-time.Hour).UTC()
 	if err := writeJournalAdoptMarker(h.mirror, replica.JournalAdoptBlockedFile, m); err != nil {
 		t.Fatal(err)
 	}
@@ -259,6 +271,9 @@ func TestJournalAdoptMetricsShowABlockedAdoption(t *testing.T) {
 	wantState(t, s, router.JournalAdoptionBlocked)
 	wantMetric(t, s, `gateway_settlement_journal_adoption_blocked{reason="other"}`, 1)
 	wantMetric(t, s, "gateway_settlement_journal_adoption_held_mirror", 1)
+	if age, ok := metricValue(t, s, "gateway_settlement_journal_adoption_age_seconds"); !ok || age < 3595 || age > 3605 {
+		t.Fatalf("age_seconds %v (present %v), want about 3600 for a promotion an hour ago\n%s", age, ok, adoptionLines(s))
+	}
 	if strings.Contains(s, "injected") {
 		t.Fatalf("a marker's reason reached the scrape:\n%s", adoptionLines(s))
 	}
@@ -269,4 +284,20 @@ func TestJournalAdoptMetricsShowABlockedAdoption(t *testing.T) {
 	if s := primaryReplicationMetrics(nil, off, time.Now()); strings.Contains(s, "gateway_settlement_journal_adoption") {
 		t.Fatalf("adoption series with journal replication off:\n%s", s)
 	}
+}
+
+// A pass that blocks the adoption (here: this primary's main database is
+// not the mirror's source) is no failed pass.
+func TestJournalAdoptMetricsDoNotCountABlockingPass(t *testing.T) {
+	h := newAdoptHarness(t)
+	h.p.srv.Close()
+	h.promoteWith(t, `{"dry_run":false,"sync_final":false}`)
+	a, _ := h.primary(t)
+	a.mainID = func() (string, error) { return "ffffffffffff", nil }
+	metrics, _ := h.adoptScrape(t, a)
+	a.startup(context.Background())
+	s := metrics()
+	wantState(t, s, router.JournalAdoptionBlocked)
+	wantMetric(t, s, `gateway_settlement_journal_adoption_blocked{reason="source_mismatch"}`, 1)
+	wantMetric(t, s, "gateway_settlement_journal_adoption_pass_failures_total", 0)
 }

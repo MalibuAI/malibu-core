@@ -1496,7 +1496,7 @@ ja = d.get("journal_adoption")
 if isinstance(ja, dict):
     state = ja.get("state")
     if state == "pending":
-        print(f"[gateway-roll] WARNING: primary journal_adoption is pending (unsealed={ja.get('unsealed')!r}, revalidate_remaining={ja.get('revalidate_remaining')!r}, quarantined={ja.get('quarantined')!r}); a fence is refused with journal_adoption_pending until it is done", file=sys.stderr)
+        print(f"[gateway-roll] WARNING: primary journal_adoption is pending (unsealed={ja.get('unsealed')!r}, revalidate_remaining={ja.get('revalidate_remaining')!r}, quarantined={ja.get('quarantined')!r}); a fence, switch or roll is refused until it is done", file=sys.stderr)
     elif state == "blocked":
         print(f"[gateway-roll] WARNING: primary journal_adoption is blocked (reason={ja.get('reason')!r}): a former primary's journal mirror waits for an operator to adopt or discard it", file=sys.stderr)
     if ja.get("held_mirror") is True:
@@ -1790,6 +1790,35 @@ prove_control_key() {
   printf '[gateway-roll] control key accepted on the %s\n' "$target"
 }
 
+# fence_error_code FILE prints the error code of a refusal body
+# ({"error":"code"} or {"error":{"code":"code"}}); nothing when unreadable.
+fence_error_code() {
+  python3 -B - "$1" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        e = json.load(f).get("error")
+except Exception:
+    raise SystemExit(0)
+if isinstance(e, dict):
+    e = e.get("code")
+if isinstance(e, str):
+    print(e)
+PY
+}
+
+# refuse_pending_adoption: after check_primary_status, stop a switch or roll
+# before it deploys or fences anything while the primary still adopts a
+# former primary's settlement journal (its fence would refuse).
+refuse_pending_adoption() {
+  python3 -B - "$tmp_root/repl-status.json" <<'PY' || die "the primary still adopts the former primary's settlement journal (journal_adoption.state=pending); its fence would be refused with journal_adoption_pending. Nothing was deployed or fenced. Wait until journal_adoption.state is done (docs/runbooks/gateway-journal-adoption.md)"
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    ja = json.load(f).get("journal_adoption")
+raise SystemExit(1 if isinstance(ja, dict) and ja.get("state") == "pending" else 0)
+PY
+}
+
 do_fence() {
   local target_url="${1:-$primary_instance_url}"
   local save_gens_to="${2:-}"
@@ -1830,7 +1859,7 @@ if isinstance(d, dict):
         summary = ", ".join(f"{k}={ja.get(k)!r}" for k in fields if k in ja)
         print(f"[gateway-roll] fence HTTP {code} journal_adoption: {summary}", file=sys.stderr)
 PY
-    if [[ "$code" == "409" ]] && grep -q '"journal_adoption_pending"' "$resp_file"; then
+    if [[ "$code" == "409" && "$(fence_error_code "$resp_file")" == "journal_adoption_pending" ]]; then
       # Refused before the fence (fenced=false) or while draining (fenced=true):
       # what the primary reports decides, not this run's attempt.
       if python3 -B -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1], encoding="utf-8")).get("fenced") is False else 1)' "$resp_file" 2>/dev/null; then
@@ -2095,6 +2124,9 @@ switch_prepare() {
   local body='{"prepare_only":true}'
   [[ "$skip_full_hash" != "true" ]] || body='{"prepare_only":true,"skip_full_hash":true}'
   code="$(curl_with_auth replication primary POST "$primary_instance_url/admin/replication/fence" "$body" "$resp_file" "$((fence_prepare_timeout + 15))")" || die "could not send the request"
+  if [[ "$code" == "409" && "$(fence_error_code "$resp_file")" == "journal_adoption_pending" ]]; then
+    die "the primary has not finished adopting the former primary's settlement journal (journal_adoption_pending); it is NOT fenced and still serves. Wait until journal_adoption.state in its /admin/replication/status is done (docs/runbooks/gateway-journal-adoption.md), then switch again"
+  fi
   [[ "$code" == "200" ]] || die "the primary could not prepare the handoff (HTTP $code: $(head -c 512 "$resp_file" 2>/dev/null || true)); it is not fenced and still serves"
   [[ "$skip_full_hash" != "true" ]] || return 0
   before="$(switch_verified_at)" || die "the standby at $standby_url does not follow; nothing was fenced"
@@ -2299,6 +2331,7 @@ run_switch() {
   require_automatic_role primary "$primary_instance_url"
   require_automatic_role standby "$standby_url"
   check_primary_status "$primary_instance_url"
+  refuse_pending_adoption
   check_standby_status "$standby_url" true || die "the standby at $standby_url is not ready"
   prove_control_key standby "$standby_url"
   prove_control_key primary "$primary_instance_url"
@@ -2495,6 +2528,7 @@ PY
         exit 0
       fi
       check_primary_status "$primary_instance_url"
+      refuse_pending_adoption
       check_standby_status "$standby_url" true || die "standby preflight failed on $standby_url"
       target_lbl="${roll_target:-$standby_cvm_id}"
       write_roll_marker "$target_lbl"

@@ -92,6 +92,7 @@ class _MockPrimary(http.server.ThreadingHTTPServer):
     daemon_threads = True
     fenced = False
     journal_quarantined = 0
+    quarantine_note = ""
     last_auth = ""
     prepare_fails = False
     # "" / "before" (refused before the fence) / "draining" (refused fenced)
@@ -153,12 +154,12 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 self._reply(409, {"error": {"code": "replication_fence_prepare_failed"}})
                 return
             if self.server.adoption_pending:
-                fenced = self.server.adoption_pending == "draining"
+                fenced = self.server.adoption_pending in ("draining", "nofield")
                 self.server.fenced = self.server.fenced or fenced
                 self._reply(409, {
                     "ok": False,
                     "error": "journal_adoption_pending",
-                    "fenced": self.server.fenced,
+                    **({} if self.server.adoption_pending == "nofield" else {"fenced": self.server.fenced}),
                     "drained": False,
                     "journal_pending": 4,
                     "journal_quarantined": 0,
@@ -180,6 +181,7 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                     "journal_quarantined": self.server.journal_quarantined,
                     "journal_malformed": 0,
                     "journal_torn_tails": 0,
+                    **({"journal_adoption": {"state": "done", "last_error": self.server.quarantine_note}} if self.server.quarantine_note else {}),
                 })
                 return
             self.server.fenced = True
@@ -323,6 +325,16 @@ class GatewayRollScriptTest(unittest.TestCase):
             self.assertNotIn("POST /admin/replication/fence returned HTTP 409", proc.stderr)
             self.assertFalse(srv.fenced)
 
+            # Another refusal whose body merely mentions the code is not one.
+            srv.adoption_pending = ""
+            srv.journal_quarantined = 1
+            srv.quarantine_note = "journal_adoption_pending"
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=self._lock_env())
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("POST /admin/replication/fence returned HTTP 409", proc.stderr)
+            self.assertNotIn("has not finished adopting", proc.stderr)
+            srv.journal_quarantined, srv.fenced = 0, False
+
             srv.adoption_pending = "draining"
             proc = subprocess.run(cmd, capture_output=True, text=True, env=self._lock_env())
             self.assertEqual(proc.returncode, 1, proc.stderr)
@@ -330,6 +342,13 @@ class GatewayRollScriptTest(unittest.TestCase):
             self.assertIn("primary remains FENCED", proc.stderr)
             self.assertNotIn("it is NOT fenced", proc.stderr)
             self.assertTrue(srv.fenced)
+
+            # No fenced flag in the answer: not known unfenced.
+            srv.adoption_pending, srv.fenced = "nofield", False
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=self._lock_env())
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("did not report itself unfenced", proc.stderr)
+            self.assertIn("primary remains FENCED", proc.stderr)
 
     def test_deploy_standby_stages_outside_deploy_tee_and_caps_marker_ttl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -898,8 +917,11 @@ cat > /dev/null
     def test_zero_ssh_roll_warns_about_held_journal_mirrors(self) -> None:
         self._zero_ssh_roll(rotate_keys=False, held_mirrors=True)
 
+    def test_zero_ssh_roll_refused_while_a_journal_adoption_is_pending(self) -> None:
+        self._zero_ssh_roll(rotate_keys=False, pending_adoption=True)
+
     def _zero_ssh_roll(self, rotate_keys: bool, standby_refuses_control: bool = False, gate: str = "bypass",
-                       held_mirrors: bool = False) -> None:
+                       held_mirrors: bool = False, pending_adoption: bool = False) -> None:
         """With rotate_keys, an instance accepts the single key until it is
         redeployed and only the scoped keys afterwards. With
         standby_refuses_control, the standby already holds scoped keys, takes
@@ -995,6 +1017,7 @@ cat > /dev/null
                                 "journal_torn_tails": 0,
                                 "sources": old_gens if t == "a" else new_gens,
                                 **({"journal_adoption": {"state": "none", "held_mirror": True}} if held_mirrors else {}),
+                                **({"journal_adoption": {"state": "pending", "unsealed": 2}} if pending_adoption else {}),
                             })
                             return
                         self._reply(200, {
@@ -1167,6 +1190,14 @@ fi
                 self.assertFalse(event_log.exists() and event_log.read_text(encoding="utf-8").strip())
                 return
             self.assertIn("WARNING: --allow-unlisted-compose-hash: --mode roll puts a compose live", proc.stderr)
+            if pending_adoption:
+                self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertIn("journal_adoption.state=pending", proc.stderr)
+                self.assertIn("Nothing was deployed or fenced", proc.stderr)
+                self.assertEqual(events, [])
+                self.assertFalse(state["a_fenced"])
+                self.assertFalse(event_log.exists() and event_log.read_text(encoding="utf-8").strip())
+                return
             if standby_refuses_control:
                 self.assertNotEqual(proc.returncode, 0, proc.stderr + proc.stdout)
                 self.assertIn("the control key for the standby was not accepted", proc.stderr)
@@ -1255,6 +1286,7 @@ class _Pair:
         self.settling = 0  # status reads until a held gateway settled its answers
         self.resetting = 0  # status reads until a running demote-reset is done
         self.fence_fault = ""
+        self.adoption = ""  # journal_adoption.state the primary reports
         self.unreachable = False
         self.new_listener = True  # the public listener of b
         self.accepted: set[str] = set()
@@ -1277,7 +1309,8 @@ class _Pair:
                     "hold": {"held": 3, "held_bytes": 70, "held_total": 9, "refused": 1, "forwards": 2, "forwarded_total": 4},
                     "running_answers": 7, "draining": False, "demoting": running, "demoted": False, "demote_running": running, "journal_pending": 0,
                     "journal_quarantined": 0, "journal_malformed": 0, "journal_torn_tails": 0,
-                    "sources": self.sources[which], **auto}
+                    "sources": self.sources[which], **auto,
+                    **({"journal_adoption": {"state": self.adoption}} if self.adoption else {})}
         return {"ok": True, "role": "standby", "manifest_parity": True, "serving_parity": True, "certs_parity": True,
                 "promoted": self.promoted, "follower_paused": self.paused, "follower_halted": self.halted,
                 "databases": {n: {"verified": True, "stopped": False, "verified_at": self.verified_at()} for n in self.OLD}, **auto}
@@ -1300,6 +1333,9 @@ class _Pair:
                 return 409, {"error": {"code": "replication_peer_not_standby"}}
             if self.fence_fault == "prepare":
                 return 409, {"error": {"code": "replication_fence_prepare_failed"}}
+            if self.fence_fault == "adoption":
+                return 409, {"ok": False, "error": "journal_adoption_pending", "fenced": False,
+                             "journal_adoption": {"state": "pending", "unsealed": 2}}
             return 200, {"ok": True, "prepared": True, "fenced": False}
         self.events.append(f"{op}_{which}")
         if which == "a" and op == "fence":
@@ -1588,6 +1624,29 @@ class SwitchModeTest(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("it is not fenced and still serves", out)
         self.assertEqual(self.pair.events, ["prepare_a"])
+
+    def test_switch_refused_while_a_journal_adoption_is_pending(self) -> None:
+        self.pair.adoption = "pending"
+        rc, out = self.switch()
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("journal_adoption.state=pending", out)
+        self.assertIn("Nothing was deployed or fenced", out)
+        self.assertIn("WARNING: primary journal_adoption is pending", out)
+        self.assertEqual(self.pair.events, [])
+        self.assertFalse(self.pair.fenced["a"])
+        # A blocked adoption only warns; the switch goes on.
+        self.pair.adoption = "blocked"
+        rc, out = self.switch()
+        self.assert_switched(rc, out)
+        self.assertIn("WARNING: primary journal_adoption is blocked", out)
+
+    def test_switch_preparation_refused_for_a_journal_adoption(self) -> None:
+        self.pair.fence_fault = "adoption"
+        rc, out = self.switch()
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("(journal_adoption_pending); it is NOT fenced and still serves", out)
+        self.assertEqual(self.pair.events, ["prepare_a"])
+        self.assertFalse(self.pair.fenced["a"])
 
     def test_primary_that_reaches_no_standby_is_not_fenced(self) -> None:
         self.pair.fence_fault = "no_standby"

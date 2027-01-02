@@ -73,9 +73,11 @@ type journalAdoptMarker struct {
 	RevalidateMarginSeconds int64      `json:"revalidate_margin_seconds,omitempty"`
 	// The mirror as the promotion left it, after its final pull (absent in
 	// markers written before these fields and in operator-written ones):
-	// bytes the primary served that the mirror lacked, seconds since it last
-	// had every byte (absent: it never caught up), the follower's last error
-	// code.
+	// bytes the primary served that the mirror lacked as of the follower's
+	// last successful listing (a lower bound when the final pull failed),
+	// seconds since it last had every byte (absent: it never caught up;
+	// what the primary wrote since may be missing), the follower's last
+	// error code.
 	MirrorLagBytes   *int64 `json:"mirror_lag_bytes,omitempty"`
 	MirrorLagSeconds *int64 `json:"mirror_lag_seconds,omitempty"`
 	MirrorLastError  string `json:"mirror_last_error,omitempty"`
@@ -260,7 +262,7 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, ret
 		m.SourceDatabase = src.DatabaseID
 	}
 	m.DBWatermark = c.journalDBWatermark(m.SourceDatabase)
-	fst := c.journal.f.Status()
+	fst := journalFollowerStatus(c.journal.f)
 	m.MirrorLagBytes, m.MirrorLastError = &fst.LagBytes, fst.LastError
 	if !fst.CaughtUpAt.IsZero() {
 		lag := max(int64(m.PromotedAt.Sub(fst.CaughtUpAt)/time.Second), 0)
@@ -305,6 +307,9 @@ func (c *standbyController) writeJournalAdoption(main replica.PromoteResult, ret
 	slog.Warn("replication standby: settlement journal mirror marked for the new primary", "marker", name, "reason", m.Reason, "watermark_known", m.DBWatermark != nil,
 		"mirror_lag_bytes", fst.LagBytes, "mirror_last_error", fst.LastError)
 }
+
+// journalFollowerStatus reads the mirror's follower at promote; a test seam.
+var journalFollowerStatus = (*replica.JournalFollower).Status
 
 // writeStaleBlockedMarker writes the adopt.blocked of a stale pending
 // marker; a test seam.
@@ -425,9 +430,18 @@ func (a *journalAdopter) set(st router.JournalAdoptionStatus) {
 			t := m.PromotedAt
 			st.PromotedAt = &t
 		}
-		st.PromoteMirrorLagBytes, st.PromoteMirrorLagSeconds, st.PromoteMirrorLastError = m.MirrorLagBytes, m.MirrorLagSeconds, m.MirrorLastError
+		// Copies: the published status shares nothing with a.marker.
+		st.PromoteMirrorLagBytes, st.PromoteMirrorLagSeconds, st.PromoteMirrorLastError = copyInt64(m.MirrorLagBytes), copyInt64(m.MirrorLagSeconds), m.MirrorLastError
 	}
 	a.st.Store(&st)
+}
+
+func copyInt64(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // status is the router's JournalAdoption hook.

@@ -656,3 +656,269 @@ func TestProbeFFmpegFiles(t *testing.T) {
 		}
 	}
 }
+
+// ---- timing box placement -------------------------------------------------
+
+// testFile reads testdata/name.
+func testFile(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// boxChain returns the offsets and sizes of the boxes along path (32-bit
+// sizes only, as ffmpeg writes them), starting at the top level.
+func boxChain(t *testing.T, f []byte, path ...string) [][2]int {
+	t.Helper()
+	var chain [][2]int
+	off, end := 0, len(f)
+	for _, want := range path {
+		found := false
+		for off+8 <= end {
+			n := int(binary.BigEndian.Uint32(f[off:]))
+			if string(f[off+4:off+8]) == want {
+				chain = append(chain, [2]int{off, n})
+				off, end, found = off+8, off+n, true
+				break
+			}
+			off += n
+		}
+		if !found {
+			t.Fatalf("no %v", path)
+		}
+	}
+	return chain
+}
+
+// insertBox appends payload at the end of the container at path and fixes
+// the sizes along the way. moov follows mdat in ffmpeg's default layout,
+// so no chunk offset moves.
+func insertBox(t *testing.T, f []byte, payload []byte, path ...string) []byte {
+	t.Helper()
+	chain := boxChain(t, f, path...)
+	last := chain[len(chain)-1]
+	if mdat := boxChain(t, f, "mdat")[0]; mdat[0] > last[0] {
+		t.Fatal("moov before mdat")
+	}
+	at := last[0] + last[1]
+	out := append(append(append([]byte{}, f[:at]...), payload...), f[at:]...)
+	for _, c := range chain {
+		binary.BigEndian.PutUint32(out[c[0]:], uint32(c[1]+len(payload)))
+	}
+	return out
+}
+
+// replayElst is an edit list that plays the base clip's 2 s of media 22
+// times (44 s).
+func replayElst(size func(int) uint32) []byte {
+	body := [][]byte{{0, 0, 0, 0}, u32(22)}
+	for i := 0; i < 22; i++ {
+		body = append(body, u32(2000), u32(0), u32(rate1))
+	}
+	b := mp4Box("elst", body...)
+	if size != nil {
+		binary.BigEndian.PutUint32(b, size(len(b)))
+	}
+	return b
+}
+
+// iso and qt meta boxes, with the handler ffmpeg looks for.
+func isoMeta(children ...[]byte) []byte {
+	return mp4Box("meta", append([][]byte{{0, 0, 0, 0}, mp4Box("hdlr", make([]byte, 8), []byte("mdir"), make([]byte, 13))}, children...)...)
+}
+
+func qtMeta(children ...[]byte) []byte {
+	return mp4Box("meta", append([][]byte{mp4Box("hdlr", make([]byte, 8), []byte("mdta"), make([]byte, 13))}, children...)...)
+}
+
+// Every timing box outside its canonical place, at any depth, is refused:
+// ffmpeg's mov demuxer applies an elst (or edts, mdhd, stts ...) found by
+// type under trak, mdia, minf, dinf, stbl, udta, meta, ilst, tref, sinf,
+// schi, wave or a sample entry's extensions to the current track. Every
+// elst and edts placement below was checked against ffmpeg 8.1.1 on
+// testdata/base.mp4: it demuxes 440 packets (44 s) where the clip has 20.
+// The other types are refused by the same rule (a real cmov can hide a
+// whole 45 s track behind a 2 s dummy); the stubs here only pin it.
+func TestProbeMP4TimingPlacement(t *testing.T) {
+	base := testFile(t, "base.mp4")
+	if got, err := probe(base); err != nil || got.Duration != 2*time.Second {
+		t.Fatalf("base = %+v, %v", got, err)
+	}
+	elst := replayElst(nil)
+	edts := mp4Box("edts", elst)
+	trak := []string{"moov", "trak"}
+	mdia := append(trak, "mdia")
+	minf := append(mdia, "minf")
+	stbl := append(minf, "stbl")
+	dinf := append(minf, "dinf")
+	cases := map[string]struct {
+		payload []byte
+		path    []string
+	}{
+		"elst in trak":                {elst, trak},
+		"elst in mdia":                {elst, mdia},
+		"elst in minf":                {elst, minf},
+		"elst in dinf":                {elst, dinf},
+		"elst in stbl":                {elst, stbl},
+		"edts in mdia":                {edts, mdia},
+		"edts in minf":                {edts, minf},
+		"edts in stbl":                {edts, stbl},
+		"edts in dinf":                {edts, dinf},
+		"edts in edts":                {edts, append(trak, "edts")},
+		"elst in trak/udta":           {mp4Box("udta", elst), trak},
+		"edts in trak/udta":           {mp4Box("udta", edts), trak},
+		"elst in minf/udta":           {mp4Box("udta", elst), minf},
+		"elst in dinf/udta":           {mp4Box("udta", elst), dinf},
+		"elst in iso meta":            {isoMeta(elst), trak},
+		"elst in qt meta":             {qtMeta(elst), trak},
+		"elst in udta/meta/ilst":      {mp4Box("udta", isoMeta(mp4Box("ilst", elst))), trak},
+		"elst in tref":                {mp4Box("tref", elst), trak},
+		"elst in stbl/sinf":           {mp4Box("sinf", elst), stbl},
+		"elst in stbl/schi":           {mp4Box("schi", elst), stbl},
+		"elst in stbl/wave":           {mp4Box("wave", elst), stbl},
+		"elst sized past its parent":  {replayElst(func(n int) uint32 { return uint32(n + 100000) }), append(trak, "udta")},
+		"elst of size 0 (to the end)": {replayElst(func(int) uint32 { return 0 }), append(trak, "udta")},
+		"a second mdhd in minf":       {mp4Box("mdhd", make([]byte, 24)), minf},
+		"a second stts in dinf":       {stts(1, 44000), dinf},
+		"trak in trak":                {mp4Box("trak"), trak},
+		"mvhd in trak":                {mvhd0(1000, 44000), trak},
+		"ctts in minf":                {mp4Box("ctts", []byte{0, 0, 0, 0}, u32(0)), minf},
+		"stsz in mdia":                {stsz(0), mdia},
+		"tkhd in mdia":                {tkhd0(44000), mdia},
+		"moov in moov/udta":           {mp4Box("udta", mp4Box("moov")), []string{"moov"}},
+		"cmov (compressed movie)":     {mp4Box("cmov", mp4Box("dcom", []byte("zlib")), mp4Box("cmvd", u32(8), []byte{0x78, 0x9c, 3, 0, 0, 0, 0, 1})), []string{"moov"}},
+		"rmra (reference movie)":      {mp4Box("rmra"), []string{"moov"}},
+	}
+	// The udta the size cases sit in.
+	withUdta := insertBox(t, base, mp4Box("udta"), trak...)
+	for name, tc := range cases {
+		f := base
+		if len(tc.path) == 3 && tc.path[2] == "udta" {
+			f = withUdta
+		}
+		if got, err := probe(insertBox(t, f, tc.payload, tc.path...)); !errors.Is(err, ErrUnsupportedTiming) {
+			t.Errorf("%s = %+v, %v; want ErrUnsupportedTiming", name, got, err)
+		}
+	}
+	// Fragment boxes anywhere in moov are fragmented.
+	for _, typ := range []string{"mvex", "moof", "traf", "trun", "tfdt", "sidx"} {
+		if got, err := probe(insertBox(t, base, mp4Box("udta", mp4Box(typ)), trak...)); !errors.Is(err, ErrFragmented) {
+			t.Errorf("%s in udta = %+v, %v; want ErrFragmented", typ, got, err)
+		}
+	}
+	// An elst inside the video sample entry's extensions (after avc1's
+	// fixed fields), which a box walk of stsd does not reach.
+	chain := boxChain(t, base, "moov", "trak", "mdia", "minf", "stbl", "stsd")
+	stsd := chain[len(chain)-1]
+	entry := stsd[0] + 16
+	if string(base[entry+4:entry+8]) != "avc1" {
+		t.Fatal("no avc1 entry")
+	}
+	n := int(binary.BigEndian.Uint32(base[entry:]))
+	ext := append(append(append([]byte{}, base[:entry+n]...), elst...), base[entry+n:]...)
+	binary.BigEndian.PutUint32(ext[entry:], uint32(n+len(elst)))
+	for _, c := range chain {
+		binary.BigEndian.PutUint32(ext[c[0]:], uint32(c[1]+len(elst)))
+	}
+	if got, err := probe(ext); !errors.Is(err, ErrUnsupportedTiming) {
+		t.Fatalf("elst in avc1 = %+v, %v", got, err)
+	}
+	// A size no demuxer reads is not a box, and a timing box after moov
+	// (outside any track) has no effect in ffmpeg. Honest metadata and a
+	// second track pass.
+	for name, f := range map[string][]byte{
+		"elst of size 7":      insertBox(t, withUdta, replayElst(func(int) uint32 { return 7 }), append(trak, "udta")...),
+		"ilst with text":      insertBox(t, base, mp4Box("udta", isoMeta(mp4Box("ilst", mp4Box("\xa9too", mp4Box("data", u32(1), u32(0), []byte("Lavf")))))), "moov"),
+		"audio and video":     testFile(t, "av.mp4"),
+		"elst after the moov": append(append([]byte{}, base...), elst...), // a top-level box
+	} {
+		if got, err := probe(f); err != nil || got.Duration != 2*time.Second {
+			t.Errorf("%s = %+v, %v; want 2 s", name, got, err)
+		}
+	}
+	// The two-track case: an elst in the audio track's minf.
+	av := testFile(t, "av.mp4")
+	moov := boxChain(t, av, "moov")[0]
+	first := boxChain(t, av, "moov", "trak")[1]
+	second := first[0] + first[1]
+	if string(av[second+4:second+8]) != "trak" {
+		t.Fatal("no second trak")
+	}
+	var aMinf [2]int
+	for _, c := range boxChain(t, av[second:], "trak", "mdia", "minf") {
+		aMinf = [2]int{second + c[0], c[1]}
+	}
+	at := aMinf[0] + aMinf[1]
+	out := append(append(append([]byte{}, av[:at]...), elst...), av[at:]...)
+	for _, c := range [][2]int{moov, {second, int(binary.BigEndian.Uint32(av[second:]))}, aMinf} {
+		binary.BigEndian.PutUint32(out[c[0]:], uint32(c[1]+len(elst)))
+	}
+	// mdia too.
+	aMdia := boxChain(t, av[second:], "trak", "mdia")[1]
+	binary.BigEndian.PutUint32(out[second+aMdia[0]:], uint32(aMdia[1]+len(elst)))
+	if got, err := probe(out); !errors.Is(err, ErrUnsupportedTiming) {
+		t.Errorf("elst in the audio track's minf = %+v, %v", got, err)
+	}
+}
+
+// Negative composition offsets show samples before 0: the span counts
+// them. negcts40.mp4 gives its first sample -40 s under
+// 2 s headers; ffmpeg decodes about 42 s.
+func TestProbeMP4NegativeComposition(t *testing.T) {
+	if got, err := probe(testFile(t, "negcts40.mp4")); !errors.Is(err, ErrDurationMismatch) {
+		t.Fatalf("negcts40.mp4 = %+v, %v", got, err)
+	}
+	for name, tc := range map[string]struct {
+		version byte
+		offsets []int32
+		want    error
+	}{
+		// 450 samples squeezed into 2 s, spread back over 45 s.
+		"spread -43 s":          {1, []int32{-43000, -20000, 0}, ErrDurationMismatch},
+		"v0 read as signed":     {0, []int32{-40000}, ErrDurationMismatch},
+		"positive and negative": {1, []int32{100, -100}, nil},
+		"small negative":        {1, []int32{-80}, nil},
+	} {
+		body := [][]byte{{tc.version, 0, 0, 0}, u32(uint32(len(tc.offsets)))}
+		for _, o := range tc.offsets {
+			body = append(body, u32(1), u32(uint32(o)))
+		}
+		table := mp4Box("stbl", stts(uint32(len(tc.offsets)), 2000/uint32(len(tc.offsets))), stsz(uint32(len(tc.offsets))), mp4Box("ctts", body...))
+		f := bytes.Join([][]byte{ftyp("isom"), mp4Box("moov", mvhd0(1000, 2000), trak(tkhd0(2000), mdia(1000, 2000, table))), mdat(8)}, nil)
+		if got, err := probe(f); !errors.Is(err, tc.want) {
+			t.Fatalf("%s = %+v, %v; want %v", name, got, err, tc.want)
+		}
+	}
+}
+
+// The byte scan reads moov in 64 KiB blocks: a type field that straddles
+// a block boundary is still found.
+func TestProbeMP4TimingScanBlockEdges(t *testing.T) {
+	base := testFile(t, "base.mp4")
+	moov := boxChain(t, base, "moov")[0]
+	body, end := moov[0]+8, moov[0]+moov[1]
+	for rel := (64 << 10) - 4; rel <= (64<<10)+1; rel++ {
+		// udta(free(pad), elst): the elst type field lands at body+rel.
+		pad := body + rel - end - 20
+		udta := mp4Box("udta", mp4Box("free", make([]byte, pad)), replayElst(nil))
+		if got, err := probe(insertBox(t, base, udta, "moov")); !errors.Is(err, ErrUnsupportedTiming) {
+			t.Errorf("elst type at moov body + %d = %+v, %v", rel, got, err)
+		}
+	}
+}
+
+// A timing box as moov's first child, before mvhd, is found too.
+func TestProbeMP4TimingFirstInMoov(t *testing.T) {
+	base := testFile(t, "base.mp4")
+	moov := boxChain(t, base, "moov")[0]
+	udta := mp4Box("udta", replayElst(nil))
+	at := moov[0] + 8
+	f := append(append(append([]byte{}, base[:at]...), udta...), base[at:]...)
+	binary.BigEndian.PutUint32(f[moov[0]:], uint32(moov[1]+len(udta)))
+	if got, err := probe(f); !errors.Is(err, ErrUnsupportedTiming) {
+		t.Fatalf("udta(elst) first in moov = %+v, %v", got, err)
+	}
+}

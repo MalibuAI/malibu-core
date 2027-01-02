@@ -22,13 +22,15 @@
 // Headers are written by the uploader, so the stated duration is checked
 // against the media's own timing: for an MP4 track, its single edit
 // (edts/elst) when it has one, else the sum of its stts sample durations
-// plus its largest ctts composition offset; for a WebM, the latest Block
+// plus its widest ctts composition offsets (positive and negative); for a WebM, the latest Block
 // end (Cluster Timecode plus Block timecode, plus BlockDuration or the
 // track's DefaultDuration per frame). A clip whose media runs longer than
 // it states by more than DurationTolerance is refused
 // (ErrDurationMismatch), so the reported duration is never more than
 // DurationTolerance short of the media. Timing that can replay or stretch
-// media is refused outright (ErrUnsupportedTiming).
+// media is refused outright (ErrUnsupportedTiming), and so is any MP4
+// timing box outside its canonical place, wherever in moov it hides
+// (checkTimingPlacement).
 //
 // Anything else, including trailing bytes after the last box or element,
 // is refused, so a file cannot pass as a video while also being another
@@ -84,8 +86,9 @@ var (
 	ErrDurationMismatch = errors.New("videoprobe: media runs longer than the stated duration")
 	// ErrUnsupportedTiming: timing the probe does not measure and would
 	// stretch playback: an MP4 edit list other than one rate-1 edit
-	// (after an optional empty lead-in), a WebM TrackTimecodeScale other
-	// than 1, or laced WebM video.
+	// (after an optional empty lead-in), an MP4 timing box outside its
+	// canonical place or a compressed movie, a WebM TrackTimecodeScale
+	// other than 1, or laced WebM video.
 	ErrUnsupportedTiming = errors.New("videoprobe: unsupported container timing (edit list, track time scale or laced video)")
 )
 
@@ -168,6 +171,7 @@ func ticksToDuration(ticks, timescale uint64) (time.Duration, bool) {
 
 type box struct {
 	typ       string
+	typeOff   int64 // offset of the type field
 	bodyStart int64 // offset of the payload
 	end       int64 // offset just past the box
 }
@@ -181,7 +185,7 @@ func nextBox(r io.ReaderAt, size, off, limit int64) (box, error) {
 	if err := readAt(r, size, off, h[:]); err != nil {
 		return box{}, err
 	}
-	b := box{typ: string(h[4:8]), bodyStart: off + 8}
+	b := box{typ: string(h[4:8]), typeOff: off + 4, bodyStart: off + 8}
 	n := int64(binary.BigEndian.Uint32(h[0:4]))
 	switch n {
 	case 0: // extends to the end of the enclosing range
@@ -408,8 +412,10 @@ func stszCount(r io.ReaderAt, size int64, b box) (uint64, error) {
 	return uint64(binary.BigEndian.Uint32(h[8:12])), nil
 }
 
-// cttsMax returns a composition offset table's largest positive offset,
-// in the media timescale.
+// cttsMax returns how far a composition offset table can widen a track's
+// presentation span, in the media timescale: its largest positive offset
+// (samples shown later) plus its largest negative one (samples shown
+// before 0). Offsets are signed in either version, as demuxers read them.
 func cttsMax(r io.ReaderAt, size int64, b box) (uint64, error) {
 	var h [8]byte // version/flags, entry_count
 	if b.end-b.bodyStart < 8 {
@@ -423,8 +429,8 @@ func cttsMax(r io.ReaderAt, size int64, b box) (uint64, error) {
 		return 0, ErrMalformed
 	}
 	var (
-		buf  [8 * 512]byte
-		most uint64
+		buf       [8 * 512]byte
+		most, neg uint64
 	)
 	off := b.bodyStart + 8
 	for n > 0 {
@@ -433,16 +439,17 @@ func cttsMax(r io.ReaderAt, size int64, b box) (uint64, error) {
 			return 0, err
 		}
 		for e := int64(0); e < k; e++ {
-			v := binary.BigEndian.Uint32(buf[e*8+4:])
-			if h[0] == 1 && int32(v) < 0 {
-				continue // a negative offset moves a sample earlier
+			v := int64(int32(binary.BigEndian.Uint32(buf[e*8+4:])))
+			if v < 0 {
+				neg = max(neg, uint64(-v))
+			} else {
+				most = max(most, uint64(v))
 			}
-			most = max(most, uint64(v))
 		}
 		off += k * 8
 		n -= k
 	}
-	return most, nil
+	return most + neg, nil // each is below 2^32
 }
 
 // trackEdit is a track's supported edit list: an optional empty lead-in
@@ -628,8 +635,6 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 			if !unknown {
 				movieTicks = d
 			}
-		case "mvex":
-			return ErrFragmented
 		case "trak":
 			if len(tracks) >= maxTracks {
 				return ErrMalformed
@@ -683,6 +688,9 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 	}
 	if !haveMvhd || len(tracks) == 0 {
 		return 0, ErrMalformed
+	}
+	if err := checkTimingPlacement(r, size, moov); err != nil {
+		return 0, err
 	}
 	// The stated duration: the longest header.
 	var stated time.Duration
@@ -755,6 +763,121 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 		return 0, ErrDurationMismatch
 	}
 	return stated, nil
+}
+
+// Demuxers look timing boxes up by type wherever they appear inside moov
+// (ffmpeg's mov demuxer applies an elst found in udta, tref, sinf, wave
+// or a sample entry's extensions to the current track), and a compressed
+// moov (cmov) hides a whole second movie. So the probe refuses every
+// timing box outside its canonical place:
+//
+//	moov > mvhd
+//	moov > trak > {tkhd, edts > elst, mdia > {mdhd, minf > stbl > {stts, ctts, stsz | stz2}}}
+//
+// and the fragment and compressed-movie types of placementTypes anywhere
+// in moov. Because boxes can hide inside payloads the probe does not parse
+// (sample entries, metadata) and demuxers clamp an oversized child to its
+// parent, moov's payload is scanned byte by byte: any occurrence of one
+// of these types whose preceding size field is 0, 1 or at least 8 (a box
+// a demuxer would read), other than the canonical boxes, is refused.
+const (
+	placementCanonical = iota + 1
+	placementFragmented
+	placementForbidden
+)
+
+var (
+	placementTypes = map[string]int{
+		"mvhd": placementCanonical, "trak": placementCanonical, "tkhd": placementCanonical,
+		"edts": placementCanonical, "elst": placementCanonical, "mdia": placementCanonical,
+		"mdhd": placementCanonical, "minf": placementCanonical, "stbl": placementCanonical,
+		"stts": placementCanonical, "ctts": placementCanonical, "stsz": placementCanonical,
+		"stz2": placementCanonical, "moov": placementCanonical,
+		"mvex": placementFragmented, "moof": placementFragmented, "traf": placementFragmented,
+		"trun": placementFragmented, "tfdt": placementFragmented, "sidx": placementFragmented,
+		"mfra": placementFragmented,
+		"cmov": placementForbidden, "rmra": placementForbidden,
+	}
+	// placementFirst marks the first bytes of placementTypes.
+	placementFirst = func() (f [256]bool) {
+		for t := range placementTypes {
+			f[t[0]] = true
+		}
+		return f
+	}()
+)
+
+// canonicalTimingBoxes returns the type-field offsets of the timing boxes
+// in their canonical places. moov has already passed moovDuration's walk.
+func canonicalTimingBoxes(r io.ReaderAt, size int64, moov box) (map[int64]bool, error) {
+	seen := map[int64]bool{}
+	var walk func(parent box, want map[string]func(box) error) error
+	walk = func(parent box, want map[string]func(box) error) error {
+		return children(r, size, parent, func(b box) error {
+			next, ok := want[b.typ]
+			if !ok {
+				return nil
+			}
+			seen[b.typeOff] = true
+			if next == nil {
+				return nil
+			}
+			return next(b)
+		})
+	}
+	stbl := map[string]func(box) error{"stts": nil, "ctts": nil, "stsz": nil, "stz2": nil}
+	minf := map[string]func(box) error{"stbl": func(b box) error { return walk(b, stbl) }}
+	mdia := map[string]func(box) error{"mdhd": nil, "minf": func(b box) error { return walk(b, minf) }}
+	edts := map[string]func(box) error{"elst": nil}
+	trak := map[string]func(box) error{
+		"tkhd": nil,
+		"edts": func(b box) error { return walk(b, edts) },
+		"mdia": func(b box) error { return walk(b, mdia) },
+	}
+	top := map[string]func(box) error{"mvhd": nil, "trak": func(b box) error { return walk(b, trak) }}
+	return seen, walk(moov, top)
+}
+
+// checkTimingPlacement scans moov's payload for timing box types outside
+// their canonical places (see placementTypes).
+func checkTimingPlacement(r io.ReaderAt, size int64, moov box) error {
+	canonical, err := canonicalTimingBoxes(r, size, moov)
+	if err != nil {
+		return err
+	}
+	const block = 64 << 10
+	var buf [block + 3]byte
+	for base := moov.bodyStart; base < moov.end; base += block {
+		n := min(int64(len(buf)), moov.end-base)
+		if err := readAt(r, size, base, buf[:n]); err != nil {
+			return err
+		}
+		for i := int64(0); i+4 <= n && i < block; i++ {
+			if !placementFirst[buf[i]] {
+				continue
+			}
+			kind := placementTypes[string(buf[i:i+4])]
+			if kind == 0 {
+				continue
+			}
+			off := base + i
+			if off-4 < moov.bodyStart || canonical[off] {
+				continue
+			}
+			var sz [4]byte
+			if err := readAt(r, size, off-4, sz[:]); err != nil {
+				return err
+			}
+			if v := binary.BigEndian.Uint32(sz[:]); v != 0 && v != 1 && v < 8 {
+				continue // no demuxer reads a box of this size
+			}
+			if kind == placementFragmented {
+				return ErrFragmented
+			}
+			return ErrUnsupportedTiming
+		}
+	}
+	return nil
 }
 
 // ---- WebM -----------------------------------------------------------------

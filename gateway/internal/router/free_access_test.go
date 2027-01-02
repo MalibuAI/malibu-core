@@ -1428,13 +1428,18 @@ func TestFreeAccessDiscoveredVisionPropagationAndPreflight(t *testing.T) {
 					t.Fatalf("expected 0 upstream relay calls on preflight rejection, got %d", calls)
 				}
 
-				// Policy reload must preserve freeDiscoveredVision.
+				// Policy reload must publish a new state and preserve freeDiscoveredVision.
+				stateBeforePolicy := srv.routerBackend.currentState()
 				if err := srv.routerBackend.applyDynamicRoutesWithCommit(nil, nil, srv.policy(), srv.now().UTC(), nil); err != nil {
 					t.Fatalf("applyDynamicRoutesWithCommit: %v", err)
 				}
+				stateAfterPolicy := srv.routerBackend.currentState()
+				if stateAfterPolicy == stateBeforePolicy {
+					t.Fatal("applyDynamicRoutesWithCommit did not publish a new routerBackendState")
+				}
 				assertVisionState("after-policy-reload")
 
-				// Snapshot reload must preserve freeDiscoveredVision.
+				// Snapshot reload must publish a new versioned state and preserve freeDiscoveredVision.
 				snapPub, snapPriv, err := ed25519.GenerateKey(nil)
 				if err != nil {
 					t.Fatal(err)
@@ -1465,8 +1470,12 @@ func TestFreeAccessDiscoveredVisionPropagationAndPreflight(t *testing.T) {
 					"key_id":           "snap-k1",
 					"signature_base64": base64.StdEncoding.EncodeToString(ed25519.Sign(snapPriv, snapRaw)),
 				})
-				if _, err := srv.routerBackend.reloadSnapshotBytes(snapRaw, snapSigRaw, snapNow, false); err != nil {
+				snapStatus, err := srv.routerBackend.reloadSnapshotBytes(snapRaw, snapSigRaw, snapNow, false)
+				if err != nil {
 					t.Fatalf("reloadSnapshotBytes: %v", err)
+				}
+				if snapStatus.SnapshotVersion != 1 || srv.routerBackend.currentState() == stateAfterPolicy {
+					t.Fatalf("reloadSnapshotBytes did not advance state: status=%+v", snapStatus)
 				}
 				assertVisionState("after-snapshot-reload")
 			})
@@ -1513,6 +1522,7 @@ func TestFreeAccessDiscoveredVisionDoesNotWidenAndResolvesCollisions(t *testing.
 	b := newFreeDiscoveredVisionBuilder()
 	b.add("vendor-a/shared-free", false)
 	b.add("vendor-b/shared-free", true)
+	b.add("vendor-c/shared-free", false) // 3rd vendor must NOT resurrect conflicting bare key
 	b.add("vendor-x/exact-wins-free", false)
 	b.add("exact-wins-free", true)
 	b.add("vendor-y/only-prefixed-free", false)
@@ -1535,14 +1545,14 @@ func TestFreeAccessDiscoveredVisionDoesNotWidenAndResolvesCollisions(t *testing.
 
 	assertLookup("vendor-a exact", config.RouterBackendFreeAccessModelConfig{ModelID: "shared-free", UpstreamID: "vendor-a/shared-free"}, &falseVal)
 	assertLookup("vendor-b exact", config.RouterBackendFreeAccessModelConfig{ModelID: "shared-free", UpstreamID: "vendor-b/shared-free"}, &trueVal)
-	assertLookup("conflicting bare dropped", config.RouterBackendFreeAccessModelConfig{ModelID: "shared-free", UpstreamID: "shared-free"}, nil)
-	assertLookup("unlisted vendor never bleeds", config.RouterBackendFreeAccessModelConfig{ModelID: "shared-free", UpstreamID: "vendor-c/shared-free"}, nil)
+	assertLookup("conflicting bare dropped and stays sticky across 3rd vendor", config.RouterBackendFreeAccessModelConfig{ModelID: "shared-free", UpstreamID: "shared-free"}, nil)
+	assertLookup("unlisted vendor never bleeds", config.RouterBackendFreeAccessModelConfig{ModelID: "shared-free", UpstreamID: "vendor-d/shared-free"}, nil)
 	assertLookup("exact bare wins over prefixed fallback", config.RouterBackendFreeAccessModelConfig{ModelID: "exact-wins-free", UpstreamID: "exact-wins-free"}, &trueVal)
 	assertLookup("prefixed discovered matches bare config", config.RouterBackendFreeAccessModelConfig{ModelID: "only-prefixed-free", UpstreamID: "only-prefixed-free"}, &falseVal)
 	assertLookup("prefixed discovered does not bleed into different vendor upstream", config.RouterBackendFreeAccessModelConfig{ModelID: "only-prefixed-free", UpstreamID: "other/only-prefixed-free"}, nil)
 	assertLookup("bare discovered matches vendor-prefixed upstream", config.RouterBackendFreeAccessModelConfig{ModelID: "alias-free", UpstreamID: "vendor/only-bare-free"}, &falseVal)
 
-	// 6. First-seen wins for duplicate exact keys.
+	// 6. First-seen wins for duplicate exact keys and must NOT poison bare fallback.
 	b2 := newFreeDiscoveredVisionBuilder()
 	b2.add("vendor-a/dup-free", false)
 	b2.add("vendor-a/dup-free", true)
@@ -1550,5 +1560,100 @@ func TestFreeAccessDiscoveredVisionDoesNotWidenAndResolvesCollisions(t *testing.
 	res := m2.lookup(config.RouterBackendFreeAccessModelConfig{ModelID: "dup-free", UpstreamID: "vendor-a/dup-free"})
 	if res == nil || *res {
 		t.Fatalf("first-seen duplicate exact key got %v, want false", res)
+	}
+	resBare := m2.lookup(config.RouterBackendFreeAccessModelConfig{ModelID: "dup-free", UpstreamID: "dup-free"})
+	if resBare == nil || *resBare {
+		t.Fatalf("duplicate exact key poisoned bare lookup: got %v, want false", resBare)
+	}
+}
+
+func TestFreeAccessDiscoveredVisionPartialSourceFailureAndDuplicateResponseIDs(t *testing.T) {
+	var src0Fail sync.Mutex
+	failSrc0 := false
+	src0 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		src0Fail.Lock()
+		shouldFail := failSrc0
+		src0Fail.Unlock()
+		if shouldFail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		// Include a duplicate -free entry without capabilities after the explicit
+		// vision: false entry to confirm per-entry capture preserves explicit false.
+		writeJSON(w, http.StatusOK, map[string]any{
+			"data": []map[string]any{
+				{
+					"id":             freeTestPaidUpstream,
+					"context_length": 131072,
+					"capabilities":   map[string]any{"vision": true},
+				},
+				{
+					"id":             "deepseek/" + freeTestModel,
+					"context_length": 65536,
+					"capabilities":   map[string]any{"vision": false},
+				},
+				{
+					"id":             "deepseek/" + freeTestModel,
+					"context_length": 65536,
+				},
+			},
+		})
+	}))
+	defer src0.Close()
+
+	src1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"data": []map[string]any{}})
+	}))
+	defer src1.Close()
+
+	var srv *Server
+	_, _, _, _ = newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, BaseURL: src0.URL + "/_relay/or", APIKey: "sk-relay", TimeoutSeconds: 10,
+			MaxConcurrency: 16, PerModelConcurrency: 8, BreakerFailureThreshold: 3, BreakerCooldownSeconds: 60,
+			CacheKeySecret: "partial-fail-secret",
+			Discovery: config.RouterBackendDiscoveryConfig{
+				Enabled: true,
+				Sources: []config.RouterBackendDiscoverySourceConfig{
+					{BaseURL: src0.URL + "/_relay/or", APIKey: "sk-0"},
+					{BaseURL: src1.URL + "/_relay/or", APIKey: "sk-1"},
+				},
+			},
+			Models: []config.RouterBackendModelConfig{{
+				ID: freeTestPaidModel, UpstreamID: freeTestPaidUpstream, ContextWindow: 131072, MaxOutputTokens: 4096,
+				Vision: true,
+				Upstreams: []config.RouterBackendUpstreamConfig{
+					{BaseURL: src0.URL + "/_relay/or", APIKey: "sk-0", UpstreamID: freeTestPaidUpstream},
+				},
+			}},
+			FreeAccess: config.RouterBackendFreeAccessConfig{
+				Enabled: true,
+				Models: []config.RouterBackendFreeAccessModelConfig{{
+					ModelID: freeTestModel, PaidModelID: freeTestPaidModel, UpstreamID: freeTestModel,
+					MinTier: config.FreeAccessTierEntryPaid,
+				}},
+			},
+		}
+	}, func(s *Server) { srv = s })
+
+	if _, err := srv.RefreshRouterBackendDiscovery(t.Context()); err != nil {
+		t.Fatalf("initial RefreshRouterBackendDiscovery: %v", err)
+	}
+	freeCfg, ok := srv.routerBackend.matchModel(freeTestModel)
+	if !ok || freeCfg.Vision {
+		t.Fatalf("after initial discovery with duplicate stub entry: ok=%v vision=%v, want ok=true vision=false", ok, freeCfg.Vision)
+	}
+
+	// Fail source 0 on refresh 2 while source 1 succeeds empty; cached source 0
+	// freeDiscoveredVision must survive partial source failure.
+	src0Fail.Lock()
+	failSrc0 = true
+	src0Fail.Unlock()
+	if _, err := srv.RefreshRouterBackendDiscovery(t.Context()); err == nil {
+		t.Fatal("expected partial source error from failing source 0")
+	}
+	freeCfg, ok = srv.routerBackend.matchModel(freeTestModel)
+	if !ok || freeCfg.Vision {
+		t.Fatalf("after partial source failure: ok=%v vision=%v, want ok=true vision=false", ok, freeCfg.Vision)
 	}
 }

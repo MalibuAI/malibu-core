@@ -130,20 +130,20 @@ type routerBackendManager struct {
 	discoveredPresenceSrc   map[string]map[string]discoveredFieldPresence
 	discoveredFreeVisionSrc map[string][]discoveredFreeVisionEntry
 	freeDiscoveredVision    *freeDiscoveredVisionMap
-	lastHiddenDuplicates   string // last logged discovery ids hidden as catalog duplicates (reloadMu)
-	lastHiddenCount        int    // len of that set, for status (reloadMu)
-	lastReloadErr          string
-	client                 *http.Client
-	nonStreamClient        *http.Client
-	nonStreamHeaderTimeout time.Duration
-	dynamicNonStreamHeader time.Duration
-	dynamicNonStreamClient *http.Client
-	billingClient          *http.Client
-	policyFn               func() *RuntimePolicy
-	slots                  *routedSlotPool
-	acctMu                 sync.Mutex
-	acctInFlight           map[string]int
-	cacheSecret            []byte
+	lastHiddenDuplicates    string // last logged discovery ids hidden as catalog duplicates (reloadMu)
+	lastHiddenCount         int    // len of that set, for status (reloadMu)
+	lastReloadErr           string
+	client                  *http.Client
+	nonStreamClient         *http.Client
+	nonStreamHeaderTimeout  time.Duration
+	dynamicNonStreamHeader  time.Duration
+	dynamicNonStreamClient  *http.Client
+	billingClient           *http.Client
+	policyFn                func() *RuntimePolicy
+	slots                   *routedSlotPool
+	acctMu                  sync.Mutex
+	acctInFlight            map[string]int
+	cacheSecret             []byte
 
 	headerClientsMu sync.Mutex
 	headerClients   map[routedClientCacheKey]*http.Client
@@ -383,24 +383,24 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 	// on non-streaming requests so there is no timer race.
 	nonStreamHeaderTimeout += 30 * time.Second
 	mgr := &routerBackendManager{
-		cfg:                    cfg,
-		baseModels:             append([]config.RouterBackendModelConfig(nil), cfg.Models...),
+		cfg:                     cfg,
+		baseModels:              append([]config.RouterBackendModelConfig(nil), cfg.Models...),
 		discoveredModels:        nil,
 		discoveredBySource:      make(map[string][]config.RouterBackendModelConfig),
 		discoveredPresence:      make(map[string]discoveredFieldPresence),
 		discoveredPresenceSrc:   make(map[string]map[string]discoveredFieldPresence),
 		discoveredFreeVisionSrc: make(map[string][]discoveredFreeVisionEntry),
-		client:                 &http.Client{Transport: routedTransport(timeout), CheckRedirect: noRedirect},
-		nonStreamClient:        &http.Client{Transport: routedTransport(nonStreamHeaderTimeout), CheckRedirect: noRedirect},
-		nonStreamHeaderTimeout: nonStreamHeaderTimeout,
-		billingClient:          &http.Client{Timeout: routedBillingTimeout, CheckRedirect: noRedirect},
-		slots:                  newRoutedSlotPool(globalCap, time.Duration(cfg.SlotQueueMaxWaitMs)*time.Millisecond, cfg.SlotQueueMaxDepth),
-		acctInFlight:           make(map[string]int),
-		cacheSecret:            []byte(secret),
-		headerClients:          make(map[routedClientCacheKey]*http.Client),
-		requestGzipSlots:       make(chan struct{}, routedGzipConcurrency()),
-		breakers:               make(map[string]*routerBreakerState),
-		adaptive:               make(map[string]*routedModelAdaptiveState),
+		client:                  &http.Client{Transport: routedTransport(timeout), CheckRedirect: noRedirect},
+		nonStreamClient:         &http.Client{Transport: routedTransport(nonStreamHeaderTimeout), CheckRedirect: noRedirect},
+		nonStreamHeaderTimeout:  nonStreamHeaderTimeout,
+		billingClient:           &http.Client{Timeout: routedBillingTimeout, CheckRedirect: noRedirect},
+		slots:                   newRoutedSlotPool(globalCap, time.Duration(cfg.SlotQueueMaxWaitMs)*time.Millisecond, cfg.SlotQueueMaxDepth),
+		acctInFlight:            make(map[string]int),
+		cacheSecret:             []byte(secret),
+		headerClients:           make(map[routedClientCacheKey]*http.Client),
+		requestGzipSlots:        make(chan struct{}, routedGzipConcurrency()),
+		breakers:                make(map[string]*routerBreakerState),
+		adaptive:                make(map[string]*routedModelAdaptiveState),
 	}
 	initial := buildRouterBackendState(
 		cfg.Models,

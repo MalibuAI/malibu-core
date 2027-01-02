@@ -457,11 +457,15 @@ func (b *freeDiscoveredVisionBuilder) add(id string, vision bool) {
 	if exactKey == "" {
 		return
 	}
-	if _, exists := b.exact[exactKey]; !exists {
-		if len(b.exact) >= maxDiscoveredModels {
-			return
-		}
+	if _, exists := b.exact[exactKey]; exists {
+		// Duplicate exact key (same vendor/model): first-seen wins on exact and
+		// must never fall through to poison b.bare.
+		return
+	}
+	insertedExact := false
+	if len(b.exact) < maxDiscoveredModels {
 		b.exact[exactKey] = vision
+		insertedExact = true
 	}
 	if slash := strings.LastIndexByte(exactKey, '/'); slash >= 0 && slash+1 < len(exactKey) {
 		bareKey := exactKey[slash+1:]
@@ -469,7 +473,9 @@ func (b *freeDiscoveredVisionBuilder) add(id string, vision bool) {
 			return
 		}
 		if prev, exists := b.bare[bareKey]; !exists {
-			b.bare[bareKey] = vision
+			if insertedExact {
+				b.bare[bareKey] = vision
+			}
 		} else if prev != vision {
 			delete(b.bare, bareKey)
 			b.bareConflict[bareKey] = true

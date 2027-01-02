@@ -296,14 +296,14 @@ func convertDiscoveredModelWithPresence(raw upstreamDiscoveredModel, src config.
 	}, pres
 }
 
-func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *http.Client, src config.RouterBackendDiscoverySourceConfig, discCfg config.RouterBackendDiscoveryConfig) ([]config.RouterBackendModelConfig, map[string]discoveredFieldPresence, error) {
+func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *http.Client, src config.RouterBackendDiscoverySourceConfig, discCfg config.RouterBackendDiscoveryConfig) ([]config.RouterBackendModelConfig, map[string]discoveredFieldPresence, []discoveredFreeVisionEntry, error) {
 	endpoint, err := discoveryModelsURL(src.BaseURL)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	apiKey := strings.TrimSpace(src.APIKey)
@@ -315,25 +315,26 @@ func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *ht
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("discovery endpoint returned HTTP %d", resp.StatusCode)
+		return nil, nil, nil, fmt.Errorf("discovery endpoint returned HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryModelsBodyBytes+1))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if int64(len(body)) > maxDiscoveryModelsBodyBytes {
-		return nil, nil, fmt.Errorf("discovery response exceeds %d bytes", maxDiscoveryModelsBodyBytes)
+		return nil, nil, nil, fmt.Errorf("discovery response exceeds %d bytes", maxDiscoveryModelsBodyBytes)
 	}
 	var parsed upstreamModelsListResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, nil, fmt.Errorf("decode discovery response: %w", err)
+		return nil, nil, nil, fmt.Errorf("decode discovery response: %w", err)
 	}
 	out := make([]config.RouterBackendModelConfig, 0, min(len(parsed.Data), maxDiscoveredModels))
 	presMap := make(map[string]discoveredFieldPresence, min(len(parsed.Data), maxDiscoveredModels))
+	var freeVision []discoveredFreeVisionEntry
 	for _, raw := range parsed.Data {
 		if len(out) >= maxDiscoveredModels {
 			break
@@ -342,10 +343,15 @@ func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *ht
 			continue
 		}
 		m, pres := convertDiscoveredModelWithPresence(raw, src, discCfg)
+		// Capture per-entry explicit vision for -free spellings before presMap
+		// overwrite so duplicate IDs in one response never drop or invert flags.
+		if pres.Vision && strings.HasSuffix(config.StripMalibuModelPrefix(m.ID), "-free") {
+			freeVision = append(freeVision, discoveredFreeVisionEntry{id: m.ID, vision: m.Vision})
+		}
 		out = append(out, m)
 		presMap[strings.ToLower(strings.TrimSpace(m.ID))] = pres
 	}
-	return out, presMap, nil
+	return out, presMap, freeVision, nil
 }
 
 func (s *Server) loadPublicRateCardCacheForDiscovery(ctx context.Context) (*publicRateCardDerivedCache, bool) {
@@ -415,7 +421,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 	succeededSources := 0
 	for i, src := range sources {
 		srcKey := fmt.Sprintf("%d:%s", i, normalizeDiscoveryBaseURL(src.BaseURL))
-		models, presMap, err := s.fetchDiscoveredModelsFromSource(reqCtx, client, src, discCfg)
+		models, presMap, freeVision, err := s.fetchDiscoveredModelsFromSource(reqCtx, client, src, discCfg)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -425,14 +431,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 		}
 		succeededSources++
 		filtered := make([]config.RouterBackendModelConfig, 0, len(models))
-		var freeVision []discoveredFreeVisionEntry
 		for _, m := range models {
-			lowerID := strings.ToLower(strings.TrimSpace(m.ID))
-			if strings.HasSuffix(config.StripMalibuModelPrefix(m.ID), "-free") {
-				if p, ok := presMap[lowerID]; ok && p.Vision {
-					freeVision = append(freeVision, discoveredFreeVisionEntry{id: m.ID, vision: m.Vision})
-				}
-			}
 			if rateCache != nil {
 				if _, _, hasPrice := s.lookupPublicRateCardRowCached(rateCache, m.ID); !hasPrice {
 					continue
@@ -486,14 +485,9 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 			// normalizes onto the paid key; first-seen must never let it
 			// replace (or enrich) the paid entry. The free route is built
 			// from the paid entry instead (free_access.go), with explicit
-			// vision capability narrowed via freeDiscoveredVision.
+			// vision capability narrowed via freeDiscoveredVision (populated
+			// above from discoveredFreeVisionSrc).
 			if mgr.isFreeAccessSpelling(m.ID, norm) {
-				if srcPres != nil {
-					lowerID := strings.ToLower(strings.TrimSpace(m.ID))
-					if p, ok := srcPres[lowerID]; ok && p.Vision {
-						freeVisionBuilder.add(m.ID, m.Vision)
-					}
-				}
 				continue
 			}
 			if len(discoveredByNorm) >= maxDiscoveredModels {

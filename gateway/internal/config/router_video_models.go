@@ -53,7 +53,7 @@ type RouterBackendVideoModelConfig struct {
 	// Default false: the upload is refused.
 	EndReference bool `yaml:"end_reference,omitempty" json:"end_reference,omitempty"`
 	// VideoInput lets a create carry an input video clip for
-	// video-to-video (multipart input_video, MP4, MOV or WebM). The gateway
+	// video-to-video (multipart input_video, MP4 or MOV). The gateway
 	// measures the clip's duration itself and bills
 	// ceil(duration) seconds, which must be one of Seconds; a client
 	// seconds field must match or be omitted. The clip uses its own memory

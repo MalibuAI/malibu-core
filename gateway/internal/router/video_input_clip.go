@@ -82,7 +82,7 @@ func inputClipRefusedCooldownFor(held time.Duration) time.Duration {
 }
 
 // inputClipFormats are the containers a clip may use, as advertised.
-var inputClipFormats = []string{videoprobe.ContainerMP4, videoprobe.ContainerMOV, videoprobe.ContainerWebM}
+var inputClipFormats = []string{videoprobe.ContainerMP4, videoprobe.ContainerMOV}
 
 // inputClipReserve is what one clip reserves while it is read: the largest
 // clip plus one byte, rounded up to whole chunks.
@@ -291,17 +291,30 @@ func probeInputClip(chunks [][]byte) (videoprobe.Info, *imageRequestError) {
 	case err == nil:
 		return info, nil
 	case errors.Is(err, videoprobe.ErrNoDuration):
-		return videoprobe.Info{}, badImageRequest("input_video must state its duration; export it as a regular MP4 or MOV, or a WebM with a duration")
+		return videoprobe.Info{}, badImageRequest("input_video must state its duration; export it as a regular MP4 or MOV")
 	case errors.Is(err, videoprobe.ErrFragmented):
 		return videoprobe.Info{}, badImageRequest("fragmented MP4 is not supported; re-export input_video as a standard MP4")
 	case errors.Is(err, videoprobe.ErrUnsupportedTiming):
-		return videoprobe.Info{}, badImageRequest("input_video uses timing the gateway cannot measure (an edit list, track time scale or laced video); re-export the clip")
+		return videoprobe.Info{}, badImageRequest("input_video has an edit list the gateway cannot measure; re-export the clip without edits")
+	case errors.Is(err, videoprobe.ErrUnsupportedStructure):
+		return videoprobe.Info{}, badImageRequest("input_video has MP4 boxes outside the standard layout (an extra or hidden track, fragment or compressed header); re-export the clip as a standard MP4")
 	case errors.Is(err, videoprobe.ErrDurationMismatch):
 		return videoprobe.Info{}, badImageRequest("input_video's media runs longer than the duration it states; re-export the clip")
 	case errors.Is(err, videoprobe.ErrUnknownContainer):
-		return videoprobe.Info{}, badImageRequest("input_video must be an MP4, MOV or WebM video")
+		if isWebM(chunks) {
+			return videoprobe.Info{}, badImageRequest("input_video must be an MP4 or MOV file; re-export WebM as MP4")
+		}
+		return videoprobe.Info{}, badImageRequest("input_video must be an MP4 or MOV file")
 	}
-	return videoprobe.Info{}, badImageRequest("input_video is not a valid MP4, MOV or WebM file")
+	return videoprobe.Info{}, badImageRequest("input_video is not a valid MP4 or MOV file")
+}
+
+// isWebM reports whether a clip opens with the EBML magic of WebM and
+// Matroska, which the gateway does not accept.
+func isWebM(chunks [][]byte) bool {
+	var head [4]byte
+	n, _ := chunksReaderAt(chunks).ReadAt(head[:], 0)
+	return n == 4 && head == [4]byte{0x1A, 0x45, 0xDF, 0xA3}
 }
 
 // videoInputUnavailable refuses a clip for a model whose relay buyer

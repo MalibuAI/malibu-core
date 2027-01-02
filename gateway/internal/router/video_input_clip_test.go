@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"mime/multipart"
@@ -169,18 +170,24 @@ func TestVideoInputClipSendsURLAndBilledSeconds(t *testing.T) {
 	assertInputClipsEmpty(t, vr, "after the decided close")
 }
 
-// A WebM clip is served as video/webm and billed from its own duration.
-func TestVideoInputClipWebM(t *testing.T) {
-	vr := clipRig(t)
-	clip := testClipWebM(9000)
-	if rec := vr.createWithClip(t, clip); rec.Code != http.StatusOK {
-		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+// A WebM clip, valid or an ffmpeg export, is refused before billing with
+// a message that says what to send instead.
+func TestVideoInputClipWebMRefused(t *testing.T) {
+	real, err := os.ReadFile("../videoprobe/testdata/base.webm")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if vr.admits[0].Units != 9 || vr.up.creates[0]["seconds"] != "9" {
-		t.Fatalf("admit %+v, create %+v", vr.admits[0], vr.up.creates[0])
-	}
-	if got := vr.fetchFrame(vr.up.creates[0]["input_video"]); got.Header().Get("Content-Type") != "video/webm" || !bytes.Equal(got.Body.Bytes(), clip) {
-		t.Fatalf("clip fetch = %d %q", got.Code, got.Header().Get("Content-Type"))
+	for name, clip := range map[string][]byte{"built": testClipWebM(9000), "ffmpeg": real} {
+		vr := clipRig(t)
+		rec := vr.createWithClip(t, clip)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "input_video must be an MP4 or MOV file; re-export WebM as MP4") {
+			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		if len(vr.admits) != 0 || len(vr.up.creates) != 0 {
+			t.Fatalf("%s: admits %d creates %d", name, len(vr.admits), len(vr.up.creates))
+		}
+		assertInputClipsEmpty(t, vr, "after the WebM")
+		vr.passClipCooldown(t, "acct-img", inputClipRefusedCooldown)
 	}
 }
 
@@ -276,12 +283,12 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 	const cool = inputClipRefusedCooldown
 	t.Run("not a video", func(t *testing.T) {
 		vr := clipRig(t)
-		refused(t, vr, vr.createWithClip(t, framePNG(t)), http.StatusBadRequest, "input_video must be an MP4, MOV or WebM video", cool)
+		refused(t, vr, vr.createWithClip(t, framePNG(t)), http.StatusBadRequest, "input_video must be an MP4 or MOV file\"", cool)
 	})
 	t.Run("malformed container", func(t *testing.T) {
 		vr := clipRig(t)
 		clip := testClipMP4(5000, 0)
-		refused(t, vr, vr.createWithClip(t, append(clip, 'x')), http.StatusBadRequest, "input_video is not a valid MP4, MOV or WebM file", cool)
+		refused(t, vr, vr.createWithClip(t, append(clip, 'x')), http.StatusBadRequest, "input_video is not a valid MP4 or MOV file", cool)
 	})
 	t.Run("no duration", func(t *testing.T) {
 		vr := clipRig(t)
@@ -303,7 +310,13 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video uses timing the gateway cannot measure", cool)
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video has an edit list the gateway cannot measure", cool)
+	})
+	t.Run("track outside moov", func(t *testing.T) {
+		vr := clipRig(t)
+		clip := testClipMP4(5000, 0)
+		clip = append(clip, clipBox("trak", clipBox("tkhd", make([]byte, 84)))...)
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video has MP4 boxes outside the standard layout", cool)
 	})
 	t.Run("empty", func(t *testing.T) {
 		vr := clipRig(t)
@@ -686,7 +699,7 @@ func TestModelsAdvertiseVideoInput(t *testing.T) {
 		c.RouterBackend.VideoInputMaxBytes = 20 << 20
 	})
 	raw, _ := json.Marshal(on["video_input_limits"])
-	if on["video_input"] != true || string(raw) != `{"formats":["mp4","mov","webm"],"max_bytes":20971520,"max_seconds":15,"min_seconds":2}` {
+	if on["video_input"] != true || string(raw) != `{"formats":["mp4","mov"],"max_bytes":20971520,"max_seconds":15,"min_seconds":2}` {
 		t.Fatalf("enabled: video_input = %v, limits = %s", on["video_input"], raw)
 	}
 	off := caps(func(c *config.Config) { c.Public.BaseURL = inputRefTestBase })
@@ -1259,7 +1272,7 @@ func TestInputClipBudgets(t *testing.T) {
 // Real ffmpeg clips are billed by their true length: a stream-copy trim
 // by its edit (2.4 s, billed 3), not by the pre-roll samples it keeps.
 func TestVideoInputClipFFmpegFiles(t *testing.T) {
-	for name, want := range map[string]int64{"base.mp4": 2, "trim.mp4": 3, "base.webm": 2} {
+	for name, want := range map[string]int64{"base.mp4": 2, "fast.mp4": 2, "trim.mp4": 3} {
 		clip, err := os.ReadFile("../videoprobe/testdata/" + name)
 		if err != nil {
 			t.Fatal(err)
@@ -1315,14 +1328,19 @@ func TestVideoInputClipCooldownOnlyForBuyerRefusals(t *testing.T) {
 		}
 		vr.passClipCooldown(t, "acct-img", inputClipRefusedCooldown)
 	})
-	t.Run("upstream 502", func(t *testing.T) {
-		vr := clipRig(t)
-		vr.up.createCode = http.StatusBadGateway
-		if rec := vr.createWithClip(t, testClipMP4(5000, 0)); rec.Code == http.StatusOK {
-			t.Fatal("create succeeded")
-		}
-		vr.assertNoClipCooldown(t, "acct-img")
-	})
+	// A busy (429) or timed-out (408) upstream is not the buyer's doing.
+	for _, code := range []int{http.StatusBadGateway, http.StatusTooManyRequests, http.StatusRequestTimeout} {
+		t.Run(fmt.Sprintf("upstream %d", code), func(t *testing.T) {
+			vr := clipRig(t)
+			vr.up.createCode = code
+			rec := vr.createWithClip(t, testClipMP4(5000, 0))
+			if rec.Code == http.StatusOK || (code == http.StatusTooManyRequests && rec.Code != http.StatusTooManyRequests) {
+				t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+			}
+			assertInputClipsEmpty(t, vr, "after the failed upstream create")
+			vr.assertNoClipCooldown(t, "acct-img")
+		})
+	}
 	t.Run("billing unavailable", func(t *testing.T) {
 		vr := clipRig(t)
 		vr.admitFn = func(mediaBillingAdmitRequest, int) (int, any) {
@@ -1334,4 +1352,70 @@ func TestVideoInputClipCooldownOnlyForBuyerRefusals(t *testing.T) {
 		assertInputClipsEmpty(t, vr, "after billing unavailable")
 		vr.assertNoClipCooldown(t, "acct-img")
 	})
+}
+
+// The limits beforeFrame checks are checked again once the clip is read:
+// a limit the buyer's own jobs or refusals reached while the clip
+// uploaded refuses it and cools the account down; the store-wide limit,
+// reached by other accounts, does not.
+func TestVideoInputClipLimitReachedDuringUpload(t *testing.T) {
+	queued := func(t *testing.T, vr *videoRig, account string, n int) {
+		t.Helper()
+		now := vr.now()
+		for i := 0; i < n; i++ {
+			id := fmt.Sprintf("%s%02d", account, i)
+			job := storage.VideoJob{JobID: "video_" + fmt.Sprintf("%032x", []byte(id))[:32], AccountID: account, RequestID: "vid_" + id, HoldID: "mh_" + id,
+				Model: "test/video-model", Size: "720x1280", Seconds: 5, Status: storage.VideoStatusQueued, CreatedAt: now,
+				DeadlineAt: now.Add(time.Hour), NextPollAt: now.Add(time.Hour), UpdatedAt: now}
+			if ok, err := vr.store.InsertVideoJob(context.Background(), job, 100, 100); err != nil || !ok {
+				t.Fatalf("insert: %v %v", ok, err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*config.Config)
+		reach  func(t *testing.T, vr *videoRig)
+		want   string
+		cool   bool
+	}{
+		{"per-account active limit", nil, func(t *testing.T, vr *videoRig) { queued(t, vr, "acct-img", 4) }, "Too many video jobs in progress", true},
+		{"hourly limit", func(c *config.Config) { c.RouterBackend.VideoMaxCreatesPerHour = 2 }, func(t *testing.T, vr *videoRig) { queued(t, vr, "acct-img", 2) }, "Too many video jobs created or cancelled in the last hour", true},
+		{"refusal budget spent", nil, func(t *testing.T, vr *videoRig) {
+			for i := 0; i < mediaRefusedAdmitsPerMinute; i++ {
+				vr.srv.countMediaRefusal("acct-img")
+			}
+		}, "Too many refused or cancelled video requests", true},
+		{"store-wide limit", func(c *config.Config) { c.RouterBackend.VideoMaxActive = 3 }, func(t *testing.T, vr *videoRig) { queued(t, vr, "acct-other", 3) }, "Too many video jobs in progress", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mutate []func(*config.Config)
+			if tc.mutate != nil {
+				mutate = append(mutate, tc.mutate)
+			}
+			vr := clipRig(t, mutate...)
+			clip := testClipMP4(5000, 0)
+			pw, head, done := vr.pipeCreate(t, -1)
+			go func() { _, _ = pw.Write(append([]byte(head), clip[:64]...)) }()
+			waitClips(t, vr, 1) // beforeFrame passed and the clip is reserved
+			tc.reach(t, vr)
+			go func() {
+				_, _ = pw.Write(append(clip[64:], "\r\n--"+mwBoundary(head)+"--\r\n"...))
+				_ = pw.Close()
+			}()
+			rec := <-done
+			if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), tc.want) {
+				t.Fatalf("got %d %s; want 429 %q", rec.Code, rec.Body.String(), tc.want)
+			}
+			if len(vr.admits) != 0 || len(vr.up.creates) != 0 {
+				t.Fatalf("admits %d creates %d", len(vr.admits), len(vr.up.creates))
+			}
+			assertInputClipsEmpty(t, vr, "after the refusal")
+			if tc.cool {
+				vr.passClipCooldown(t, "acct-img", inputClipRefusedCooldown)
+			} else {
+				vr.assertNoClipCooldown(t, "acct-img")
+			}
+		})
+	}
 }

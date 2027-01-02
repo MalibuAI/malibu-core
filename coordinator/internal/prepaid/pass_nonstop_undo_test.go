@@ -186,3 +186,57 @@ func TestCancelPassWaitsForAnUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A renewal is charged about an hour after its period began. A cancel within
+// that hour stays in the ledger when the payment is booked, so that a later undo
+// of a non-renewal knows about it. A cancel of an earlier period does not.
+func TestCancelBeforeTheRenewalIsBookedStays(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name         string
+		cancelBefore bool // in the old period, and taken back at Stripe
+		want         bool
+	}{
+		{"after the period began", false, true},
+		{"in the period before", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, store, fake, now := newUnlimitedTestService(t)
+			cfg := enablePassForTest(store)
+			start, renewal := *now, now.AddDate(0, 1, 0)
+			book := func(invoice string, from, at time.Time) {
+				t.Helper()
+				if granted, _, err := store.CheckAndMintPassInvoice(ctx, billing.PassInvoiceInput{
+					InvoiceID: invoice, SubscriptionID: "sub_c", AccountID: "acct_c", CustomerID: "cus_c", Tier: billing.PassTierStandard,
+					PaymentIntentID: "pi_" + invoice, AmountCents: cfg.Tiers.Pass.PriceCents, PeriodStartMs: from.UnixMilli(), PeriodEndMs: from.AddDate(0, 1, 0).UnixMilli(),
+					Card: billing.PassCardTelemetry{Fingerprint: "fp_c"},
+				}, at); err != nil || !granted {
+					t.Fatalf("%s: %v %v", invoice, granted, err)
+				}
+			}
+			book("in_1", start, start)
+			from := renewal
+			if tc.cancelBefore {
+				from = start
+			}
+			fake.addSub("sub_c", "acct_c", "", "active", 1, from, from.AddDate(0, 1, 0))
+			fake.mu.Lock()
+			fake.subs["sub_c"]["metadata"] = map[string]any{"account_id": "acct_c", "malibu_product": "pass", "pass_tier": "pass"}
+			fake.mu.Unlock()
+			*now = from.Add(10 * time.Minute)
+			// Stripe reports the new period before it charges it.
+			if _, err := store.SetPassSubscriptionStatus(ctx, "sub_c", "active", false, from.UnixMilli(), from.AddDate(0, 1, 0).UnixMilli(), 0, *now); err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.CancelPass(ctx, "acct_c"); err != nil {
+				t.Fatal(err)
+			}
+			*now = renewal.Add(time.Hour)
+			book("in_2", renewal, *now)
+			sub, found, err := store.GetPassSubscriptionByID(ctx, "sub_c")
+			if err != nil || !found || sub.Status != "active" || sub.CurrentPeriodStartMs != renewal.UnixMilli() || sub.CancelAtPeriodEnd != tc.want {
+				t.Fatalf("subscription %+v %v %v, want cancelled %v", sub, found, err, tc.want)
+			}
+		})
+	}
+}

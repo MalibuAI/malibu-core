@@ -1465,13 +1465,17 @@ func (s *Store) CheckAndMintPassInvoice(ctx context.Context, in PassInvoiceInput
 			if firstStart <= 0 {
 				firstStart = in.PeriodStartMs
 			}
+			// Stripe charges a renewal about an hour after the period begins. A
+			// cancel that the ledger already has for that period stays; one of an
+			// earlier period was taken back, or Stripe would not have renewed.
 			if _, err := conn.ExecContext(ctx, `
 UPDATE pass_subscriptions
    SET tier = ?, stripe_customer_id = ?, status = 'active',
-       cancel_at_period_end = 0, canceled_at_ms = 0,
+       cancel_at_period_end = CASE WHEN current_period_start_ms >= ? THEN cancel_at_period_end ELSE 0 END,
+       canceled_at_ms = CASE WHEN current_period_start_ms >= ? THEN canceled_at_ms ELSE 0 END,
        current_period_start_ms = ?, current_period_end_ms = ?,
        first_period_start_ms = ?, updated_at_utc = ?
- WHERE id = ?`, normTier, in.CustomerID, in.PeriodStartMs, in.PeriodEndMs, firstStart, stamp, existingID); err != nil {
+ WHERE id = ?`, normTier, in.CustomerID, in.PeriodStartMs, in.PeriodStartMs, in.PeriodStartMs, in.PeriodEndMs, firstStart, stamp, existingID); err != nil {
 				return fmt.Errorf("pass: update subscription: %w", err)
 			}
 		} else {

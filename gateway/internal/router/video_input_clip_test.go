@@ -337,7 +337,12 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 	t.Run("audio track", func(t *testing.T) {
 		vr := clipRig(t)
 		clip := testClipMP4Track(2000, 2000, 0, "soun", clipBox("mp4a", make([]byte, 28)))
-		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video must not contain an audio track; remove the audio (e.g. ffmpeg -i in.mp4 -an -c:v copy out.mp4) and upload again", cool)
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video must not contain an audio track; remove the audio (e.g. ffmpeg -i in.mp4 -an -c:v copy out.mp4, or out.mov for ProRes) and upload again", cool)
+	})
+	t.Run("timecode only", func(t *testing.T) {
+		vr := clipRig(t)
+		clip := testClipMP4Track(2000, 2000, 0, "tmcd", clipBox("tmcd", make([]byte, 26)))
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video has no video track; upload an MP4 or MOV with a video track", cool)
 	})
 	t.Run("subtitle track", func(t *testing.T) {
 		vr := clipRig(t)

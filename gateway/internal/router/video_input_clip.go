@@ -303,7 +303,9 @@ func probeInputClip(chunks [][]byte) (videoprobe.Info, *imageRequestError) {
 	case errors.Is(err, videoprobe.ErrPreRoll):
 		return videoprobe.Info{}, badImageRequest("input_video hides more than 10 s of media before its edit; trim it by re-encoding, or use a clip with less hidden lead-in")
 	case errors.Is(err, videoprobe.ErrAudioTrack):
-		return videoprobe.Info{}, badImageRequest("input_video must not contain an audio track; remove the audio (e.g. ffmpeg -i in.mp4 -an -c:v copy out.mp4) and upload again")
+		return videoprobe.Info{}, badImageRequest("input_video must not contain an audio track; remove the audio (e.g. ffmpeg -i in.mp4 -an -c:v copy out.mp4, or out.mov for ProRes) and upload again")
+	case errors.Is(err, videoprobe.ErrNoVideoTrack):
+		return videoprobe.Info{}, badImageRequest("input_video has no video track; upload an MP4 or MOV with a video track")
 	case errors.Is(err, videoprobe.ErrNonVideoTrack):
 		return videoprobe.Info{}, badImageRequest("input_video must contain only video; remove subtitle, text and data tracks (e.g. ffmpeg -i in.mp4 -map 0:v -c copy out.mp4) and upload again")
 	case errors.Is(err, videoprobe.ErrUnsupportedCodec):

@@ -1169,14 +1169,14 @@ func videoCreateClient(hasClip bool) *http.Client {
 	return &http.Client{Transport: videoClipUpstreamTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-// createUpstreamVideo sends the rebuilt create; only the upstream id and
-// status are kept from the answer.
 // upstreamRefusedClip is whether a failed upstream create was the
 // upstream refusing the buyer's clip or request (400), which cools the
 // account down for clips. Its other answers (429 busy, 502, 503) are
 // not the buyer's doing.
 func upstreamRefusedClip(status int) bool { return status == http.StatusBadRequest }
 
+// createUpstreamVideo sends the rebuilt create; only the upstream id and
+// status are kept from the answer.
 func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, baseURL string) (upstreamVideo, *imageRequestError) {
 	apiKey, ok := s.videoUpstreamKey(baseURL)
 	if !ok {

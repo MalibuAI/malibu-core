@@ -486,20 +486,16 @@ func TestPassNonRenewalUndoAtDeepPace(t *testing.T) {
 	f.store.SetPassPlanConfig(f.cfg)
 	f.secondRun(f.at(2, 2))
 	f.setPace(PassAbusePaceDeep, f.at(7, 1))
-	undo := func() PassNonRenewalUndo {
-		t.Helper()
-		u, err := f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, f.at(30, 0), "ok", f.at(7, 2))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return u
+	now := f.at(7, 2)
+	if u, err := f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, f.at(30, 0), "ok", now); !errors.Is(err, ErrPassDeepPace) || u.Changed {
+		t.Fatalf("undo %+v %v", u, err)
 	}
-	if u := undo(); !u.Changed || !u.Deep || u.TurnRenewalOn || f.pace() != PassAbusePaceDeep {
-		t.Fatalf("undo %+v", u)
+	if stops, err := f.store.UnfinishedPlanStops(ctx, 10, now); err != nil || len(stops) != 1 || f.cases()[0].UndoneAtUTC != "" {
+		t.Fatalf("the stop must stay: %+v %v", stops, err)
 	}
 	f.setPace(PassAbusePaceNone, f.at(7, 3))
-	if u := undo(); u.Changed || u.Deep || !u.TurnRenewalOn {
-		t.Fatalf("after the pace was cleared: %+v", u)
+	if u, err := f.store.UndoPassNonstopNonRenewal(ctx, nonstopAcct, f.at(30, 0), "ok", f.at(7, 4)); err != nil || !u.Changed || !u.TurnRenewalOn {
+		t.Fatalf("after the pace was cleared: %+v %v", u, err)
 	}
 }
 

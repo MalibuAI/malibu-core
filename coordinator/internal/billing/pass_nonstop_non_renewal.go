@@ -273,9 +273,11 @@ type PassNonRenewalUndo struct {
 	SubscriptionID string
 	TurnRenewalOn  bool
 	Ended          bool // the Pass is over: the customer can only buy a new one
-	Deep           bool // the pace is deep, so renewal stays off until it is cleared
 	Changed        bool
 }
+
+// ErrPassDeepPace: nothing is undone while the deep pace keeps renewal off.
+var ErrPassDeepPace = errors.New("billing: pass is at the deep pace")
 
 // UndoPassNonstopNonRenewal lifts the newest non-renewal of the account by the
 // nonstop rule: the Pass can be bought again, a live Pass returns to its normal
@@ -335,10 +337,12 @@ INSERT INTO pass_nonstop_exemptions (account_id, until_ms, note, created_at_ms) 
 			return nil
 		}
 		pace := strings.ToLower(strings.TrimSpace(sub.AbusePaceTier))
-		// A deep pace ends the renewal by its own rule.
-		ap := s.PassPlanConfig().AbusePacing
-		out.Deep = wasOn && restoredMs == 0 && pace == PassAbusePaceDeep && ap.Enabled && ap.AutoNonRenewOnDeep
-		out.TurnRenewalOn = wasOn && restoredMs == 0 && !out.Deep
+		out.TurnRenewalOn = wasOn && restoredMs == 0
+		// A deep pace ends the renewal by its own rule. That rule wrote no lock
+		// while this one had its own, so the lock stays: all is rolled back.
+		if ap := s.PassPlanConfig().AbusePacing; out.TurnRenewalOn && pace == PassAbusePaceDeep && ap.Enabled && ap.AutoNonRenewOnDeep {
+			return ErrPassDeepPace
+		}
 		owner, _, err := passPaceOwnerQ(ctx, conn, sub)
 		if err != nil || !out.Changed || owner != passPaceSourceNonstop || pace != PassAbusePaceSoft {
 			return err // somebody else slowed it, or it is at its normal pace

@@ -347,9 +347,6 @@ var _ passUndoStore = (*billing.Store)(nil)
 // ErrPassNotResumable: the undo is saved, but this Pass cannot renew again.
 var ErrPassNotResumable = errors.New("prepaid: pass renewal cannot be turned back on")
 
-// ErrPassDeepPace: the undo is saved, but renewal stays off at the deep pace.
-var ErrPassDeepPace = errors.New("prepaid: pass is at the deep pace")
-
 // lockPassStop keeps changes of the account's Pass renewal apart in this process.
 func (s *Service) lockPassStop(accountID string) (unlock func()) {
 	v, _ := s.passStopLocks.LoadOrStore(strings.TrimSpace(accountID), &sync.Mutex{})
@@ -372,8 +369,6 @@ func (s *Service) UndoPassNonstopNonRenewal(ctx context.Context, accountID strin
 	undo, err := us.UndoPassNonstopNonRenewal(ctx, accountID, exemptUntil, note, s.now().UTC())
 	if err == nil && undo.Ended {
 		err = ErrPassNotResumable
-	} else if err == nil && undo.Deep {
-		err = ErrPassDeepPace
 	}
 	if err != nil || !undo.TurnRenewalOn {
 		return undo.Changed, err

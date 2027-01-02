@@ -164,10 +164,11 @@ func (h *PassAdminHandler) serveNonstopUndo(w http.ResponseWriter, r *http.Reque
 	case errors.Is(err, billing.ErrPlanNotRenewed), errors.Is(err, billing.ErrSubscriptionsUnavailable):
 		writeError(w, http.StatusConflict, "invalid_request_error", "pass_refused", "Another refusal covers the Pass of this account, by staff or by a match. Lift that one first")
 		return
+	case errors.Is(err, billing.ErrPassDeepPace):
+		writeError(w, http.StatusConflict, "invalid_request_error", "pass_deep_pace", "This Pass is at the deep pace, which stops its renewal too. Nothing was changed. Clear the pace first")
+		return
 	case errors.Is(err, prepaid.ErrPassNotResumable):
 		renewal = "The undo is saved, but this Pass will not renew: it has ended, or the account cannot be charged. The customer has to buy a new one"
-	case errors.Is(err, prepaid.ErrPassDeepPace):
-		renewal = "The undo is saved, but this Pass is at the deep pace, which keeps it slow and its renewal off. Clear the pace, then undo once more"
 	case errors.Is(err, prepaid.ErrStripeUpstream), errors.Is(err, prepaid.ErrPassCardUnavailable):
 		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "The undo is saved, but renewal is not turned back on in Stripe yet. Send the same request again, which is safe")
 		return

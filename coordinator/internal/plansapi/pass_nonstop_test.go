@@ -176,6 +176,7 @@ func TestPassNonstopNonRenewalRoutes(t *testing.T) {
 		{nil, http.MethodGet, AdminPassNonstopUndoPath, "op-tok", "", http.StatusMethodNotAllowed},
 		{nil, http.MethodPost, AdminPassNonstopUndoPath, "op-tok", `{"account_id":"acct_ns","note":"x"}`, http.StatusBadRequest},
 		{prepaid.ErrStripeUpstream, http.MethodPost, AdminPassNonstopUndoPath, "op-tok", undo, http.StatusBadGateway},
+		{billing.ErrPassDeepPace, http.MethodPost, AdminPassNonstopUndoPath, "op-tok", undo, http.StatusConflict},
 		{billing.ErrPlanNotRenewed, http.MethodPost, AdminPassNonstopUndoPath, "op-tok", undo, http.StatusConflict},
 		{billing.ErrAllSubscriptionsRefused, http.MethodPost, AdminPassNonstopUndoPath, "op-tok", undo, http.StatusConflict},
 	} {

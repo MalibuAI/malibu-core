@@ -21,10 +21,11 @@ import (
 // until it is listed.
 
 var planSmallTables = map[string]string{
-	"subscription_ban_signals":  "cards and sign-in hashes of active bans only",
-	"plan_lock_signals":         "cards and sign-in hashes of active non-renewals only",
-	"ledger_settlement_windows": "one row per settlement cadence window (weekly)",
-	"allowance_process_leases":  "one row per coordinator process epoch",
+	"subscription_ban_signals":             "cards and sign-in hashes of active bans only",
+	"plan_lock_signals":                    "cards and sign-in hashes of active non-renewals only",
+	"ledger_settlement_windows":            "one row per settlement cadence window (weekly)",
+	"allowance_process_leases":             "one row per coordinator process epoch",
+	"ledger_settlement_quarantine_recheck": "credits below the settlement quarantine watermark written since the last settlement run; each run empties it",
 }
 
 var planBoundedIndexes = map[string]string{
@@ -281,6 +282,13 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 		{name: "settlement quarantine watermark blocker", class: "periodic", sql: settlementQuarantineBlockerSQL,
 			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid>?)"}},
 		{name: "settlement quarantine max credit", class: "periodic", sql: settlementQuarantineMaxCreditSQL},
+		{name: "settlement quarantine blocker ts", class: "periodic", sql: settlementQuarantineBlockerTSSQL,
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "settlement quarantine recheck conflicting", class: "periodic", sql: settlementQuarantineRecheckConflictingSQL,
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "settlement quarantine recheck split", class: "periodic", src: "code", sql: settlementQuarantineRecheckSplitSQL,
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "settlement quarantine recheck clear", class: "periodic", sql: settlementQuarantineRecheckClearSQL},
 		{name: "settlement quarantine watermark write", class: "periodic", sql: settlementQuarantineWatermarkWriteSQL},
 		{name: "settlement missed window probe", class: "periodic", src: "settlement.go",
 			sql: `SELECT (SELECT MIN(ts_utc) FROM ledger_request_credits WHERE ts_utc < ?), (SELECT MIN(window_end_utc) FROM ledger_settlement_windows WHERE cadence_days = ?)`},
@@ -779,10 +787,6 @@ func openPlanInventoryDBs(t *testing.T) map[string]*sql.DB {
 	}
 	// The payout pipeline tables the ledger rollup's abandoned rule reads.
 	createAbandonedRuleTables(t, store.db)
-	// The settlement run creates its quarantine watermark table (#355 P1.5 follow-up).
-	if _, err := store.db.Exec(settlementQuarantineWatermarkTableSQL); err != nil {
-		t.Fatal(err)
-	}
 	return map[string]*sql.DB{"": store.db, "journal": journalDB}
 }
 
@@ -884,7 +888,6 @@ var planCoordinatorDynamicWriteAllow = map[string]string{
 	"seller_freeze.go: `UPDATE seller_accounts SET trust_level=CASE WHEN track='ope #9be71d43":                 "keyed by the seller account primary key",
 	"seller_ledger.go: `UPDATE seller_worker_controls SET ` + set + `,actor=?,reaso #ebc6ebd8":                 "keyed by treasury, the primary key; set clause from fixed columns",
 	"settlement.go: UPDATE ledger_request_credits SET settled = 1, settlement_id #3f3b80a6":                    "joins the TEMP eligible set of the running settlement, keyed by provider and id",
-	"settlement.go: DELETE FROM settlement_eligible_request_credits WHERE id = ? #c7872839":                    "TEMP eligible set of the running settlement, by id (its primary key)",
 	"settlement_output.go: ` UPDATE ledger_request_credits SET quarantined = 1, quarant #86822c94":             "settlement output quarantine keyed by request ids",
 	"store.go: DELETE FROM request_idempotency_keys WHERE rowid IN ( #44b8ca5e":                                "request_log retention: rowid batches built by the caller",
 	"store.go: DELETE FROM request_log WHERE rowid IN ( #58f9049a":                                             "request_log retention: rowid batches built by the caller",

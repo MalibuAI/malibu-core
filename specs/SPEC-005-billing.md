@@ -1,7 +1,9 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.132 (2027-01-02, a Pass cancelled before its renewal is charged stays cancelled)
+**Version:** 0.6.133 (2027-01-03, settlement quarantine watermark)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.133 (2027-01-02, Related: MalibuAI/malibu-core#355):** §7 settlement run: the `conflicting_settlement_id` and `operator_split_mismatch` quarantine sweeps check only credits above a persisted checked-through credit id (`ledger_settlement_quarantine_watermark`), not every unsettled credit before the window end. The id moves to just below the first credit above it that the run could not check (`ts_utc` at or after the window end, reachable by a later window), or to the largest id, and never moves back. Triggers queue every unsettled, unquarantined credit at or below it whose credits, settled state, settlement link or operator rows change afterwards (`ledger_settlement_quarantine_recheck`); each run applies both checks to the queued credits, whatever their `ts_utc`, before the eligible set is built, then empties the queue. Which credits are quarantined is unchanged except that a queued credit stamped after the window end is quarantined one run earlier. The run logs the watermark, its lag behind the largest credit id and any credit holding it back, and warns when that credit is stamped in the future. No balance, price, payable sum or payout amount changes.
 
 **Change log v0.6.132 (2027-01-02):** §2.1l item 14: booking the payment of a Pass renewal keeps a cancel that the ledger already has for the same period. Stripe charges about an hour after the period begins, and the booking used to show such a Pass as renewing. Stripe itself kept the cancel. No balance or price changes.
 

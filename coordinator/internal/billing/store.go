@@ -788,6 +788,9 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	if err := s.ensureSettlementEvidenceRetentionTables(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureSettlementQuarantineTables(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureLedgerRollupTables(ctx); err != nil {
 		return err
 	}

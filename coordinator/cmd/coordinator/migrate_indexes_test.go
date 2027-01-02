@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -427,6 +428,9 @@ func TestMigrateIndexesLedgerIndexesSkipsLegacyLedger(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if rc := runMigrateIndexesIO([]string{"--config", configPath, "--ledger-indexes"}, &stdout, &stderr); rc != 0 {
 		t.Fatalf("--ledger-indexes on a legacy ledger rc=%d stderr=%s", rc, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "skipped ledger_credits_settlement_request") {
+		t.Fatalf("--ledger-indexes did not report the skipped legacy key: stderr=%s", stderr.String())
 	}
 	stdout.Reset()
 	stderr.Reset()

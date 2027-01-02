@@ -29,12 +29,13 @@ var ErrSettlementCatchUpIncomplete = errors.New("settlement catch-up has more un
 // back. A run for an older window therefore leaves later credits above it.
 //
 // A credit's columns can change after it was checked (a verified receipt
-// rewrites its credits and its operator row). So the operator split check
-// also runs on every credit the run is about to settle
-// (quarantineEligibleSplitMismatchesTx): no credit settles with a split that
-// does not add up, whatever the watermark says. A credit in the
-// conflicting_settlement_id state has a settlement_id, so it is never
-// eligible; no code path creates that state for a credit below the watermark.
+// rewrites its credits and its operator row; a payout void unsettles it).
+// Triggers (ensureSettlementQuarantineTables) queue every unsettled,
+// unquarantined credit at or below the watermark whose credits, settled
+// state, settlement link or operator rows change, in
+// ledger_settlement_quarantine_recheck, whatever wrote them. Each run applies
+// both checks to the queued credits and empties the queue, so the cost of a
+// run follows the credits written since the last one, not the ledger.
 const (
 	settlementQuarantineWatermarkReadSQL = `SELECT COALESCE((SELECT checked_through_credit_id FROM ledger_settlement_quarantine_watermark WHERE id = 1), 0)`
 
@@ -91,26 +92,98 @@ ON CONFLICT(id) DO UPDATE SET
     checked_through_credit_id = MAX(checked_through_credit_id, excluded.checked_through_credit_id),
     updated_at_utc = excluded.updated_at_utc`
 
-	// The operator split check over the credits the run is about to settle.
-	// Force-credited quarantined credits keep settling as before.
-	settlementEligibleSplitMismatchSQL = `
-SELECT ledger_request_credits.id
-  FROM settlement_eligible_request_credits eligible
-  JOIN ledger_request_credits ON ledger_request_credits.id = eligible.id
- WHERE ledger_request_credits.quarantined = 0
+	// The recheck queue: both checks over the credits queued since the last
+	// run, keyed by id (the queue is bounded by the credits written since).
+	settlementQuarantineRecheckConflictingSQL = `
+UPDATE ledger_request_credits
+   SET quarantined = 1,
+       quarantine_reason = COALESCE(quarantine_reason, 'conflicting_settlement_id'),
+       updated_at_utc = ?
+ WHERE id IN (SELECT request_credit_id FROM ledger_settlement_quarantine_recheck)
+   AND settled = 0
+   AND settlement_id IS NOT NULL
+   AND +quarantined = 0`
+
+	settlementQuarantineRecheckSplitSQL = `
+UPDATE ledger_request_credits
+   SET quarantined = 1,
+       quarantine_reason = COALESCE(quarantine_reason, 'operator_split_mismatch'),
+       updated_at_utc = ?
+ WHERE id IN (SELECT request_credit_id FROM ledger_settlement_quarantine_recheck)
+   AND settled = 0
+   AND settlement_id IS NULL
+   AND +quarantined = 0
    AND ` + settlementSplitMismatchSQL
+
+	settlementQuarantineRecheckClearSQL = `DELETE FROM ledger_settlement_quarantine_recheck`
+
+	settlementQuarantineBlockerTSSQL = `SELECT ts_utc FROM ledger_request_credits WHERE id = ?`
 )
 
-// settlementQuarantineWatermarkTableSQL creates the watermark's single-row
-// table, inside the settlement's write transaction (a no-op once it exists).
-// It is additive: older binaries never read it, and a missing row means
-// nothing was checked yet (the next run sweeps every credit once).
-const settlementQuarantineWatermarkTableSQL = `
+// settlementQuarantineRecheckWhen is the trigger condition: the credit is at
+// or below the watermark (a credit above it is swept anyway) and can still
+// settle.
+const settlementQuarantineRecheckBelowWatermark = `(SELECT checked_through_credit_id FROM ledger_settlement_quarantine_watermark WHERE id = 1)`
+
+// settlementQuarantineSchemaSQL is the watermark, its recheck queue and the
+// triggers that fill the queue. All additive: an older binary never reads
+// the tables, and its writes only queue credits that the next run of this
+// binary rechecks. Each trigger first compares the credit id with the
+// watermark, so a hot-path insert (a new credit, above it) costs one
+// primary-key read of the single watermark row.
+const settlementQuarantineSchemaSQL = `
 CREATE TABLE IF NOT EXISTS ledger_settlement_quarantine_watermark (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     checked_through_credit_id INTEGER NOT NULL CHECK(checked_through_credit_id >= 0),
     updated_at_utc TEXT NOT NULL
-)`
+);
+CREATE TABLE IF NOT EXISTS ledger_settlement_quarantine_recheck (
+    request_credit_id INTEGER PRIMARY KEY
+);
+CREATE TRIGGER IF NOT EXISTS trg_lrc_settlement_quarantine_recheck
+AFTER UPDATE OF gross_credits, provider_credits, settled, settlement_id, quarantined ON ledger_request_credits
+WHEN NEW.id <= ` + settlementQuarantineRecheckBelowWatermark + `
+ AND NEW.settled = 0 AND NEW.quarantined = 0
+BEGIN
+    INSERT OR IGNORE INTO ledger_settlement_quarantine_recheck (request_credit_id) VALUES (NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_loc_settlement_quarantine_recheck_insert
+AFTER INSERT ON ledger_operator_credits
+WHEN NEW.request_credit_id <= ` + settlementQuarantineRecheckBelowWatermark + `
+ AND EXISTS (SELECT 1 FROM ledger_request_credits c WHERE c.id = NEW.request_credit_id AND c.settled = 0 AND c.quarantined = 0)
+BEGIN
+    INSERT OR IGNORE INTO ledger_settlement_quarantine_recheck (request_credit_id) VALUES (NEW.request_credit_id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_loc_settlement_quarantine_recheck_update
+AFTER UPDATE ON ledger_operator_credits
+WHEN NEW.request_credit_id <= ` + settlementQuarantineRecheckBelowWatermark + `
+ AND EXISTS (SELECT 1 FROM ledger_request_credits c WHERE c.id = NEW.request_credit_id AND c.settled = 0 AND c.quarantined = 0)
+BEGIN
+    INSERT OR IGNORE INTO ledger_settlement_quarantine_recheck (request_credit_id) VALUES (NEW.request_credit_id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_loc_settlement_quarantine_recheck_update_old
+AFTER UPDATE OF request_credit_id ON ledger_operator_credits
+WHEN OLD.request_credit_id <= ` + settlementQuarantineRecheckBelowWatermark + `
+ AND EXISTS (SELECT 1 FROM ledger_request_credits c WHERE c.id = OLD.request_credit_id AND c.settled = 0 AND c.quarantined = 0)
+BEGIN
+    INSERT OR IGNORE INTO ledger_settlement_quarantine_recheck (request_credit_id) VALUES (OLD.request_credit_id);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_loc_settlement_quarantine_recheck_delete
+AFTER DELETE ON ledger_operator_credits
+WHEN OLD.request_credit_id <= ` + settlementQuarantineRecheckBelowWatermark + `
+ AND EXISTS (SELECT 1 FROM ledger_request_credits c WHERE c.id = OLD.request_credit_id AND c.settled = 0 AND c.quarantined = 0)
+BEGIN
+    INSERT OR IGNORE INTO ledger_settlement_quarantine_recheck (request_credit_id) VALUES (OLD.request_credit_id);
+END;`
+
+// ensureSettlementQuarantineTables creates the watermark, its recheck queue
+// and their triggers at startup.
+func (s *Store) ensureSettlementQuarantineTables(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, settlementQuarantineSchemaSQL); err != nil {
+		return fmt.Errorf("settlement quarantine watermark schema: %w", err)
+	}
+	return nil
+}
 
 // settlementLatestWindowEnd is the latest window end sqliteTimeText can
 // write: a credit at or after it is never before any window end.
@@ -121,9 +194,6 @@ var settlementLatestWindowEnd = sqliteTimeText(time.Date(9999, 12, 31, 23, 59, 5
 // settlement's write transaction.
 func runSettlementQuarantineSweepsTx(ctx context.Context, conn *sql.Conn, now string, windowEnd time.Time) error {
 	end := sqliteTimeText(windowEnd)
-	if _, err := conn.ExecContext(ctx, settlementQuarantineWatermarkTableSQL); err != nil {
-		return fmt.Errorf("settlement quarantine watermark table: %w", err)
-	}
 	var checkedThrough int64
 	if err := conn.QueryRowContext(ctx, settlementQuarantineWatermarkReadSQL).Scan(&checkedThrough); err != nil {
 		return fmt.Errorf("settlement quarantine watermark: %w", err)
@@ -144,15 +214,55 @@ func runSettlementQuarantineSweepsTx(ctx context.Context, conn *sql.Conn, now st
 	if n, err := res.RowsAffected(); err == nil {
 		sqliteutil.ObserveSlowStep("settlement_quarantine_operator_split_mismatch", time.Since(began), n)
 	}
+	began = time.Now()
+	res, err = conn.ExecContext(ctx, settlementQuarantineRecheckConflictingSQL, now)
+	if err != nil {
+		return err
+	}
+	rechecked, _ := res.RowsAffected()
+	res, err = conn.ExecContext(ctx, settlementQuarantineRecheckSplitSQL, now)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil {
+		rechecked += n
+	}
+	res, err = conn.ExecContext(ctx, settlementQuarantineRecheckClearSQL)
+	if err != nil {
+		return err
+	}
+	queued, _ := res.RowsAffected()
+	sqliteutil.ObserveSlowStep("settlement_quarantine_recheck_queue", time.Since(began), queued)
 	var blocker sql.NullInt64
 	if err := conn.QueryRowContext(ctx, settlementQuarantineBlockerSQL, checkedThrough, end, settlementLatestWindowEnd).Scan(&blocker); err != nil {
 		return fmt.Errorf("settlement quarantine watermark: %w", err)
 	}
-	next := checkedThrough
+	var maxID int64
+	if err := conn.QueryRowContext(ctx, settlementQuarantineMaxCreditSQL).Scan(&maxID); err != nil {
+		return fmt.Errorf("settlement quarantine watermark: %w", err)
+	}
+	next := maxID
+	var blockerTS string
 	if blocker.Valid {
 		next = blocker.Int64 - 1
-	} else if err := conn.QueryRowContext(ctx, settlementQuarantineMaxCreditSQL).Scan(&next); err != nil {
-		return fmt.Errorf("settlement quarantine watermark: %w", err)
+		if err := conn.QueryRowContext(ctx, settlementQuarantineBlockerTSSQL, blocker.Int64).Scan(&blockerTS); err != nil {
+			return fmt.Errorf("settlement quarantine watermark: %w", err)
+		}
+	}
+	next = max(next, checkedThrough)
+	// A credit stamped in the future (a clock step) holds the watermark back
+	// until a window end passes it, and every run sweeps the credits above
+	// it again: say so.
+	lag := maxID - next
+	attrs := []any{"checked_through_credit_id", next, "max_credit_id", maxID, "lag_credits", lag,
+		"recheck_queued", queued, "recheck_quarantined", rechecked, "window_end_utc", end}
+	if blocker.Valid {
+		attrs = append(attrs, "blocker_credit_id", blocker.Int64, "blocker_ts_utc", blockerTS)
+	}
+	if blocker.Valid && blockerTS > sqliteTimeText(time.Now().Add(24*time.Hour)) {
+		slog.Warn("settlement quarantine watermark held back by a credit stamped in the future", attrs...)
+	} else {
+		slog.Info("settlement quarantine watermark", attrs...)
 	}
 	if next <= checkedThrough {
 		return nil
@@ -160,47 +270,6 @@ func runSettlementQuarantineSweepsTx(ctx context.Context, conn *sql.Conn, now st
 	if _, err := conn.ExecContext(ctx, settlementQuarantineWatermarkWriteSQL, next, now); err != nil {
 		return fmt.Errorf("settlement quarantine watermark: %w", err)
 	}
-	return nil
-}
-
-// quarantineEligibleSplitMismatchesTx quarantines, and drops from the
-// eligible set, every unquarantined credit about to settle whose operator
-// split does not add up.
-func quarantineEligibleSplitMismatchesTx(ctx context.Context, conn *sql.Conn, now string) error {
-	began := time.Now()
-	rows, err := conn.QueryContext(ctx, settlementEligibleSplitMismatchSQL)
-	if err != nil {
-		return err
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	for _, id := range ids {
-		if _, err := conn.ExecContext(ctx, `
-UPDATE ledger_request_credits
-   SET quarantined = 1,
-       quarantine_reason = COALESCE(quarantine_reason, 'operator_split_mismatch'),
-       updated_at_utc = ?
- WHERE id = ?
-   AND quarantined = 0`, now, id); err != nil {
-			return err
-		}
-		if _, err := conn.ExecContext(ctx, `DELETE FROM settlement_eligible_request_credits WHERE id = ?`, id); err != nil {
-			return err
-		}
-	}
-	sqliteutil.ObserveSlowStep("settlement_quarantine_eligible_split_mismatch", time.Since(began), int64(len(ids)))
 	return nil
 }
 
@@ -352,9 +421,6 @@ SELECT lrc.id, lrc.provider_id
 		sqliteTimeText(windowStart),
 		sqliteTimeText(windowEnd),
 	); err != nil {
-		return err
-	}
-	if err := quarantineEligibleSplitMismatchesTx(ctx, conn, now); err != nil {
 		return err
 	}
 	// SPEC-005 §7.10: credits released from a voided row met the minimum once, so

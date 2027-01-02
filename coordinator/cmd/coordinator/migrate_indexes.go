@@ -163,6 +163,18 @@ func runMigrateIndexesIO(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
+	// A legacy table (an index column missing) is skipped, not built: say
+	// which, so a quiet-window run does not end on a bare "ok".
+	skipped, _ := billing.RoutedChargeRollupIndexStates(ctx, store.DB())
+	if *ledgerIndexes {
+		lrc, _ := billing.LedgerCreditIndexStates(ctx, store.DB())
+		skipped = append(skipped, lrc...)
+	}
+	for _, k := range skipped {
+		if k.State == "legacy" {
+			fmt.Fprintf(stderr, "migrate-indexes: skipped %s (%s): columns missing\n", k.Key, k.IndexName)
+		}
+	}
 	fmt.Fprintf(stdout, "migrate-indexes ok (%s)\n", time.Since(started).Round(time.Millisecond))
 	return 0
 }

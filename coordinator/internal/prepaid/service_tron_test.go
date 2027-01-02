@@ -1831,6 +1831,7 @@ func TestTronRPCClient_SpacesRequestsAndWaitsOutARefusal(t *testing.T) {
 		t.Fatalf("3 default-paced requests hit server at %v, want span > 1s", gotStarts)
 	}
 	client.pace.gap = 60 * time.Millisecond
+	client.pace.next = time.Time{}
 	began = time.Now()
 	var wg sync.WaitGroup
 	for range 5 {
@@ -1839,6 +1840,13 @@ func TestTronRPCClient_SpacesRequestsAndWaitsOutARefusal(t *testing.T) {
 	wg.Wait()
 	if took := time.Since(began); took < 240*time.Millisecond {
 		t.Fatalf("5 requests took %v, want at least 240ms", took)
+	}
+	mu.Lock()
+	burstStarts := slices.Clone(starts)
+	starts = nil
+	mu.Unlock()
+	if len(burstStarts) != 5 || burstStarts[4].Sub(burstStarts[0]) < 200*time.Millisecond {
+		t.Fatalf("5 concurrent requests hit server at %v, want span >= 200ms", burstStarts)
 	}
 
 	mu.Lock()
@@ -1949,6 +1957,46 @@ func TestTronDeposits_SpacingKeepsTheTimeForIdleAddresses(t *testing.T) {
 	if !strings.Contains(out.String(), `"refused":0`) || strings.Contains(out.String(), `"refused":1`) {
 		t.Errorf("spacing was logged as a refusal: %s", out.String())
 	}
+}
+
+func TestTronDeposits_IdleFinishesWithActiveCarryoverAndRTT(t *testing.T) {
+	sim := newTronDepositSim(t)
+	// Real limits ten times faster: 1200ms tick (800ms active, 400ms idle) and
+	// 60ms spacing, with a 25ms HTTP delay per call (250ms real RTT) so the old
+	// 200ms idle reserve would fail on the 4th call (3*60ms + 25ms = 205ms).
+	sim.svc.tronTickBudget = tronReconcileTickBudget / 10
+	for _, rpc := range sim.svc.tronRPCs {
+		c := rpc.(*httpTronRPCClient)
+		c.pace.gap = tronRPCRequestGap / 10
+		c.client.Transport = delayRoundTripper{delay: 25 * time.Millisecond, base: http.DefaultTransport}
+	}
+	idleAddr := sim.open("acct_idle")
+	sim.pay(idleAddr, simTxID("a", 1), simFinalBlock, sim.s1, sim.s2)
+	sim.now = sim.now.Add(3 * time.Hour)
+	for i := range 10 {
+		addr := sim.open(fmt.Sprintf("acct_active_%d", i))
+		sim.pay(addr, simTxID("b", i+1), simConfirmingBlock, sim.s1, sim.s2)
+	}
+	sim.tick()
+	if got := sim.paid("acct_idle"); got != 10_000_000 {
+		t.Fatalf("idle PaidCredits = %d, want 10000000 (starved by active carryover + RTT)", got)
+	}
+}
+
+type delayRoundTripper struct {
+	delay time.Duration
+	base  http.RoundTripper
+}
+
+func (d delayRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	timer := time.NewTimer(d.delay)
+	defer timer.Stop()
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-timer.C:
+	}
+	return d.base.RoundTrip(req)
 }
 
 func TestTronDeposits_OneRefusedAddressDoesNotBlockOthers(t *testing.T) {

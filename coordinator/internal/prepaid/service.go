@@ -83,7 +83,7 @@ const (
 	tronVerifyPerTick           = 10
 	tronIdleVerifyReserve       = 3
 	tronVerifyPerAddressPerTick = 4
-	tronReconcileTickBudget     = 8 * time.Second
+	tronReconcileTickBudget     = 12 * time.Second
 	// tronUnresolvedRecheck is how soon an idle address is checked again when
 	// the last check could not decide everything.
 	tronUnresolvedRecheck = time.Minute
@@ -1537,7 +1537,7 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 	activeVerifyLimit := tronVerifyPerTick
 	if len(idleAddrs) > 0 {
 		activeVerifyLimit = max(1, tronVerifyPerTick-tronIdleVerifyReserve)
-		activeCtx, activeCancel = context.WithTimeout(tronCtx, budget*3/4)
+		activeCtx, activeCancel = context.WithTimeout(tronCtx, budget*2/3)
 	}
 	runGroup(activeCtx, activeAddrs, activeVerifyLimit)
 	activeCancel()

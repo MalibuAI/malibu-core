@@ -224,6 +224,20 @@
               "input_reference": { "const": true }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "video_input": { "const": true }
+            },
+            "required": ["video_input"]
+          },
+          "then": {
+            "properties": {
+              "input_reference": { "const": false },
+              "end_reference": { "const": false }
+            }
+          }
         }
       ],
       "properties": {
@@ -292,6 +306,7 @@
           "enum": ["", "form_url", "metadata_content"]
         },
         "end_reference": { "type": "boolean" },
+        "video_input": { "type": "boolean" },
         "buyer_ref": { "type": "boolean" }
       }
     }

@@ -52,6 +52,17 @@ type RouterBackendVideoModelConfig struct {
 	// metadata.content item with role last_frame (metadata_content).
 	// Default false: the upload is refused.
 	EndReference bool `yaml:"end_reference,omitempty" json:"end_reference,omitempty"`
+	// VideoInput lets a create carry an input video clip for
+	// video-to-video (multipart input_video, a video-only MP4 or MOV). The gateway
+	// measures the clip's duration itself and bills
+	// ceil(duration) seconds, which must be one of Seconds; a client
+	// seconds field must match or be omitted. The clip uses its own memory
+	// store (router_backend.video_input_max_bytes and
+	// video_input_max_total_bytes), the start-frame serving route and the
+	// same fail-closed relay guardrails. It cannot be combined with
+	// input_reference or end_reference in one create. Default false: the
+	// upload is refused.
+	VideoInput bool `yaml:"video_input,omitempty" json:"video_input,omitempty"`
 	// AllowedAccounts, when non-empty, restricts discovery and invocation of
 	// this model strictly to the listed account IDs. Empty allows any account.
 	AllowedAccounts []string `yaml:"allowed_accounts,omitempty" json:"allowed_accounts,omitempty"`
@@ -100,6 +111,35 @@ func (rb RouterBackendConfig) VideoInputReferenceTotalBytes() int64 {
 		return DefaultVideoInputReferenceTotalBytes
 	}
 	return rb.VideoInputReferenceMaxTotalBytes
+}
+
+// Input video clip (video_input) memory guardrails. Clips live only in
+// gateway memory, in their own budget so they never starve start frames.
+const (
+	MinVideoInputBytes          = 1 << 20
+	MaxVideoInputBytes          = 50 << 20
+	DefaultVideoInputTotalBytes = 192 << 20
+	MaxVideoInputTotalBytes     = 512 << 20
+	// VideoInputReadChunk is the gateway's read chunk: a clip being read
+	// reserves its cap plus one chunk.
+	VideoInputReadChunk = 256 << 10
+)
+
+// VideoInputClipBytes returns the effective per-clip byte cap.
+func (rb RouterBackendConfig) VideoInputClipBytes() int64 {
+	if rb.VideoInputMaxBytes <= 0 {
+		return MaxVideoInputBytes
+	}
+	return rb.VideoInputMaxBytes
+}
+
+// VideoInputTotalBytes returns the effective memory budget for held input
+// video clips across all accounts.
+func (rb RouterBackendConfig) VideoInputTotalBytes() int64 {
+	if rb.VideoInputMaxTotalBytes <= 0 {
+		return DefaultVideoInputTotalBytes
+	}
+	return rb.VideoInputMaxTotalBytes
 }
 
 // Start-frame pixel bounds: width and height are each capped, read from
@@ -321,6 +361,16 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 	if t := rb.VideoInputReferenceTotalBytes(); t < MaxVideoInputReferenceBytes {
 		return fmt.Errorf("router_backend.video_input_reference_max_total_bytes must be at least %d (one start frame)", MaxVideoInputReferenceBytes)
 	}
+	if b := rb.VideoInputMaxBytes; b != 0 && (b < MinVideoInputBytes || b > MaxVideoInputBytes) {
+		return fmt.Errorf("router_backend.video_input_max_bytes must be 0 or in [%d, %d]", MinVideoInputBytes, MaxVideoInputBytes)
+	}
+	if rb.VideoInputMaxTotalBytes < 0 || rb.VideoInputMaxTotalBytes > MaxVideoInputTotalBytes {
+		return fmt.Errorf("router_backend.video_input_max_total_bytes must be in [0, %d]", MaxVideoInputTotalBytes)
+	}
+	// A clip being read reserves its cap plus one read chunk (256 KiB).
+	if rb.VideoInputTotalBytes() < rb.VideoInputClipBytes()+VideoInputReadChunk {
+		return fmt.Errorf("router_backend.video_input_max_total_bytes must be at least video_input_max_bytes plus %d (one clip being read)", VideoInputReadChunk)
+	}
 	if d := rb.VideoInputReferenceMaxDimension; d != 0 && (d < MinVideoInputReferenceMaxDimension || d > MaxVideoInputReferenceMaxDimension) {
 		return fmt.Errorf("router_backend.video_input_reference_max_dimension must be 0 or in [%d, %d]", MinVideoInputReferenceMaxDimension, MaxVideoInputReferenceMaxDimension)
 	}
@@ -411,6 +461,25 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 				return fmt.Errorf("%s.seconds: %d is listed twice", field, s)
 			}
 			dup[s] = true
+		}
+		if m.VideoInput {
+			// A video-to-video model takes only a clip, and only through
+			// a relay, which measures the clip again before it submits.
+			if m.InputReference || m.EndReference {
+				return fmt.Errorf("%s.video_input cannot be combined with input_reference or end_reference", field)
+			}
+			if !relayBases[base] {
+				return fmt.Errorf("%s.video_input needs the model's base_url listed in router_backend.video_relay_base_urls (or %s)", field, EnvVideoRelayBaseURLs)
+			}
+			// The gateway bills a clip's measured length, so every whole
+			// second between the shortest and longest must be sold.
+			lo, hi := m.Seconds[0], m.Seconds[0]
+			for _, s := range m.Seconds {
+				lo, hi = min(lo, s), max(hi, s)
+			}
+			if hi-lo+1 != len(m.Seconds) {
+				return fmt.Errorf("%s.video_input needs seconds to list every whole second from %d to %d", field, lo, hi)
+			}
 		}
 		if m.TimeoutSeconds < 0 || m.TimeoutSeconds > MaxVideoModelTimeoutSeconds {
 			return fmt.Errorf("%s.timeout_s must be in [0, %d]", field, MaxVideoModelTimeoutSeconds)

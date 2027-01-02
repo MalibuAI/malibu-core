@@ -40,8 +40,6 @@ const (
 	// videoCreateDrainTimeout bounds reading what is left of a parsed
 	// create body after the handler is done with it.
 	videoCreateDrainTimeout = 5 * time.Second
-	// videoUpstreamCreateTimeout bounds the upstream create call.
-	videoUpstreamCreateTimeout = 30 * time.Second
 	// videoCreateGrace is how long a row may lack an upstream id before
 	// it is treated as a create that never answered (it is longer than
 	// the create call, so the creating request has finished by then).
@@ -96,13 +94,22 @@ const (
 )
 
 var (
-	videoUpstreamTransport = cloneTransportWithHeaderTimeout(videoUpstreamCreateTimeout)
-	videoUpstreamIDRE      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	videoJobIDRE           = regexp.MustCompile(`^video_[0-9a-f]{32}$`)
-	videoRangeRE           = regexp.MustCompile(`^bytes=[0-9]*-[0-9]*$`)
-	videoContentRangeRE    = regexp.MustCompile(`^bytes [0-9]+-[0-9]+/([0-9]+|\*)$`)
-	videoContentTypes      = map[string]bool{"video/mp4": true, "image/webp": true, "image/jpeg": true, "image/png": true}
-	videoVariants          = map[string]bool{"": true, "video": true, "thumbnail": true, "spritesheet": true}
+	// videoUpstreamCreateTimeout bounds the upstream create call.
+	videoUpstreamCreateTimeout = 30 * time.Second
+	// videoClipCreateTimeout bounds a create that carries an input clip:
+	// the upstream quotes the real clip (up to 15 s) and then submits it
+	// (up to 30 s), each fetching the clip. It stays under
+	// videoCreateGrace.
+	videoClipCreateTimeout = 75 * time.Second
+
+	videoUpstreamTransport     = cloneTransportWithHeaderTimeout(videoUpstreamCreateTimeout)
+	videoClipUpstreamTransport = cloneTransportWithHeaderTimeout(videoClipCreateTimeout)
+	videoUpstreamIDRE          = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	videoJobIDRE               = regexp.MustCompile(`^video_[0-9a-f]{32}$`)
+	videoRangeRE               = regexp.MustCompile(`^bytes=[0-9]*-[0-9]*$`)
+	videoContentRangeRE        = regexp.MustCompile(`^bytes [0-9]+-[0-9]+/([0-9]+|\*)$`)
+	videoContentTypes          = map[string]bool{"video/mp4": true, "image/webp": true, "image/jpeg": true, "image/png": true}
+	videoVariants              = map[string]bool{"": true, "video": true, "thumbnail": true, "spritesheet": true}
 )
 
 // videoJobStore is the gateway.db surface for video jobs.
@@ -250,6 +257,11 @@ var videoErrorMessages = map[string]string{
 	"end_reference_not_supported": "This model cannot take end_reference with these inputs; some models need input_reference with it. You were not charged",
 	"video_frame_rejected":        "The video service could not use the supplied frame images; try different images. You were not charged",
 	"video_end_frame_unavailable": "End frames are temporarily unavailable for this model; text-to-video still works. You were not charged",
+	// Input video clips (video-to-video).
+	"video_input_unavailable":       "Input videos are temporarily unavailable for this model. You were not charged",
+	"video_input_duration_mismatch": "The video service measured the input video as longer than its billed length; re-export the clip and try again. You were not charged",
+	"video_input_rejected":          "The video service could not use the supplied input video; try a different clip. You were not charged",
+	"video_input_not_offered":       "Editing this input video is not available for this model and size right now. You were not charged",
 }
 
 // videoBuyerStatus is the status a buyer sees. A decided refund shows as
@@ -476,6 +488,13 @@ type videoRequest struct {
 	// successful upstream create.
 	ref    *inputRefHandle
 	endRef *inputRefHandle
+	// clip is the held input video clip, or nil (owned like ref), and
+	// clipDuration its measured duration; seconds is then the billed
+	// ceil(clipDuration).
+	clip         *inputRefHandle
+	clipDuration time.Duration
+	// clipAt is when the clip was reserved.
+	clipAt time.Time
 	// accountID keys the relay buyer reference; empty sends none.
 	accountID string
 }
@@ -546,11 +565,19 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	w.Header().Del("Connection")
 	// Held frames are dropped on every path but a successful upstream
 	// create, which hands them to the job.
-	keepRef := false
+	// clipCool is whether a clip that does not become a job cools the
+	// account down: a refusal of the buyer's request does (key, limits,
+	// a refused admit, an upstream 4xx), a fault on this side does not
+	// (store, journal or billing unavailable, an upstream 5xx).
+	keepRef, clipCool := false, true
 	defer func() {
 		if !keepRef {
 			s.inputRefs.release(req.ref)
 			s.inputRefs.release(req.endRef)
+			s.inputClips.release(req.clip)
+			if req.clip != nil && clipCool {
+				s.coolDownRefusedClip(validation.AccountID, req.clipAt)
+			}
 		}
 	}()
 
@@ -577,15 +604,18 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	perAccount, total := s.routerBackend.cfg.VideoActivePerAccount(), s.routerBackend.cfg.VideoActiveJobs()
 	acct, all, err := vs.CountOpenVideoJobs(r.Context(), validation.AccountID)
 	if err != nil {
+		clipCool = false
 		writeVideoStoreUnavailable(w)
 		return
 	}
 	if acct >= perAccount || all >= total {
+		clipCool = acct >= perAccount
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "routed_backend_busy", "Too many video jobs in progress; retry when one finishes")
 		return
 	}
 	created, cancelled, err := vs.CountRecentVideoJobs(r.Context(), validation.AccountID, now.Add(-time.Hour))
 	if err != nil {
+		clipCool = false
 		writeVideoStoreUnavailable(w)
 		return
 	}
@@ -596,12 +626,14 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	untrack := s.trackMediaJob(requestID)
 	defer untrack()
 	if !s.mediaJournalHasRoom() {
+		clipCool = false
 		slog.Error("settlement journal is near its byte cap; refusing new media jobs so chat and routed settlement keep their journal",
 			"account_id", validation.AccountID, "request_id", requestID)
 		writeVideoBillingError(w, mediaBillingUnavailable())
 		return
 	}
 	if err := s.writeMediaAdmitEffect(admitReq); err != nil {
+		clipCool = false
 		slog.Error("media admit journal write failed; refusing the video job before admission",
 			"account_id", validation.AccountID, "request_id", requestID, "error", err)
 		writeVideoBillingError(w, mediaBillingUnavailable())
@@ -617,10 +649,12 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 			s.rememberMediaRefusal(admitReq, berr)
 		}
 		s.countMediaRefusal(validation.AccountID)
+		clipCool = berr.status < http.StatusInternalServerError
 		writeVideoBillingError(w, berr)
 		return
 	}
 	if strings.TrimSpace(hold.HoldID) == "" || hold.Status != "active" || hold.MaxUnits != int64(req.seconds) {
+		clipCool = false
 		if hold.HoldID != "" && hold.Status == "active" {
 			s.closeMediaHold(r.Context(), validation.AccountID, requestID, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: "failed"})
 		}
@@ -645,6 +679,7 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	ctx := context.WithoutCancel(r.Context())
 	inserted, err := vs.InsertVideoJob(ctx, job, perAccount, total)
 	if err != nil || !inserted {
+		clipCool = false
 		s.closeMediaHold(ctx, validation.AccountID, requestID, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: "failed"})
 		if err != nil {
 			slog.Error("video job row write failed; the hold was refunded", "account_id", validation.AccountID, "request_id", requestID, "error", err)
@@ -666,8 +701,15 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	if req.endRef != nil {
 		s.inputRefs.bind(req.endRef, job.JobID)
 	}
+	if req.clip != nil {
+		s.inputClips.bind(req.clip, job.JobID)
+	}
 
-	upCtx, cancelUp := context.WithTimeout(ctx, videoUpstreamCreateTimeout)
+	createTimeout := videoUpstreamCreateTimeout
+	if req.clip != nil {
+		createTimeout = videoClipCreateTimeout
+	}
+	upCtx, cancelUp := context.WithTimeout(ctx, createTimeout)
 	stopAbort := context.AfterFunc(s.imageDrain.aborted(), cancelUp)
 	createdUp, upErr := s.createUpstreamVideo(upCtx, req, base)
 	stopAbort()
@@ -677,10 +719,14 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 		// for it: refund. A refused create counts toward the account's
 		// refusal budget, like a refused admit.
 		s.countMediaRefusal(validation.AccountID)
+		clipCool = upstreamRefusedClip(upErr.status)
 		s.decideVideoClose(ctx, vs, &job, "failed", upErr.code)
 		writeError(w, upErr.status, upErr.typ, upErr.code, upErr.msg)
 		return
 	}
+	// The upstream made the job: whatever happens to the row now is not
+	// a refusal of the clip.
+	clipCool = false
 	next := job
 	next.UpstreamID = createdUp.id
 	next.Status = createdUp.status
@@ -746,6 +792,15 @@ type videoCreateBody struct {
 func (s *Server) videoCreateMaxDeclared(r *http.Request, accountID string) int64 {
 	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if ct == "multipart/form-data" {
+		// A clip is never combined with frames, so the largest create is
+		// the larger of a clip and two frames.
+		if s.anyVideoInputEnabledForAccount(accountID) {
+			clip := s.routerBackend.cfg.VideoInputClipBytes() + inputRefMultipartOverhead
+			if s.anyVideoEndReferenceEnabledForAccount(accountID) {
+				return max(clip, 2*config.MaxVideoInputReferenceBytes+inputRefMultipartOverhead)
+			}
+			return max(clip, config.MaxVideoInputReferenceBytes+inputRefMultipartOverhead)
+		}
 		if s.anyVideoEndReferenceEnabledForAccount(accountID) {
 			return 2*config.MaxVideoInputReferenceBytes + inputRefMultipartOverhead
 		}
@@ -768,11 +823,19 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 	ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	var model, prompt, seconds string
 	var size *string
-	var ref, endRef *inputRefHandle
+	var ref, endRef, clip *inputRefHandle
+	var clipDuration time.Duration
+	var clipAt time.Time
 	defer func() {
-		if reqErr != nil && (ref != nil || endRef != nil) {
+		if reqErr != nil && (ref != nil || endRef != nil || clip != nil) {
 			s.inputRefs.release(ref)
 			s.inputRefs.release(endRef)
+			s.inputClips.release(clip)
+			if clip != nil {
+				// A clip read that ends without an accepted clip cools
+				// the account down (a broken-off read already did).
+				s.coolDownRefusedClip(accountID, clipAt)
+			}
 			// A request that reserved frame memory and then failed counts
 			// toward the account's refusal budget, so slots cannot be
 			// held by failing uploads for free.
@@ -839,6 +902,41 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 				return videoRequest{}, badImageRequest(name + " must be sent once")
 			}
 			seen[name] = true
+			if name == "input_video" {
+				// Everything that can refuse the clip runs before memory is
+				// reserved for it, so the clip must follow the model field.
+				m, ok := s.matchVideoModelForAccount(model, accountID)
+				switch {
+				case !s.anyVideoInputEnabledForAccount(accountID):
+					return videoRequest{}, badImageRequest("input_video is not supported for this model")
+				case strings.TrimSpace(model) == "":
+					return videoRequest{}, badImageRequest("send the model field before input_video")
+				case !ok:
+					return videoRequest{}, &imageRequestError{status: http.StatusNotFound, typ: "invalid_request_error", code: "video_model_not_found", msg: "Unknown video model"}
+				case !s.videoInputEnabled(m):
+					return videoRequest{}, badImageRequest("input_video is not supported for this model")
+				case ref != nil || endRef != nil:
+					return videoRequest{}, badImageRequest("input_video cannot be combined with input_reference or end_reference")
+				case s.videoClipRefused(m, accountID):
+					return videoRequest{}, videoInputUnavailable()
+				}
+				if beforeFrame != nil {
+					if perr := beforeFrame(m); perr != nil {
+						return videoRequest{}, perr
+					}
+				}
+				clipAt = s.now().UTC()
+				h, d, perr := s.readInputClip(w, r, part, body, accountID)
+				// Owned by the parse from here on: the deferred release
+				// drops it on any error.
+				clip = h
+				if perr != nil {
+					return videoRequest{}, perr
+				}
+				clipDuration = d
+				body.limit = body.read + inputRefMultipartOverhead
+				continue
+			}
 			if part.FileName() != "" || name == "input_reference" || name == "end_reference" {
 				if name != "input_reference" && name != "end_reference" {
 					_ = part.Close()
@@ -859,6 +957,8 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 					return videoRequest{}, badImageRequest(name + " is not supported for this model")
 				case isEnd && !s.videoEndReferenceEnabled(m):
 					return videoRequest{}, badImageRequest("end_reference is not supported for this model")
+				case clip != nil:
+					return videoRequest{}, badImageRequest("input_video cannot be combined with input_reference or end_reference")
 				case s.videoStartFrameRefused(m, accountID):
 					return videoRequest{}, videoStartFrameUnavailable()
 				}
@@ -970,8 +1070,32 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 	if (ref != nil || endRef != nil) && s.videoStartFrameRefused(m, accountID) {
 		return videoRequest{}, videoStartFrameUnavailable()
 	}
+	if clip != nil && !s.videoInputEnabled(m) {
+		return videoRequest{}, badImageRequest("input_video is not supported for this model")
+	}
+	if clip != nil && s.videoClipRefused(m, accountID) {
+		return videoRequest{}, videoInputUnavailable()
+	}
+	if clip == nil && m.VideoInput {
+		// A video-to-video model edits a clip; refuse before billing.
+		return videoRequest{}, badImageRequest("input_video is required for this model")
+	}
 	out = videoRequest{model: m, prompt: prompt, seconds: m.Seconds[0], size: m.Sizes[0], ref: ref, endRef: endRef, accountID: accountID}
-	if seconds != "" {
+	if clip != nil {
+		// The billed length is the measured clip's, never the client's: a
+		// seconds field must match it or be omitted.
+		billed := clipBilledSeconds(clipDuration)
+		if seconds != "" {
+			if n, err := strconv.Atoi(seconds); err != nil || int64(n) != billed {
+				return videoRequest{}, badImageRequest(fmt.Sprintf("seconds must be omitted or match the input video's length (%d)", billed))
+			}
+		}
+		if billed > int64(config.MaxVideoModelSeconds) || !m.HasSeconds(int(billed)) {
+			return videoRequest{}, clipLengthRefusal(m, billed, clipDuration)
+		}
+		out.seconds = int(billed)
+		out.clip, out.clipDuration, out.clipAt = clip, clipDuration, clipAt
+	} else if seconds != "" {
 		n, err := strconv.Atoi(seconds)
 		if err != nil || !m.HasSeconds(n) {
 			return videoRequest{}, badImageRequest("seconds must be one of " + joinInts(m.Seconds))
@@ -1036,6 +1160,21 @@ func videoUpstreamClient() *http.Client {
 	return &http.Client{Transport: videoUpstreamTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
+// videoCreateClient is the client for an upstream create: one that carries
+// an input clip may wait up to videoClipCreateTimeout for its response.
+func videoCreateClient(hasClip bool) *http.Client {
+	if !hasClip {
+		return videoUpstreamClient()
+	}
+	return &http.Client{Transport: videoClipUpstreamTransport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// upstreamRefusedClip is whether a failed upstream create was the
+// upstream refusing the buyer's clip or request (400), which cools the
+// account down for clips. Its other answers (429 busy, 502, 503) are
+// not the buyer's doing.
+func upstreamRefusedClip(status int) bool { return status == http.StatusBadRequest }
+
 // createUpstreamVideo sends the rebuilt create; only the upstream id and
 // status are kept from the answer.
 func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, baseURL string) (upstreamVideo, *imageRequestError) {
@@ -1053,6 +1192,16 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 	// refused it otherwise; this keeps the upstream create fail-closed).
 	if req.endRef != nil && !s.videoEndReferenceEnabled(req.model) {
 		return upstreamVideo{}, videoUpstreamFailed()
+	}
+	// An input clip goes only to a model that takes one, never with
+	// frames, and never to a relay without the buyer reference.
+	if req.clip != nil {
+		if hasFrame || !s.videoInputEnabled(req.model) {
+			return upstreamVideo{}, videoUpstreamFailed()
+		}
+		if s.videoClipRefused(req.model, req.accountID) {
+			return upstreamVideo{}, videoInputUnavailable()
+		}
 	}
 	var body bytes.Buffer
 	contentType := ""
@@ -1087,6 +1236,12 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 		if req.endRef != nil {
 			fields = append(fields, [2]string{"end_reference", s.inputRefURL(req.endRef)})
 		}
+		if req.clip != nil {
+			// seconds is the billed ceil of the measured clip; the
+			// upstream matches the output to the clip and checks the
+			// real length against seconds before it submits.
+			fields = append(fields, [2]string{"input_video", s.inputRefURL(req.clip)})
+		}
 		for _, kv := range fields {
 			if err := mw.WriteField(kv[0], kv[1]); err != nil {
 				return upstreamVideo{}, videoUpstreamFailed()
@@ -1105,7 +1260,7 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 	hreq.Header.Set("Content-Type", contentType)
 	hreq.Header.Set("Accept", "application/json")
 	s.setVideoBuyerRef(hreq.Header, baseURL, req.accountID)
-	resp, err := videoUpstreamClient().Do(hreq)
+	resp, err := videoCreateClient(req.clip != nil).Do(hreq)
 	if err != nil {
 		return upstreamVideo{}, videoUpstreamFailed()
 	}
@@ -1118,7 +1273,7 @@ func (s *Server) createUpstreamVideo(ctx context.Context, req videoRequest, base
 	case resp.StatusCode == http.StatusTooManyRequests:
 		return upstreamVideo{}, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Service is temporarily busy. Please try again shortly. You were not charged"}
 	case resp.StatusCode == http.StatusBadRequest:
-		return upstreamVideo{}, videoUpstreamBadRequest(raw)
+		return upstreamVideo{}, videoUpstreamBadRequest(raw, req.clip != nil)
 	case resp.StatusCode < 200 || resp.StatusCode >= 300:
 		return upstreamVideo{}, videoUpstreamFailed()
 	}
@@ -1146,9 +1301,10 @@ func videoStartFrameUnavailable() *imageRequestError {
 
 // videoUpstreamBadRequest maps an upstream 400 to the buyer error. Only
 // the upstream's error code is read, never its message, and only the
-// end-frame codes get their own answer; every other 400 stays the generic
+// end-frame codes (and, for a create that carried an input clip, the clip
+// codes) get their own answer; every other 400 stays the generic
 // video_request_rejected.
-func videoUpstreamBadRequest(raw []byte) *imageRequestError {
+func videoUpstreamBadRequest(raw []byte, hasClip bool) *imageRequestError {
 	var b struct {
 		Error struct {
 			Code string `json:"code"`
@@ -1166,6 +1322,20 @@ func videoUpstreamBadRequest(raw []byte) *imageRequestError {
 		// The upstream refuses this gateway's frame URLs: an operator
 		// setting, not the buyer's request.
 		return &imageRequestError{status: http.StatusServiceUnavailable, typ: "server_error", code: "video_end_frame_unavailable", msg: videoErrorMessages["video_end_frame_unavailable"]}
+	}
+	if hasClip {
+		switch b.Error.Code {
+		case "video_input_duration_mismatch":
+			return &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "video_input_duration_mismatch", msg: videoErrorMessages["video_input_duration_mismatch"]}
+		case "video_input_rejected":
+			return &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "video_input_rejected", msg: videoErrorMessages["video_input_rejected"]}
+		case "video_input_host_not_allowed":
+			// The upstream refuses this gateway's clip URLs: an operator
+			// setting, not the buyer's request.
+			return videoInputUnavailable()
+		case "video_variant_not_offered":
+			return &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "video_input_not_offered", msg: videoErrorMessages["video_input_not_offered"]}
+		}
 	}
 	return &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "video_request_rejected", msg: videoErrorMessages["video_request_rejected"]}
 }
@@ -1237,8 +1407,9 @@ func (s *Server) deleteUpstreamVideo(ctx context.Context, baseURL, upstreamID st
 // outcome is already decided keeps it) and then tries to confirm it. It
 // reports false when another writer changed the row first.
 func (s *Server) decideVideoClose(ctx context.Context, vs videoJobStore, j *storage.VideoJob, outcome, errCode string) bool {
-	// A decided job no longer needs its start frame.
+	// A decided job no longer needs its start frame or input clip.
 	s.inputRefs.evictJob(j.JobID)
+	s.inputClips.evictJob(j.JobID)
 	if j.CloseOutcome != "" {
 		s.confirmVideoClose(ctx, vs, j)
 		return true
@@ -1618,6 +1789,7 @@ func (s *Server) PollVideoJobsOnce(ctx context.Context) int {
 	}
 	now := s.now().UTC()
 	s.inputRefs.sweep(now)
+	s.inputClips.sweep(now)
 	s.pruneVideoJobs(ctx, vs, now)
 	// Jobs are advanced even without a configured video model: decided
 	// closes are confirmed and deadlines applied without upstream
@@ -1820,12 +1992,19 @@ func (s *Server) videoMetricsPrometheus(ctx context.Context) string {
 		return ""
 	}
 	refBytes, refFrames := s.inputRefs.stats()
+	clipBytes, clips := s.inputClips.stats()
 	return fmt.Sprintf(`# HELP gateway_video_input_reference_bytes Memory reserved or held for video start frames.
 # TYPE gateway_video_input_reference_bytes gauge
 gateway_video_input_reference_bytes %d
 # HELP gateway_video_input_reference_frames Video start frames reserved or held.
 # TYPE gateway_video_input_reference_frames gauge
 gateway_video_input_reference_frames %d
+# HELP gateway_video_input_clip_bytes Memory reserved or held for video-to-video input clips.
+# TYPE gateway_video_input_clip_bytes gauge
+gateway_video_input_clip_bytes %d
+# HELP gateway_video_input_clips Video-to-video input clips reserved or held.
+# TYPE gateway_video_input_clips gauge
+gateway_video_input_clips %d
 # HELP gateway_video_jobs_open Video jobs not yet terminal.
 # TYPE gateway_video_jobs_open gauge
 gateway_video_jobs_open %d
@@ -1838,7 +2017,7 @@ gateway_video_jobs_oldest_close_pending_seconds %d
 # HELP gateway_video_jobs_overdue_seconds How far the most overdue undecided video job is past its deadline.
 # TYPE gateway_video_jobs_overdue_seconds gauge
 gateway_video_jobs_overdue_seconds %d
-`, refBytes, refFrames, st.Open, st.PendingClose, int64(st.OldestPendingClose.Seconds()), int64(st.Overdue.Seconds()))
+`, refBytes, refFrames, clipBytes, clips, st.Open, st.PendingClose, int64(st.OldestPendingClose.Seconds()), int64(st.Overdue.Seconds()))
 }
 
 // videoPromptMaxBytes bounds a video prompt. Videos are priced per second of

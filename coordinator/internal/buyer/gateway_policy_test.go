@@ -557,6 +557,8 @@ func TestLoadGatewayPolicyVideoRelayRoutes(t *testing.T) {
 		"ttl below min":                   `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5],"content_ttl_s":3600}]}`,
 		"mode without input_ref":          `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5],"input_reference_mode":"form_url"}]}`,
 		"end_ref without input_ref":       `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5],"end_reference":true}]}`,
+		"video_input with input_ref":      `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[2,3],"video_input":true,"input_reference":true}]}`,
+		"video_input gapped seconds":      `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[2,3,5],"video_input":true}]}`,
 		"bad input_ref mode":              `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5],"input_reference":true,"input_reference_mode":"raw"}]}`,
 		"dup route id":                    `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5]},{"id":"v1","upstream_id":"v2","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[5]}]}`,
 		"alias == id":                     `{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"v1","upstream_id":"v1","relay_path":"/_relay/video","aliases":["v1"],"sizes":["720x1280"],"seconds":[5]}]}`,
@@ -586,6 +588,17 @@ func TestLoadGatewayPolicyVideoRelayRoutes(t *testing.T) {
 	}
 	if erPol == nil || len(erPol.VideoRelayRoutes) != 1 || !erPol.VideoRelayRoutes[0].EndReference {
 		t.Fatalf("end_reference not kept: %+v", erPol)
+	}
+
+	// video_input with every whole second listed is accepted and kept.
+	vi := []byte(`{"schema_version":"macprovider.gateway-policy.v1","version":9,"generated_at":"2026-12-15T00:00:00Z","video_relay_routes":[{"id":"edit-vid","upstream_id":"ev","relay_path":"/_relay/video","sizes":["720x1280"],"seconds":[2,3,4],"video_input":true}]}`)
+	vip, vis := writeSignedGatewayPolicyFiles(t, t.TempDir(), vi, keyID, priv)
+	viPol, err := LoadAndVerifyGatewayPolicy(vip, vis, map[string]ed25519.PublicKey{keyID: pub}, nil, now)
+	if err != nil {
+		t.Fatalf("video_input route rejected: %v", err)
+	}
+	if viPol == nil || len(viPol.VideoRelayRoutes) != 1 || !viPol.VideoRelayRoutes[0].VideoInput {
+		t.Fatalf("video_input not kept: %+v", viPol)
 	}
 
 	// "default-video" is allowed (only exact "default" is reserved).

@@ -748,5 +748,17 @@
     "kind": "data_migration",
     "review_sha256": "d36aecf81bf6256e171b0c232bac0814f54d046874171525598c0fc47c566c07",
     "reason": "PruneDemandEvents only gains a slow-step timer around each batch (Epic #355); the pruneDemandEventsBatchSQL statement, its arguments and batching are unchanged and old binaries already run it"
+  },
+  {
+    "table": null,
+    "kind": "unanalyzable",
+    "review_sha256": "6873822eed45d474228c32fda5b9d2870fc6354d5ffc975648502e06098463fb",
+    "reason": "Non-SQL log/comment string 'delete the copy and reseed' in gateway/internal/replica/follower.go triggered by adding journal_follower.go to package replica; gateway SQLite schema is unchanged at v20"
+  },
+  {
+    "table": null,
+    "kind": "unanalyzable",
+    "review_sha256": "5c111397c9a42239281b0e02b74d56e81edba7430ea42f8ab894ca40b90b0965",
+    "reason": "Non-SQL word 'update' in gateway/internal/settlement/journal/journal.go (scanIndex); no SQLite DML, gateway schema is unchanged at v20"
   }
 ]

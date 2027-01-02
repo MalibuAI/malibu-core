@@ -58,8 +58,10 @@ instance lock files.
    All three must exit 0 (an absent directory prints `absent` and counts as
    clean). A journal mirror awaiting adoption (`adoption=pending` or
    `blocked`, or a held mirror) also exits 3. Let a pending adoption
-   finish, or adopt a blocked mirror; a discarded mirror's effects must be
-   settled by hand before the export. The mirror is looked up beside
+   finish, or adopt a blocked mirror; one blocked as `source_mismatch`,
+   `archived_during_promote` or `source_unknown` can only be discarded. A
+   discarded mirror is no longer reported, so its effects must be settled
+   by hand before the export. The mirror is looked up beside
    `<dir>`, which matches the default layout (journal directories and
    `settlement-journal-replica` beside the database); with a custom
    `settlement.journal_dir`, also run it on

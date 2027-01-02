@@ -277,8 +277,10 @@ func TestJournalAdoptUnreadableMainIdentityRetries(t *testing.T) {
 		t.Fatalf("setup: the promoted identity was renewed=%v err=%v", renewed, err)
 	}
 	a, calls := h.primary(t)
-	realID := a.mainID
-	a.mainID = func() (string, error) { return "", errors.New("identity unreadable") }
+	idFile := h.db + replica.IdentitySuffix
+	if err := os.Rename(idFile, idFile+".away"); err != nil {
+		t.Fatal(err)
+	}
 	a.startup(context.Background())
 	if st := a.status(); st.State != router.JournalAdoptionPending || st.LastError != "adoption_pass_failed" {
 		t.Fatalf("status %+v, want pending with last_error", st)
@@ -294,7 +296,9 @@ func TestJournalAdoptUnreadableMainIdentityRetries(t *testing.T) {
 		t.Fatalf("mirror lock kept after the failed pass: %v", err)
 	}
 	_ = lock.Unlock()
-	a.mainID = realID
+	if err := os.Rename(idFile+".away", idFile); err != nil {
+		t.Fatal(err)
+	}
 	a.startup(context.Background())
 	if n := usageRows(t, h.db); a.status().State != router.JournalAdoptionDone || n != int64(len(h.p.keys)) || *calls != 0 {
 		t.Fatalf("state %s rows %d calls %d, want done with one row per effect", a.status().State, n, *calls)

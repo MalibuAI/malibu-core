@@ -91,6 +91,12 @@ func TestJournalStatusMode(t *testing.T) {
 		{"unknown marker version", func(t *testing.T, dir string) {
 			writeMirrorFile(t, standbyMirror(t, dir), replica.JournalAdoptPendingFile, `{"v":2,"reason":"x"}`)
 		}, exitJournalPending, "adoption=pending reason=marker_unreadable"},
+		{"marker is a directory", func(t *testing.T, dir string) {
+			os.Mkdir(filepath.Join(standbyMirror(t, dir), replica.JournalAdoptPendingFile), 0o700)
+		}, exitJournalPending, "adoption=pending reason=marker_unreadable"},
+		{"oversized marker", func(t *testing.T, dir string) {
+			writeMirrorFile(t, standbyMirror(t, dir), replica.JournalAdoptBlockedFile, `{"v":1,"reason":"`+strings.Repeat("x", 64<<10)+`"}`)
+		}, exitJournalPending, "adoption=blocked reason=marker_unreadable"},
 		{"mirror path is a file", func(t *testing.T, dir string) {
 			writeMirrorFile(t, filepath.Dir(dir), replica.JournalMirrorDirName, "x")
 		}, exitFailed, "absent unsealed=0"},

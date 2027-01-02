@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/augstar/macprovider-gateway/internal/replica"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
@@ -154,8 +155,16 @@ func readJSONNoChmod(path string, limit int64, v any) bool {
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() > limit {
 		return false
 	}
-	raw, err := os.ReadFile(path)
-	return err == nil && json.Unmarshal(raw, v) == nil
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	return err == nil && int64(len(raw)) <= limit && json.Unmarshal(raw, v) == nil
 }
 
 // PrintJournalMirrorStatus writes one line for a mirror; an absent held

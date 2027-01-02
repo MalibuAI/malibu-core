@@ -233,10 +233,16 @@ func TestWalletOnChainSignalsAndLookback(t *testing.T) {
 func TestWalletOnChainTimeoutRedirectCapsAndThrottle(t *testing.T) {
 	var mode, calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
 		switch mode.Load() {
 		case 0:
-			time.Sleep(150 * time.Millisecond)
+			// Answers after the configured 1 s, but before the 2.5 s default: a
+			// gateway that ignores its setting gets the answer and fails the
+			// test. The body must be read for the server to notice a disconnect.
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`))
 		case 1:
 			http.Redirect(w, r, "https://redirect.example.invalid/", http.StatusFound)
@@ -249,6 +255,16 @@ func TestWalletOnChainTimeoutRedirectCapsAndThrottle(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
+	// Counted where the gateway sends: a sign-in waits for its probes, while a
+	// cancelled one may reach the server only after that.
+	base := walletOnChainHTTPClient.Transport
+	walletOnChainHTTPClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if "http://"+r.URL.Host == srv.URL {
+			calls.Add(1)
+		}
+		return base.RoundTrip(r)
+	})
+	defer func() { walletOnChainHTTPClient.Transport = base }()
 
 	nowNano := atomic.Int64{}
 	nowNano.Store(fixedNow().UnixNano())
@@ -261,7 +277,7 @@ func TestWalletOnChainTimeoutRedirectCapsAndThrottle(t *testing.T) {
 		}, WithHTTPClient(zeroBalanceClient()), WithNow(nowFn))
 		return hh, ss, cc
 	}
-	h, store, cfg := mkH(2, 40, func() time.Time { return time.Unix(0, nowNano.Load()).UTC() })
+	h, store, cfg := mkH(2, 1000, func() time.Time { return time.Unix(0, nowNano.Load()).UTC() })
 
 	priv, addr, first := loginNewEVM(t, h)
 	mode.Store(1)

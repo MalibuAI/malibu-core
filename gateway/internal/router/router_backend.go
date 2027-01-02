@@ -100,33 +100,36 @@ type routedClientCacheKey struct {
 }
 
 type routerBackendState struct {
-	ordered         []config.RouterBackendModelConfig
-	byKey           map[string]config.RouterBackendModelConfig
-	modelSlots      map[string]*routedModelSlots
-	breakerThresh   int
-	breakerCooldown time.Duration
-	snapshotVersion int64
-	snapshotSHA256  string
-	discoveredCount int
-	reloadedAt      time.Time
+	ordered              []config.RouterBackendModelConfig
+	byKey                map[string]config.RouterBackendModelConfig
+	modelSlots           map[string]*routedModelSlots
+	freeDiscoveredVision *freeDiscoveredVisionMap
+	breakerThresh        int
+	breakerCooldown      time.Duration
+	snapshotVersion      int64
+	snapshotSHA256       string
+	discoveredCount      int
+	reloadedAt           time.Time
 }
 
 type routerBackendManager struct {
-	cfg                    config.RouterBackendConfig
-	state                  atomic.Pointer[routerBackendState]
-	reloadMu               sync.Mutex
-	baseModels             []config.RouterBackendModelConfig
-	dynamicRelayRoutes     []GatewayPolicyRelayRoute
-	dynamicRelayModels     []config.RouterBackendModelConfig
-	dynamicVideoRoutes     []GatewayPolicyVideoRelayRoute
-	dynamicVideoModels     []config.RouterBackendVideoModelConfig
-	mergedVideoModels      atomic.Pointer[[]config.RouterBackendVideoModelConfig]
-	retainedVideoKeys      atomic.Pointer[map[string]retainedVideoKeyEntry]
-	retainedVideoTTL       atomic.Pointer[map[string]retainedVideoTTLEntry]
-	discoveredModels       []config.RouterBackendModelConfig
-	discoveredBySource     map[string][]config.RouterBackendModelConfig
-	discoveredPresence     map[string]discoveredFieldPresence
-	discoveredPresenceSrc  map[string]map[string]discoveredFieldPresence
+	cfg                     config.RouterBackendConfig
+	state                   atomic.Pointer[routerBackendState]
+	reloadMu                sync.Mutex
+	baseModels              []config.RouterBackendModelConfig
+	dynamicRelayRoutes      []GatewayPolicyRelayRoute
+	dynamicRelayModels      []config.RouterBackendModelConfig
+	dynamicVideoRoutes      []GatewayPolicyVideoRelayRoute
+	dynamicVideoModels      []config.RouterBackendVideoModelConfig
+	mergedVideoModels       atomic.Pointer[[]config.RouterBackendVideoModelConfig]
+	retainedVideoKeys       atomic.Pointer[map[string]retainedVideoKeyEntry]
+	retainedVideoTTL        atomic.Pointer[map[string]retainedVideoTTLEntry]
+	discoveredModels        []config.RouterBackendModelConfig
+	discoveredBySource      map[string][]config.RouterBackendModelConfig
+	discoveredPresence      map[string]discoveredFieldPresence
+	discoveredPresenceSrc   map[string]map[string]discoveredFieldPresence
+	discoveredFreeVisionSrc map[string][]discoveredFreeVisionEntry
+	freeDiscoveredVision    *freeDiscoveredVisionMap
 	lastHiddenDuplicates   string // last logged discovery ids hidden as catalog duplicates (reloadMu)
 	lastHiddenCount        int    // len of that set, for status (reloadMu)
 	lastReloadErr          string
@@ -382,9 +385,11 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 	mgr := &routerBackendManager{
 		cfg:                    cfg,
 		baseModels:             append([]config.RouterBackendModelConfig(nil), cfg.Models...),
-		discoveredBySource:     make(map[string][]config.RouterBackendModelConfig),
-		discoveredPresence:     make(map[string]discoveredFieldPresence),
-		discoveredPresenceSrc:  make(map[string]map[string]discoveredFieldPresence),
+		discoveredModels:        nil,
+		discoveredBySource:      make(map[string][]config.RouterBackendModelConfig),
+		discoveredPresence:      make(map[string]discoveredFieldPresence),
+		discoveredPresenceSrc:   make(map[string]map[string]discoveredFieldPresence),
+		discoveredFreeVisionSrc: make(map[string][]discoveredFreeVisionEntry),
 		client:                 &http.Client{Transport: routedTransport(timeout), CheckRedirect: noRedirect},
 		nonStreamClient:        &http.Client{Transport: routedTransport(nonStreamHeaderTimeout), CheckRedirect: noRedirect},
 		nonStreamHeaderTimeout: nonStreamHeaderTimeout,
@@ -419,6 +424,15 @@ func (m *routerBackendManager) currentState() *routerBackendState {
 		return nil
 	}
 	return m.state.Load()
+}
+
+// storeStateLocked attaches the current immutable free-access vision map onto
+// next before publishing it atomically. Caller must hold m.reloadMu.
+func (m *routerBackendManager) storeStateLocked(next *routerBackendState) {
+	if next != nil {
+		next.freeDiscoveredVision = m.freeDiscoveredVision
+	}
+	m.state.Store(next)
 }
 
 func (m *routerBackendManager) orderedModels() []config.RouterBackendModelConfig {
@@ -5680,13 +5694,13 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 						continue
 					}
 					status, errType, errCode, errMsg := scrubRoutedUpstreamErrorWithBody(failed.httpStatus, failed.errBody)
-					if rejectedOutcome == nil || errCode == "context_length_exceeded" {
+					if rejectedOutcome == nil || errCode == "context_length_exceeded" || errCode == "unsupported_media" {
 						rejectedOutcome = failed
 						lastCloseReason = "upstream_rejected"
 						lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = status, errType, errCode, errMsg
 						nonFailoverClientRejected = lastHTTPStatus >= 400 && lastHTTPStatus < 500
 						startIdx = len(targets)
-						if errCode == "context_length_exceeded" {
+						if errCode == "context_length_exceeded" || errCode == "unsupported_media" {
 							break
 						}
 					}
@@ -5954,11 +5968,13 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 
 		retryAfter := parseRetryAfterDuration(attemptResp.Header.Get("Retry-After"), s.now().UTC())
 		var errBody []byte
-		// Only 400/413 carry context_length_exceeded payloads; auto-routing reads 422/503 for typed auto_* errors.
+		// Read 400/413/422 error bodies for context_length_exceeded, image_input_unsupported,
+		// and typed auto_* errors; unlimited traffic also reads 503 for ceiling refusals.
 		if (attemptResp.StatusCode == http.StatusServiceUnavailable && isUnlimitedTrafficClass(r.Context())) ||
-			(autoCtx != nil && (attemptResp.StatusCode == http.StatusUnprocessableEntity || attemptResp.StatusCode == http.StatusServiceUnavailable)) ||
+			(autoCtx != nil && attemptResp.StatusCode == http.StatusServiceUnavailable) ||
 			attemptResp.StatusCode == http.StatusBadRequest ||
-			attemptResp.StatusCode == http.StatusRequestEntityTooLarge {
+			attemptResp.StatusCode == http.StatusRequestEntityTooLarge ||
+			attemptResp.StatusCode == http.StatusUnprocessableEntity {
 			errBody, _ = io.ReadAll(io.LimitReader(attemptResp.Body, 64<<10))
 		} else {
 			_, _ = io.Copy(io.Discard, io.LimitReader(attemptResp.Body, 64<<10))
@@ -6629,24 +6645,31 @@ func scrubRoutedUpstreamError(statusCode int) (int, string, string, string) {
 }
 
 func scrubRoutedUpstreamErrorWithBody(statusCode int, body []byte) (int, string, string, string) {
-	if (statusCode == http.StatusBadRequest || statusCode == http.StatusRequestEntityTooLarge) && len(body) > 0 {
+	if (statusCode == http.StatusBadRequest || statusCode == http.StatusRequestEntityTooLarge || statusCode == http.StatusUnprocessableEntity) && len(body) > 0 {
 		var envelope struct {
 			Error map[string]json.RawMessage `json:"error"`
 		}
 		if json.Unmarshal(body, &envelope) == nil {
 			var code string
-			if json.Unmarshal(envelope.Error["code"], &code) == nil &&
-				(code == "context_length_exceeded" || code == "context_exceeds_capacity") {
-				msg := "Request exceeds the model's maximum context length."
-				var raw string
-				if json.Unmarshal(envelope.Error["message"], &raw) == nil {
-					if match := routedContextCapacityPrefix.FindStringSubmatch(raw); match != nil {
-						if n, err := strconv.ParseInt(match[1], 10, 64); err == nil && n > 0 {
-							msg = fmt.Sprintf("This model's maximum context length is %d tokens.", n)
+			if json.Unmarshal(envelope.Error["code"], &code) == nil {
+				code = strings.TrimSpace(code)
+				if (statusCode == http.StatusBadRequest || statusCode == http.StatusRequestEntityTooLarge) &&
+					(code == "context_length_exceeded" || code == "context_exceeds_capacity") {
+					msg := "Request exceeds the model's maximum context length."
+					var raw string
+					if json.Unmarshal(envelope.Error["message"], &raw) == nil {
+						if match := routedContextCapacityPrefix.FindStringSubmatch(raw); match != nil {
+							if n, err := strconv.ParseInt(match[1], 10, 64); err == nil && n > 0 {
+								msg = fmt.Sprintf("This model's maximum context length is %d tokens.", n)
+							}
 						}
 					}
+					return http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", msg
 				}
-				return http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", msg
+				if (statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity) &&
+					(code == "image_input_unsupported" || code == "unsupported_media") {
+					return http.StatusBadRequest, "invalid_request_error", "unsupported_media", unsupportedImageInputMessage
+				}
 			}
 		}
 	}

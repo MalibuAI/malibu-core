@@ -646,7 +646,7 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 		now.UTC(),
 		normFn,
 	)
-	m.state.Store(next)
+	m.storeStateLocked(next)
 	m.lastReloadErr = ""
 	return m.statusLocked(), nil
 }

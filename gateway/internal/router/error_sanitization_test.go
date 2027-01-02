@@ -337,3 +337,66 @@ func TestSanitizeUpstreamErrorResponseRejectsSpoofedFreeModelCodes(t *testing.T)
 		}
 	}
 }
+
+func TestSanitizeUpstreamImageInputUnsupported(t *testing.T) {
+	if got := canonicalMessageForCodeOrStatus(http.StatusBadRequest, "unsupported_media"); got != unsupportedImageInputMessage {
+		t.Fatalf("canonicalMessageForCodeOrStatus(unsupported_media) = %q, want %q", got, unsupportedImageInputMessage)
+	}
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
+		st, body := sanitizeUpstreamErrorResponse(
+			status,
+			[]byte(`{"error":{"type":"server_error","code":"image_input_unsupported","message":"secret upstream detail","param":"messages","retryable":true}}`),
+			false,
+			false,
+		)
+		if st != http.StatusBadRequest {
+			t.Fatalf("status %d -> got %d, want 400", status, st)
+		}
+		if strings.Contains(string(body), "secret upstream detail") {
+			t.Fatalf("status %d leaked raw message: %s", status, body)
+		}
+		var env struct {
+			Error struct {
+				Type      string `json:"type"`
+				Code      string `json:"code"`
+				Message   string `json:"message"`
+				Param     any    `json:"param"`
+				Retryable *bool  `json:"retryable"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(body, &env); err != nil {
+			t.Fatalf("decode sanitized body: %v", err)
+		}
+		if env.Error.Type != "invalid_request_error" || env.Error.Code != "unsupported_media" || env.Error.Message != unsupportedImageInputMessage || env.Error.Param != nil {
+			t.Fatalf("status %d unexpected envelope: %+v", status, env.Error)
+		}
+		if env.Error.Retryable == nil || *env.Error.Retryable {
+			t.Fatalf("status %d retryable = %v, want false", status, env.Error.Retryable)
+		}
+	}
+	for _, tc := range []struct {
+		status     int
+		wantStatus int
+		wantCode   string
+	}{
+		{status: http.StatusInternalServerError, wantStatus: http.StatusBadGateway, wantCode: "upstream_provider_error"},
+		{status: http.StatusBadGateway, wantStatus: http.StatusBadGateway, wantCode: "upstream_provider_error"},
+		{status: http.StatusServiceUnavailable, wantStatus: http.StatusServiceUnavailable, wantCode: "no_provider_available"},
+	} {
+		st, body := sanitizeUpstreamErrorResponse(
+			tc.status,
+			[]byte(`{"error":{"code":"image_input_unsupported","message":"secret upstream detail"}}`),
+			false,
+			false,
+		)
+		if st != tc.wantStatus {
+			t.Fatalf("status %d -> got %d, want %d", tc.status, st, tc.wantStatus)
+		}
+		if strings.Contains(string(body), "secret upstream detail") || strings.Contains(string(body), "unsupported_media") {
+			t.Fatalf("status %d leaked details: %s", tc.status, body)
+		}
+		if !strings.Contains(string(body), `"code":"`+tc.wantCode+`"`) {
+			t.Fatalf("status %d expected %s, got %s", tc.status, tc.wantCode, body)
+		}
+	}
+}

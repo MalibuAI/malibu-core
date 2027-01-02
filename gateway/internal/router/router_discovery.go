@@ -404,10 +404,11 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 	}
 
 	type sourceFetchResult struct {
-		key      string
-		models   []config.RouterBackendModelConfig
-		presence map[string]discoveredFieldPresence
-		ok       bool
+		key        string
+		models     []config.RouterBackendModelConfig
+		presence   map[string]discoveredFieldPresence
+		freeVision []discoveredFreeVisionEntry
+		ok         bool
 	}
 	results := make([]sourceFetchResult, 0, len(sources))
 	var firstErr error
@@ -424,7 +425,14 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 		}
 		succeededSources++
 		filtered := make([]config.RouterBackendModelConfig, 0, len(models))
+		var freeVision []discoveredFreeVisionEntry
 		for _, m := range models {
+			lowerID := strings.ToLower(strings.TrimSpace(m.ID))
+			if strings.HasSuffix(config.StripMalibuModelPrefix(m.ID), "-free") {
+				if p, ok := presMap[lowerID]; ok && p.Vision {
+					freeVision = append(freeVision, discoveredFreeVisionEntry{id: m.ID, vision: m.Vision})
+				}
+			}
 			if rateCache != nil {
 				if _, _, hasPrice := s.lookupPublicRateCardRowCached(rateCache, m.ID); !hasPrice {
 					continue
@@ -432,7 +440,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 			}
 			filtered = append(filtered, m)
 		}
-		results = append(results, sourceFetchResult{key: srcKey, models: filtered, presence: presMap, ok: true})
+		results = append(results, sourceFetchResult{key: srcKey, models: filtered, presence: presMap, freeVision: freeVision, ok: true})
 	}
 	if succeededSources == 0 {
 		if firstErr != nil {
@@ -448,28 +456,47 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 	if mgr.discoveredPresenceSrc == nil {
 		mgr.discoveredPresenceSrc = make(map[string]map[string]discoveredFieldPresence, len(sources))
 	}
+	if mgr.discoveredFreeVisionSrc == nil {
+		mgr.discoveredFreeVisionSrc = make(map[string][]discoveredFreeVisionEntry, len(sources))
+	}
 	for _, res := range results {
 		if res.ok {
 			mgr.discoveredBySource[res.key] = res.models
 			mgr.discoveredPresenceSrc[res.key] = res.presence
+			mgr.discoveredFreeVisionSrc[res.key] = res.freeVision
 		}
 	}
 	pol := mgr.currentPolicy()
 	normFn := func(id string) string { return normalizeDynamicRelayModel(id, pol) }
 	discoveredByNorm := make(map[string]config.RouterBackendModelConfig)
 	mergedPresence := make(map[string]discoveredFieldPresence)
+	freeVisionBuilder := newFreeDiscoveredVisionBuilder()
 	for _, res := range results {
+		// Record explicit vision flags reported for -free spellings even if
+		// RequireRateCardRow filtered them out of discoveredBySource.
+		for _, fv := range mgr.discoveredFreeVisionSrc[res.key] {
+			if mgr.isFreeAccessSpelling(fv.id, normFn(fv.id)) {
+				freeVisionBuilder.add(fv.id, fv.vision)
+			}
+		}
 		srcPres := mgr.discoveredPresenceSrc[res.key]
 		for _, m := range mgr.discoveredBySource[res.key] {
-			if len(discoveredByNorm) >= maxDiscoveredModels {
-				break
-			}
 			norm := normFn(m.ID)
 			// A discovered -free spelling of the free access paid model
 			// normalizes onto the paid key; first-seen must never let it
 			// replace (or enrich) the paid entry. The free route is built
-			// from the paid entry instead (free_access.go).
+			// from the paid entry instead (free_access.go), with explicit
+			// vision capability narrowed via freeDiscoveredVision.
 			if mgr.isFreeAccessSpelling(m.ID, norm) {
+				if srcPres != nil {
+					lowerID := strings.ToLower(strings.TrimSpace(m.ID))
+					if p, ok := srcPres[lowerID]; ok && p.Vision {
+						freeVisionBuilder.add(m.ID, m.Vision)
+					}
+				}
+				continue
+			}
+			if len(discoveredByNorm) >= maxDiscoveredModels {
 				continue
 			}
 			if _, exists := discoveredByNorm[norm]; !exists {
@@ -493,6 +520,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 
 	mgr.discoveredModels = discovered
 	mgr.discoveredPresence = mergedPresence
+	mgr.freeDiscoveredVision = freeVisionBuilder.build()
 	cur := mgr.state.Load()
 	var prevSlots map[string]*routedModelSlots
 	var snapVer int64
@@ -526,7 +554,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 		s.now().UTC(),
 		normFn,
 	)
-	mgr.state.Store(next)
+	mgr.storeStateLocked(next)
 	mgr.reloadMu.Unlock()
 
 	s.invalidateDerivedRateCardCache()

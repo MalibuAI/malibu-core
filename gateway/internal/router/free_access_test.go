@@ -2,6 +2,8 @@ package router
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -1222,5 +1224,331 @@ func TestFreeAccessRefusalsPreservedOnResponsesAndMessages(t *testing.T) {
 		if got := anthropicErrorTypeFromOpenAI("unknown_type", code); got != want {
 			t.Fatalf("anthropicErrorTypeFromOpenAI(\"unknown_type\", %q) = %q, want %q", code, got, want)
 		}
+	}
+}
+
+func TestFreeAccessDiscoveredVisionPropagationAndPreflight(t *testing.T) {
+	t.Run("vendor-prefixed and bare -free discovery with vision false", func(t *testing.T) {
+		for _, tc := range []struct {
+			name               string
+			discoveredFreeID   string
+			requireRateCardRow bool
+		}{
+			{name: "vendor-prefixed id", discoveredFreeID: "deepseek/" + freeTestModel},
+			{name: "bare id", discoveredFreeID: freeTestModel},
+			{name: "vendor-prefixed filtered by require_rate_card_row", discoveredFreeID: "deepseek/" + freeTestModel, requireRateCardRow: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var relayCalls int
+				var relayMu sync.Mutex
+				relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/_relay/or/v1/models" {
+						writeJSON(w, http.StatusOK, map[string]any{
+							"data": []map[string]any{
+								{
+									"id":             freeTestPaidUpstream,
+									"context_length": 131072,
+									"capabilities":   map[string]any{"vision": true, "tools": true},
+								},
+								{
+									"id":             tc.discoveredFreeID,
+									"context_length": 65536,
+									"capabilities":   map[string]any{"vision": false, "tools": false},
+								},
+							},
+						})
+						return
+					}
+					relayMu.Lock()
+					relayCalls++
+					relayMu.Unlock()
+					writeJSON(w, http.StatusOK, map[string]any{
+						"id": "c1", "object": "chat.completion", "model": freeTestModel,
+						"usage":   map[string]any{"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+						"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}, "finish_reason": "stop"}},
+					})
+				}))
+				defer relaySrv.Close()
+
+				coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/poolz":
+						writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+					case "/v1/models":
+						writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+					case publicRateCardPath:
+						writeJSON(w, http.StatusOK, map[string]any{
+							"rows": map[string]any{
+								freeTestPaidUpstream: map[string]any{"input_per_1m_usd": 0.1, "output_per_1m_usd": 0.2},
+							},
+						})
+					case routedBillingAdmitPath:
+						var req routedBillingAdmitRequest
+						_ = json.NewDecoder(r.Body).Decode(&req)
+						writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+							HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+							Model: req.Model, Funding: "prepaid", Day: req.Day,
+							BoundCredits: 0, FreeAccessApplied: req.FreeAccess,
+						})
+					case routedBillingClosePath:
+						writeJSON(w, http.StatusOK, map[string]any{"settled": true, "gross_credits": 0})
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				defer coordSrv.Close()
+
+				inlineTrue := true
+				var srv *Server
+				h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+					c.Coordinator.BuyerURL = coordSrv.URL
+					c.Coordinator.OperatorURL = coordSrv.URL
+					c.Coordinator.ServiceToken = "svc-tok"
+					c.Quotas.AccountConcurrency = 8
+					c.RouterBackend = config.RouterBackendConfig{
+						Enabled: true, BaseURL: relaySrv.URL + "/_relay/or", APIKey: "sk-relay", TimeoutSeconds: 10,
+						MaxConcurrency: 16, PerModelConcurrency: 8, BreakerFailureThreshold: 3, BreakerCooldownSeconds: 60,
+						CacheKeySecret: "free-vision-secret",
+						Discovery: config.RouterBackendDiscoveryConfig{
+							Enabled:            true,
+							RequireRateCardRow: tc.requireRateCardRow,
+							Sources: []config.RouterBackendDiscoverySourceConfig{
+								{BaseURL: relaySrv.URL + "/_relay/or", APIKey: "sk-relay"},
+							},
+						},
+						Models: []config.RouterBackendModelConfig{{
+							ID:                    freeTestPaidModel,
+							UpstreamID:            freeTestPaidUpstream,
+							ContextWindow:         131072,
+							MaxOutputTokens:       4096,
+							Vision:                true,
+							Tools:                 true,
+							AllowRemoteImageURLs:  true,
+							InlineRemoteImageURLs: &inlineTrue,
+							Upstreams: []config.RouterBackendUpstreamConfig{
+								{BaseURL: relaySrv.URL + "/_relay/or", APIKey: "sk-relay", UpstreamID: freeTestPaidUpstream},
+							},
+						}},
+						FreeAccess: config.RouterBackendFreeAccessConfig{
+							Enabled: true,
+							Models: []config.RouterBackendFreeAccessModelConfig{{
+								ModelID:     freeTestModel,
+								PaidModelID: freeTestPaidModel,
+								UpstreamID:  freeTestModel,
+								MinTier:     config.FreeAccessTierEntryPaid,
+							}},
+						},
+					}
+				}, func(s *Server) { srv = s })
+				key := createAccountAndKey(t, store, cfg, "acct_free_vision")
+				if tc.requireRateCardRow {
+					srv.storePublicFeed(publicRateCardMergedKey, http.StatusOK, http.Header{"Content-Type": {"application/json"}}, []byte(`{"rows":{"`+freeTestPaidUpstream+`":{"input_per_1m_usd":0.1,"output_per_1m_usd":0.2}}}`))
+				}
+
+				if _, err := srv.RefreshRouterBackendDiscovery(t.Context()); err != nil {
+					t.Fatalf("RefreshRouterBackendDiscovery: %v", err)
+				}
+
+				assertVisionState := func(phase string) {
+					t.Helper()
+					// Paid parent retains vision: true and is never overwritten by -free discovery.
+					paidCfg, paidOK := srv.routerBackend.matchModel(freeTestPaidModel)
+					if !paidOK || !paidCfg.Vision || paidCfg.ContextWindow != 131072 || !paidCfg.Tools {
+						t.Fatalf("%s: paid parent altered by -free discovery: ok=%v vision=%v ctx=%d tools=%v", phase, paidOK, paidCfg.Vision, paidCfg.ContextWindow, paidCfg.Tools)
+					}
+					freeCfg, freeOK := srv.routerBackend.matchModel(freeTestModel)
+					if !freeOK || freeCfg.Vision || freeCfg.AllowRemoteImageURLs || freeCfg.EffectiveInlineRemoteImageURLs() {
+						t.Fatalf("%s: free route kept vision flags: ok=%v vision=%v allowRemote=%v inline=%v", phase, freeOK, freeCfg.Vision, freeCfg.AllowRemoteImageURLs, freeCfg.EffectiveInlineRemoteImageURLs())
+					}
+
+					// /v1/models advertises vision: false on -free and vision: true on paid parent.
+					mReq := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+					mReq.Header.Set("Authorization", "Bearer "+key)
+					mRec := httptest.NewRecorder()
+					h.ServeHTTP(mRec, mReq)
+					if mRec.Code != http.StatusOK {
+						t.Fatalf("%s: GET /v1/models status=%d body=%s", phase, mRec.Code, mRec.Body.String())
+					}
+					var modelsResp struct {
+						Data []struct {
+							ID           string         `json:"id"`
+							Capabilities map[string]any `json:"capabilities"`
+						} `json:"data"`
+					}
+					if err := json.Unmarshal(mRec.Body.Bytes(), &modelsResp); err != nil {
+						t.Fatalf("%s: decode /v1/models: %v", phase, err)
+					}
+					var sawPaid, sawFree bool
+					for _, m := range modelsResp.Data {
+						switch m.ID {
+						case freeTestPaidModel:
+							sawPaid = true
+							if v, _ := m.Capabilities["vision"].(bool); !v {
+								t.Fatalf("%s: /v1/models paid %s vision=%v, want true", phase, m.ID, m.Capabilities["vision"])
+							}
+						case freeTestModel:
+							sawFree = true
+							if v, ok := m.Capabilities["vision"].(bool); !ok || v {
+								t.Fatalf("%s: /v1/models free %s vision=%v (present=%v), want false", phase, m.ID, m.Capabilities["vision"], ok)
+							}
+						}
+					}
+					if !sawPaid || !sawFree {
+						t.Fatalf("%s: /v1/models missing models: sawPaid=%v sawFree=%v", phase, sawPaid, sawFree)
+					}
+				}
+
+				assertVisionState("after-discovery")
+
+				// Image request on /v1/chat/completions rejected at preflight with 400 unsupported_media, 0 relay calls.
+				imgChatReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+freeTestModel+`","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`))
+				imgChatReq.Header.Set("Authorization", "Bearer "+key)
+				imgChatReq.Header.Set("Content-Type", "application/json")
+				imgChatRec := httptest.NewRecorder()
+				h.ServeHTTP(imgChatRec, imgChatReq)
+				if imgChatRec.Code != http.StatusBadRequest || !strings.Contains(imgChatRec.Body.String(), "unsupported_media") {
+					t.Fatalf("chat image preflight got status=%d body=%s, want 400 unsupported_media", imgChatRec.Code, imgChatRec.Body.String())
+				}
+
+				// Image request on /v1/messages rejected at preflight with 400 unsupported_media, 0 relay calls.
+				imgMsgReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"`+freeTestModel+`","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}`))
+				imgMsgReq.Header.Set("Authorization", "Bearer "+key)
+				imgMsgReq.Header.Set("Content-Type", "application/json")
+				imgMsgReq.Header.Set("anthropic-version", "2023-06-01")
+				imgMsgRec := httptest.NewRecorder()
+				h.ServeHTTP(imgMsgRec, imgMsgReq)
+				if imgMsgRec.Code != http.StatusBadRequest || !strings.Contains(imgMsgRec.Body.String(), "unsupported_media") {
+					t.Fatalf("anthropic image preflight got status=%d body=%s, want 400 unsupported_media", imgMsgRec.Code, imgMsgRec.Body.String())
+				}
+
+				relayMu.Lock()
+				calls := relayCalls
+				relayMu.Unlock()
+				if calls != 0 {
+					t.Fatalf("expected 0 upstream relay calls on preflight rejection, got %d", calls)
+				}
+
+				// Policy reload must preserve freeDiscoveredVision.
+				if err := srv.routerBackend.applyDynamicRoutesWithCommit(nil, nil, srv.policy(), srv.now().UTC(), nil); err != nil {
+					t.Fatalf("applyDynamicRoutesWithCommit: %v", err)
+				}
+				assertVisionState("after-policy-reload")
+
+				// Snapshot reload must preserve freeDiscoveredVision.
+				snapPub, snapPriv, err := ed25519.GenerateKey(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				srv.routerBackend.cfg.SnapshotPublicKeys = map[string]string{"snap-k1": base64.StdEncoding.EncodeToString(snapPub)}
+				snapNow := srv.now().UTC()
+				snapRaw, err := json.Marshal(map[string]any{
+					"schema_version": routerSnapshotSchemaV1,
+					"version":        1,
+					"generated_at":   snapNow.Format(time.RFC3339),
+					"models": []map[string]any{{
+						"id":                      freeTestPaidModel,
+						"upstream_id":             freeTestPaidUpstream,
+						"context_window":          131072,
+						"max_output_tokens":       4096,
+						"vision":                  true,
+						"tools":                   true,
+						"allow_remote_image_urls": true,
+						"upstreams": []map[string]any{
+							{"base_url": relaySrv.URL + "/_relay/or", "upstream_id": freeTestPaidUpstream},
+						},
+					}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				snapSigRaw, _ := json.Marshal(map[string]string{
+					"key_id":           "snap-k1",
+					"signature_base64": base64.StdEncoding.EncodeToString(ed25519.Sign(snapPriv, snapRaw)),
+				})
+				if _, err := srv.routerBackend.reloadSnapshotBytes(snapRaw, snapSigRaw, snapNow, false); err != nil {
+					t.Fatalf("reloadSnapshotBytes: %v", err)
+				}
+				assertVisionState("after-snapshot-reload")
+			})
+		}
+	})
+}
+
+func TestFreeAccessDiscoveredVisionDoesNotWidenAndResolvesCollisions(t *testing.T) {
+	trueVal := true
+	falseVal := false
+
+	// 1. Discovered true never widens paid vision=false.
+	paidNoVision := config.RouterBackendModelConfig{ID: "m", Vision: false}
+	got := applyFreeAccessDiscoveredVision(paidNoVision, &trueVal)
+	if got.Vision {
+		t.Fatal("applyFreeAccessDiscoveredVision widened Vision=false to true")
+	}
+
+	// 2. Discovered true preserves paid vision=true.
+	paidVision := config.RouterBackendModelConfig{ID: "m", Vision: true, AllowRemoteImageURLs: true, InlineRemoteImageURLs: &trueVal}
+	got = applyFreeAccessDiscoveredVision(paidVision, &trueVal)
+	if !got.Vision || !got.AllowRemoteImageURLs || got.InlineRemoteImageURLs == nil || !*got.InlineRemoteImageURLs {
+		t.Fatalf("discovered true altered vision flags: %+v", got)
+	}
+	paidInlineVision := config.RouterBackendModelConfig{ID: "m", Vision: true, InlineRemoteImageURLs: &trueVal}
+	got = applyFreeAccessDiscoveredVision(paidInlineVision, &trueVal)
+	if !got.Vision || !got.EffectiveInlineRemoteImageURLs() {
+		t.Fatalf("discovered true altered inline vision flags: %+v", got)
+	}
+
+	// 3. Discovered false clears all vision flags.
+	got = applyFreeAccessDiscoveredVision(paidVision, &falseVal)
+	if got.Vision || got.AllowRemoteImageURLs || got.InlineRemoteImageURLs != nil || got.EffectiveInlineRemoteImageURLs() {
+		t.Fatalf("discovered false left vision flags set: %+v", got)
+	}
+
+	// 4. Nil leaves paid config unchanged.
+	got = applyFreeAccessDiscoveredVision(paidVision, nil)
+	if !got.Vision || !got.AllowRemoteImageURLs {
+		t.Fatalf("nil discovery altered paid config: %+v", got)
+	}
+
+	// 5. Key lookup precedence and cross-vendor isolation.
+	b := newFreeDiscoveredVisionBuilder()
+	b.add("vendor-a/shared-free", false)
+	b.add("vendor-b/shared-free", true)
+	b.add("vendor-x/exact-wins-free", false)
+	b.add("exact-wins-free", true)
+	b.add("vendor-y/only-prefixed-free", false)
+	b.add("only-bare-free", false)
+	m := b.build()
+
+	assertLookup := func(name string, entry config.RouterBackendFreeAccessModelConfig, want *bool) {
+		t.Helper()
+		res := m.lookup(entry)
+		if want == nil {
+			if res != nil {
+				t.Fatalf("%s: got %v, want nil", name, *res)
+			}
+			return
+		}
+		if res == nil || *res != *want {
+			t.Fatalf("%s: got %v, want %v", name, res, *want)
+		}
+	}
+
+	assertLookup("vendor-a exact", config.RouterBackendFreeAccessModelConfig{ModelID: "shared-free", UpstreamID: "vendor-a/shared-free"}, &falseVal)
+	assertLookup("vendor-b exact", config.RouterBackendFreeAccessModelConfig{ModelID: "shared-free", UpstreamID: "vendor-b/shared-free"}, &trueVal)
+	assertLookup("conflicting bare dropped", config.RouterBackendFreeAccessModelConfig{ModelID: "shared-free", UpstreamID: "shared-free"}, nil)
+	assertLookup("unlisted vendor never bleeds", config.RouterBackendFreeAccessModelConfig{ModelID: "shared-free", UpstreamID: "vendor-c/shared-free"}, nil)
+	assertLookup("exact bare wins over prefixed fallback", config.RouterBackendFreeAccessModelConfig{ModelID: "exact-wins-free", UpstreamID: "exact-wins-free"}, &trueVal)
+	assertLookup("prefixed discovered matches bare config", config.RouterBackendFreeAccessModelConfig{ModelID: "only-prefixed-free", UpstreamID: "only-prefixed-free"}, &falseVal)
+	assertLookup("prefixed discovered does not bleed into different vendor upstream", config.RouterBackendFreeAccessModelConfig{ModelID: "only-prefixed-free", UpstreamID: "other/only-prefixed-free"}, nil)
+	assertLookup("bare discovered matches vendor-prefixed upstream", config.RouterBackendFreeAccessModelConfig{ModelID: "alias-free", UpstreamID: "vendor/only-bare-free"}, &falseVal)
+
+	// 6. First-seen wins for duplicate exact keys.
+	b2 := newFreeDiscoveredVisionBuilder()
+	b2.add("vendor-a/dup-free", false)
+	b2.add("vendor-a/dup-free", true)
+	m2 := b2.build()
+	res := m2.lookup(config.RouterBackendFreeAccessModelConfig{ModelID: "dup-free", UpstreamID: "vendor-a/dup-free"})
+	if res == nil || *res {
+		t.Fatalf("first-seen duplicate exact key got %v, want false", res)
 	}
 }

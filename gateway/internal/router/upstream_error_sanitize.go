@@ -56,6 +56,8 @@ var (
 	internalUnambiguousSubS = []string{"seller", "upstream", "provider", "exchange", "macprovider", "routed_backend", "routed backend", "no_eligible_offer"}
 )
 
+const unsupportedImageInputMessage = "Image input is not supported for this model."
+
 func containsInternalRoutingTerm(s string) bool {
 	if s == "" {
 		return false
@@ -486,6 +488,8 @@ func canonicalMessageForCodeOrStatus(status int, code string) string {
 		return "Free capacity is unavailable right now. Use the paid model instead."
 	case "tool_calls_dropped":
 		return "The model's tool calls were all dropped"
+	case "unsupported_media":
+		return unsupportedImageInputMessage
 	case "overloaded_error":
 		return "Service is temporarily busy. Please try again shortly."
 	default:
@@ -754,7 +758,14 @@ func sanitizeErrorEnvelopeWithOptions(status int, body []byte, opts sanitizeErro
 		if codeStr, ok := env.Error.Code.(string); ok {
 			rawCode = strings.TrimSpace(codeStr)
 		}
-		if errorCodeSlugRE.MatchString(rawCode) && isCanonicalErrorCode(rawCode, opts.TrustGatewayCodes) {
+		if (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) && rawCode == "image_input_unsupported" {
+			outStatus = http.StatusBadRequest
+			safeCode = "unsupported_media"
+			safeType = "invalid_request_error"
+			safeMsg = unsupportedImageInputMessage
+			safeParam = nil
+			retryable = false
+		} else if errorCodeSlugRE.MatchString(rawCode) && isCanonicalErrorCode(rawCode, opts.TrustGatewayCodes) {
 			safeCode = rawCode
 			safeType = normalizeCanonicalErrorType(env.Error.Type, safeCode, status)
 			safeParam = sanitizeErrorParam(env.Error.Param)

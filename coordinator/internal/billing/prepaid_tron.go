@@ -1,11 +1,13 @@
 package billing
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 )
@@ -34,7 +36,9 @@ type TronDepositAddress struct {
 	CreatedAtUTC    string `json:"created_at_utc"`
 	IsIdle          bool   `json:"-"`
 	// ViewedAtUTC is set by RecentlyViewedTronDepositAddresses.
-	ViewedAtUTC string `json:"-"`
+	ViewedAtUTC  string `json:"-"`
+	checkedAtUTC string
+	overdue      time.Duration
 }
 
 func tronTxHashKey(txidLower string) string {
@@ -156,32 +160,59 @@ const tronIdleWatchShare = 4
 // farFutureStamp sorts after every stored timestamp.
 const farFutureStamp = "9999"
 
-// RecentlyViewedTronDepositAddresses returns up to limit Tron deposit addresses
-// for bounded background polling. Addresses viewed since activeSince are always
-// due and come first. Older ones, back to since, are due only when their last
-// check is before idleCheckedBefore. Each group is in least-recently-checked
-// order.
-func (s *Store) RecentlyViewedTronDepositAddresses(ctx context.Context, since, activeSince, idleCheckedBefore time.Time, limit int) ([]TronDepositAddress, error) {
+// TronWatchDue says which watched Tron addresses a background poll picks up.
+// Addresses viewed since ActiveSince are always due. Idle ones viewed since
+// RecentSince are due when last checked before RecentCheckedBefore, and older
+// ones, back to Since, when last checked before OldCheckedBefore.
+type TronWatchDue struct {
+	ActiveSince         time.Time
+	RecentSince         time.Time
+	RecentCheckedBefore time.Time
+	Since               time.Time
+	OldCheckedBefore    time.Time
+}
+
+// RecentlyViewedTronDepositAddresses returns up to limit due Tron deposit
+// addresses for bounded background polling. Active ones come first, in
+// least-recently-checked order. The others follow, longest overdue first, so
+// that recent addresses cannot hold up old ones.
+func (s *Store) RecentlyViewedTronDepositAddresses(ctx context.Context, due TronWatchDue, limit int) ([]TronDepositAddress, error) {
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
-	activeFrom := activeSince.UTC().Format(time.RFC3339Nano)
+	stamp := func(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+	activeFrom, recentFrom := stamp(due.ActiveSince), stamp(due.RecentSince)
 	active, err := s.listTronWatch(ctx, activeFrom, farFutureStamp, farFutureStamp, limit, false)
 	if err != nil {
 		return nil, err
 	}
-	idle, err := s.listTronWatch(ctx, since.UTC().Format(time.RFC3339Nano), activeFrom,
-		idleCheckedBefore.UTC().Format(time.RFC3339Nano), limit, true)
+	idle, err := s.listTronWatch(ctx, recentFrom, activeFrom, stamp(due.RecentCheckedBefore), limit, true)
 	if err != nil {
 		return nil, err
 	}
+	old, err := s.listTronWatch(ctx, stamp(due.Since), recentFrom, stamp(due.OldCheckedBefore), limit, true)
+	if err != nil {
+		return nil, err
+	}
+	setOverdue := func(list []TronDepositAddress, checkedBefore time.Time) {
+		for i := range list {
+			// An unreadable time counts as never checked; the next check
+			// replaces it.
+			checked, _ := time.Parse(time.RFC3339Nano, list[i].checkedAtUTC)
+			list[i].overdue = checkedBefore.Sub(checked)
+		}
+	}
+	setOverdue(idle, due.RecentCheckedBefore)
+	setOverdue(old, due.OldCheckedBefore)
+	idle = append(idle, old...)
+	slices.SortStableFunc(idle, func(a, b TronDepositAddress) int { return cmp.Compare(b.overdue, a.overdue) })
 	active = active[:min(len(active), limit-min(len(idle), limit/tronIdleWatchShare))]
 	return append(active, idle[:min(len(idle), limit-len(active))]...), nil
 }
 
 func (s *Store) listTronWatch(ctx context.Context, viewedFrom, viewedBefore, checkedBefore string, limit int, isIdle bool) ([]TronDepositAddress, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.created_at_utc, viewed_at_utc
+SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.created_at_utc, viewed_at_utc, checked_at_utc
   FROM (
         SELECT account_id, checked_at_utc, viewed_at_utc
           FROM prepaid_tron_watch
@@ -199,7 +230,7 @@ SELECT a.account_id, a.derivation_index, a.tron_address, a.tron_hex_address, a.c
 	for rows.Next() {
 		var a TronDepositAddress
 		var idx int64
-		if err := rows.Scan(&a.AccountID, &idx, &a.TronAddress, &a.TronHexAddress, &a.CreatedAtUTC, &a.ViewedAtUTC); err != nil {
+		if err := rows.Scan(&a.AccountID, &idx, &a.TronAddress, &a.TronHexAddress, &a.CreatedAtUTC, &a.ViewedAtUTC, &a.checkedAtUTC); err != nil {
 			return nil, err
 		}
 		a.DerivationIndex = uint32(idx)

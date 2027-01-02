@@ -43,6 +43,7 @@ type mockTronRPCState struct {
 	hangTx        map[string]bool   // lookups of these txids never answer
 	limited       bool              // refuse requests once allowance is used up
 	refuseListOf  string            // always refuse to list this address
+	failListOf    map[string]bool   // listings of these addresses always fail
 	allowance     int
 	served        int
 	refused       int
@@ -121,7 +122,7 @@ func newMockTronRPCServer(t *testing.T, state *mockTronRPCState) *httptest.Serve
 			trimmed := strings.TrimPrefix(r.URL.Path, "/v1/accounts/")
 			addr := strings.TrimSuffix(trimmed, "/transactions/trc20")
 			state.mu.RLock()
-			if state.recentErr {
+			if state.recentErr || state.failListOf[addr] {
 				state.mu.RUnlock()
 				http.Error(w, "unavailable", http.StatusServiceUnavailable)
 				return
@@ -852,7 +853,7 @@ func TestTronDeposits_WatchWindowSlowsThenEnds(t *testing.T) {
 	}
 	due := func(now time.Time) bool {
 		t.Helper()
-		got, err := store.RecentlyViewedTronDepositAddresses(ctx, now.Add(-tronWatchWindow), now.Add(-tronActiveWindow), now.Add(-tronIdleCheckInterval), tronWatchPerTick)
+		got, err := store.RecentlyViewedTronDepositAddresses(ctx, tronWatchDue(now), tronWatchPerTick)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -866,7 +867,11 @@ func TestTronDeposits_WatchWindowSlowsThenEnds(t *testing.T) {
 		{"active, just checked", time.Hour, 20 * time.Second, true},
 		{"idle, just checked", 3 * time.Hour, 20 * time.Second, false},
 		{"idle, checked 11 minutes ago", 3 * time.Hour, 11 * time.Minute, true},
-		{"six days old", 6 * 24 * time.Hour, 11 * time.Minute, true},
+		{"23 hours old, checked 11 minutes ago", 23 * time.Hour, 11 * time.Minute, true},
+		{"25 hours old, checked 11 minutes ago", 25 * time.Hour, 11 * time.Minute, false},
+		{"25 hours old, checked 61 minutes ago", 25 * time.Hour, 61 * time.Minute, true},
+		{"six days old, checked 59 minutes ago", 6 * 24 * time.Hour, 59 * time.Minute, false},
+		{"six days old, checked 61 minutes ago", 6 * 24 * time.Hour, 61 * time.Minute, true},
 		{"over seven days old", 7*24*time.Hour + time.Minute, time.Hour, false},
 	} {
 		now := viewed.Add(tc.age)
@@ -899,7 +904,7 @@ func TestTronDeposits_OpenAddressIsCheckedBeforeIdleBacklog(t *testing.T) {
 	add("open0", now)
 	poll := func() (open, idle int) {
 		t.Helper()
-		got, err := store.RecentlyViewedTronDepositAddresses(ctx, now.Add(-tronWatchWindow), now.Add(-tronActiveWindow), now.Add(-tronIdleCheckInterval), tronWatchPerTick)
+		got, err := store.RecentlyViewedTronDepositAddresses(ctx, tronWatchDue(now), tronWatchPerTick)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -927,7 +932,7 @@ func TestTronDeposits_OpenAddressIsCheckedBeforeIdleBacklog(t *testing.T) {
 	for i := 1; i < 30; i++ {
 		add(fmt.Sprintf("open%d", i), now)
 	}
-	now = now.Add(tronIdleCheckInterval)
+	now = now.Add(tronRecentCheckInterval)
 	if open, idle := poll(); open != 15 || idle != 5 {
 		t.Fatalf("checked %d open and %d idle addresses, want 15 and 5", open, idle)
 	}
@@ -2043,5 +2048,128 @@ func TestTronRequestPace_QueuedRequestWaitsForAPauseThatStartsLater(t *testing.T
 	defer cancel()
 	if err := p.wait(ctx); !errors.Is(err, errTronNoTurn) {
 		t.Fatalf("err = %v, want no turn", err)
+	}
+}
+
+func TestTronDeposits_OldAddressIsFollowedClosely(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+	}{
+		{"old", 3 * 24 * time.Hour},
+		{"becomes old while confirming", tronRecentWindow - 10*time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sim := newTronDepositSim(t)
+			address := sim.open("acct_old")
+			sim.now = sim.now.Add(tc.age)
+			sim.pay(address, simTxID("a", 1), simConfirmingBlock, sim.s1, sim.s2)
+			sim.tick()
+			for _, st := range []*mockTronRPCState{sim.s1, sim.s2} {
+				st.mu.Lock()
+				st.headBlock = simConfirmingBlock + 100
+				st.mu.Unlock()
+			}
+			sim.now = sim.now.Add(20 * time.Second)
+			sim.tick()
+			if got := sim.paid("acct_old"); got != 10_000_000 {
+				t.Fatalf("PaidCredits = %d one tick later, want 10000000", got)
+			}
+		})
+	}
+	t.Run("failed check is repeated after a minute", func(t *testing.T) {
+		sim := newTronDepositSim(t)
+		address := sim.open("acct_old")
+		sim.now = sim.now.Add(3 * 24 * time.Hour)
+		sim.pay(address, simTxID("a", 1), simFinalBlock, sim.s1, sim.s2)
+		sim.s1.recentErr, sim.s2.recentErr = true, true
+		sim.tick()
+		sim.s1.recentErr, sim.s2.recentErr = false, false
+		sim.now = sim.now.Add(61 * time.Second)
+		sim.tick()
+		if got := sim.paid("acct_old"); got != 10_000_000 {
+			t.Fatalf("PaidCredits = %d a minute later, want 10000000", got)
+		}
+	})
+}
+
+// Providers limit requests per day. This counts the scheduled listings of a
+// sample load: addresses opened once, every check successful.
+func TestTronDeposits_ScheduledListingsPerDayStayBounded(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	start := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	derive := func(i uint32) (string, string, error) {
+		return fmt.Sprintf("T%d", i), fmt.Sprintf("41%d", i), nil
+	}
+	// Count the last day.
+	const perDay, days = 10, 8
+	opened, listings := 0, 0
+	for now := start; now.Before(start.Add(days * 24 * time.Hour)); now = now.Add(time.Minute) {
+		for opened < perDay*days && !start.Add(time.Duration(opened)*24*time.Hour/perDay).After(now) {
+			if _, err := store.GetOrCreateTronDepositAddress(ctx, fmt.Sprintf("acct_%d", opened), derive, now); err != nil {
+				t.Fatal(err)
+			}
+			opened++
+		}
+		got, err := store.RecentlyViewedTronDepositAddresses(ctx, tronWatchDue(now), tronWatchPerTick)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range got {
+			if !now.Before(start.Add((days - 1) * 24 * time.Hour)) {
+				listings++
+				if !a.IsIdle { // checked every tick
+					listings += int(time.Minute/chargeInterval) - 1
+				}
+			}
+			if err := store.TouchTronDepositWatchCheck(ctx, a.AccountID, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// 360 + 132 + 144 per address, and 1,224 with a check every 10 minutes.
+	if perAddress := listings / perDay; perAddress < 500 || perAddress > 700 {
+		t.Fatalf("%d listings per address, want 500 to 700", perAddress)
+	}
+}
+
+func TestTronDeposits_FailingRecentAddressesDoNotHoldUpOldOnes(t *testing.T) {
+	sim := newTronDepositSim(t)
+	sim.s2.recentErr = true
+	old := sim.open("acct_old")
+	sim.now = sim.now.Add(3 * 24 * time.Hour)
+	// The listing of every recent address keeps failing.
+	sim.s1.failListOf = map[string]bool{}
+	for i := range 6 {
+		sim.s1.failListOf[sim.open(fmt.Sprintf("acct_recent_%d", i))] = true
+	}
+	sim.now = sim.now.Add(3 * time.Hour)
+	sim.pay(old, simTxID("a", 1), simFinalBlock, sim.s1, sim.s2)
+	for range 12 {
+		sim.tick()
+		sim.now = sim.now.Add(20 * time.Second)
+	}
+	if got := sim.paid("acct_old"); got != 10_000_000 {
+		t.Fatalf("PaidCredits = %d after 4 minutes, want 10000000", got)
+	}
+}
+
+func TestTronDeposits_FailedCheckJustBeforeTheHourlyIntervalIsRepeatedSoon(t *testing.T) {
+	for before := 50 * time.Second; before <= 90*time.Second; before += 5 * time.Second {
+		sim := newTronDepositSim(t)
+		address := sim.open("acct_a")
+		sim.now = sim.now.Add(tronRecentWindow - before)
+		sim.pay(address, simTxID("a", 1), simFinalBlock, sim.s1, sim.s2)
+		sim.s1.recentErr, sim.s2.recentErr = true, true
+		sim.tick()
+		sim.s1.recentErr, sim.s2.recentErr = false, false
+		for range 6 {
+			sim.now = sim.now.Add(20 * time.Second)
+			sim.tick()
+		}
+		if got := sim.paid("acct_a"); got != 10_000_000 {
+			t.Errorf("failed %v before: PaidCredits = %d two minutes later, want 10000000", before, got)
+		}
 	}
 }

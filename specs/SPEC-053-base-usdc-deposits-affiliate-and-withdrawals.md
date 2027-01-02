@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.12
+**Version:** 0.3.13
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.12",
+  "version": "0.3.13",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -354,9 +354,11 @@ USDT on Tron (6 decimals; `1 USDT base unit = 1 credit = $0.000001`):
     wall-clock verification budgets so Tron polling cannot stall
     `ChargePrepaidHolds`, x402 reconciliation, or Base deposit scanning. It
     checks an address every tick for 2 hours after the buyer last opened it,
-    then every 10 minutes for 7 days, and every tick while a transfer to it is
+    then every 10 minutes until 24 hours have passed since then, then every
+    hour until 7 days have passed (v0.3.13), and every tick while a transfer to it is
     confirming. When more addresses are due than fit in a tick, the recently
-    opened ones go first and a quarter of the tick is kept for the others.
+    opened ones go first and a quarter of the tick is kept for the others,
+    longest overdue first.
     An address that is not checked every tick is checked again after a minute
     when a check could not decide every listed transfer. The first
     address checked moves behind the other due addresses even when time runs
@@ -370,7 +372,7 @@ USDT on Tron (6 decimals; `1 USDT base unit = 1 credit = $0.000001`):
     missing on an endpoint, logs one warning with counts
     (v0.3.10).
   - Tron endpoints limit requests per second. Requests to one endpoint start
-    at least 350 ms apart, and after an HTTP 429 no request is sent to it until
+    at least 600 ms apart, and after an HTTP 429 no request is sent to it until
     the time it asked for has passed (at most a minute). A refused listing ends
     the checks of that group (recently opened addresses, or the others) for the
     pass, and the address keeps its place unless it was the first one checked.

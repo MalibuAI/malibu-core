@@ -140,6 +140,12 @@ func TestSettlementQuarantineWatermark_ReceiptRewriteQueues(t *testing.T) {
 			t.Fatalf("receipt rewrite of credit %d (at or below the watermark) queued %d rows, want 1", id, got)
 		}
 	}
+	// A rewrite whose split adds up is queued too, passes, and leaves the queue.
+	atWatermark := creditID(t, store, "wm-at-watermark")
+	good := verifiedReceiptCreditPlan{result: BilledRow{GrossCredits: 500, ProviderCredits: 450, OperatorCredits: 50, UsageSource: "provider_reported", FaultFlag: "none"}}
+	if ok, err := applyVerifiedReceiptCreditTx(ctx, store.db, atWatermark, good); err != nil || !ok || recheckQueued(t, store, atWatermark) != 1 {
+		t.Fatalf("passing receipt rewrite: ok=%v err=%v queued=%d", ok, err, recheckQueued(t, store, atWatermark))
+	}
 	// Written outside the queueing writers: not queued, and not re-read.
 	unqueuedSplit, unqueuedConflict := creditID(t, store, "wm-unqueued-split"), creditID(t, store, "wm-unqueued-conflict")
 	if _, err := store.db.Exec(`UPDATE ledger_operator_credits SET operator_credits = 7 WHERE request_credit_id = ?`, unqueuedSplit); err != nil {
@@ -178,18 +184,24 @@ func TestSettlementQuarantineWatermark_QueuedConflictingLink(t *testing.T) {
 	end := start.AddDate(0, 0, 7)
 	cfg := immatureCfg()
 	insertCreditWithOperator(t, store.db, "wm-link", "provider-a", start.Add(time.Hour), 500)
+	insertCreditWithOperator(t, store.db, "wm-link-later", "provider-a", end.Add(time.Hour), 500)
+	if err := store.RunSettlement(ctx, cfg, end, end.AddDate(0, 0, 7)); err != nil {
+		t.Fatal(err)
+	}
+	id, later := creditID(t, store, "wm-link"), creditID(t, store, "wm-link-later")
+	for _, c := range []int64{id, later} {
+		if _, err := store.db.Exec(`UPDATE ledger_request_credits SET settlement_id = 999 WHERE id = ?`, c); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`INSERT INTO ledger_settlement_quarantine_recheck (request_credit_id) VALUES (?)`, c); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := store.RunSettlement(ctx, cfg, start, end); err != nil {
 		t.Fatal(err)
 	}
-	id := creditID(t, store, "wm-link")
-	if _, err := store.db.Exec(`UPDATE ledger_request_credits SET settlement_id = 999 WHERE id = ?`, id); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.db.Exec(`INSERT INTO ledger_settlement_quarantine_recheck (request_credit_id) VALUES (?)`, id); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.RunSettlement(ctx, cfg, start, end); err != nil {
-		t.Fatal(err)
+	if got := scalar(t, store.db, `SELECT quarantined FROM ledger_request_credits WHERE id = ?`, later); got != 0 {
+		t.Fatal("older window's run quarantined a queued credit after its window end")
 	}
 	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE id = ? AND quarantined = 1 AND quarantine_reason = 'conflicting_settlement_id'`, id); got != 1 {
 		t.Fatal("queued credit with a stray settlement link not quarantined")

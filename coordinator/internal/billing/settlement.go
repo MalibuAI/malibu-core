@@ -38,7 +38,8 @@ var ErrSettlementCatchUpIncomplete = errors.New("settlement catch-up has more un
 // run follows the credits written since the last one, not the ledger. A new
 // writer that changes a checked credit's credits, operator rows, settled
 // state or settlement link must queue it too. After a manual repair of the
-// ledger, delete the watermark row: the next run sweeps every credit again.
+// ledger, or after an older binary ran (it does not queue), delete the
+// watermark row: the next run sweeps every credit again.
 const (
 	settlementQuarantineWatermarkReadSQL = `SELECT COALESCE((SELECT checked_through_credit_id FROM ledger_settlement_quarantine_watermark WHERE id = 1), 0)`
 

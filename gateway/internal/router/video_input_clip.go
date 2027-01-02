@@ -138,7 +138,7 @@ func (s *Server) readInputClip(w http.ResponseWriter, r *http.Request, part io.R
 	now := s.now().UTC()
 	if until, ok := s.inputClips.cooledUntil(accountID, now); ok {
 		return nil, 0, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "rate_limited",
-			msg: fmt.Sprintf("input_video uploads from this account are paused after a failed upload; retry in %d s", int64(until.Sub(now)/time.Second)+1)}
+			msg: fmt.Sprintf("input_video uploads from this account are paused after a recent input_video request was refused or its upload broke off; retry in %d s", int64(until.Sub(now)/time.Second)+1)}
 	}
 	h := s.inputClips.reserveWith(accountID, s.routerBackend.cfg.VideoInputTotalBytes(), now, s.inputClipLimits(r.ContentLength))
 	if h == nil {
@@ -153,7 +153,8 @@ func (s *Server) readInputClip(w http.ResponseWriter, r *http.Request, part io.R
 		size = r.ContentLength
 	}
 	rc := http.NewResponseController(w)
-	end := time.Now().Add(inputClipReadBudget(size))
+	budget := inputClipReadBudget(size)
+	end := time.Now().Add(budget)
 	var deadline time.Time
 	arm := func() {
 		deadline = time.Now().Add(inputClipProgressWindow)
@@ -180,7 +181,9 @@ func (s *Server) readInputClip(w http.ResponseWriter, r *http.Request, part io.R
 		// that never finish cannot keep the store full.
 		s.inputClips.coolDown(accountID, s.now().UTC().Add(inputClipSlowCooldown))
 		if errors.Is(rerr, os.ErrDeadlineExceeded) || !time.Now().Before(deadline) {
-			return h, 0, &imageRequestError{status: http.StatusRequestTimeout, typ: "invalid_request_error", code: "request_timeout", msg: "input_video upload was too slow"}
+			return h, 0, &imageRequestError{status: http.StatusRequestTimeout, typ: "invalid_request_error", code: "request_timeout",
+				msg: fmt.Sprintf("input_video upload was too slow: keep sending at least %d KiB every %s and finish the %.1f MB upload within %s (at least %d KiB/s)",
+					inputClipProgressBytes>>10, inputClipProgressWindow, float64(size)/(1<<20), budget.Round(time.Millisecond), inputClipMinRate>>10)}
 		}
 		return h, 0, badImageRequest("request body must be multipart form fields model, prompt, and optional seconds, size and input_video")
 	}

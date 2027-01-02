@@ -565,15 +565,17 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	w.Header().Del("Connection")
 	// Held frames are dropped on every path but a successful upstream
 	// create, which hands them to the job.
-	keepRef, clipBound := false, false
+	// clipCool is whether a clip that does not become a job cools the
+	// account down: a refusal of the buyer's request does (key, limits,
+	// a refused admit, an upstream 4xx), a fault on this side does not
+	// (store, journal or billing unavailable, an upstream 5xx).
+	keepRef, clipCool := false, true
 	defer func() {
 		if !keepRef {
 			s.inputRefs.release(req.ref)
 			s.inputRefs.release(req.endRef)
 			s.inputClips.release(req.clip)
-			if req.clip != nil && !clipBound {
-				// Refused before it became a job (key, limits, admit):
-				// a failed upstream create is not the buyer's doing.
+			if req.clip != nil && clipCool {
 				s.coolDownRefusedClip(validation.AccountID, req.clipAt)
 			}
 		}
@@ -602,15 +604,18 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	perAccount, total := s.routerBackend.cfg.VideoActivePerAccount(), s.routerBackend.cfg.VideoActiveJobs()
 	acct, all, err := vs.CountOpenVideoJobs(r.Context(), validation.AccountID)
 	if err != nil {
+		clipCool = false
 		writeVideoStoreUnavailable(w)
 		return
 	}
 	if acct >= perAccount || all >= total {
+		clipCool = acct >= perAccount
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "routed_backend_busy", "Too many video jobs in progress; retry when one finishes")
 		return
 	}
 	created, cancelled, err := vs.CountRecentVideoJobs(r.Context(), validation.AccountID, now.Add(-time.Hour))
 	if err != nil {
+		clipCool = false
 		writeVideoStoreUnavailable(w)
 		return
 	}
@@ -621,12 +626,14 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	untrack := s.trackMediaJob(requestID)
 	defer untrack()
 	if !s.mediaJournalHasRoom() {
+		clipCool = false
 		slog.Error("settlement journal is near its byte cap; refusing new media jobs so chat and routed settlement keep their journal",
 			"account_id", validation.AccountID, "request_id", requestID)
 		writeVideoBillingError(w, mediaBillingUnavailable())
 		return
 	}
 	if err := s.writeMediaAdmitEffect(admitReq); err != nil {
+		clipCool = false
 		slog.Error("media admit journal write failed; refusing the video job before admission",
 			"account_id", validation.AccountID, "request_id", requestID, "error", err)
 		writeVideoBillingError(w, mediaBillingUnavailable())
@@ -642,10 +649,12 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 			s.rememberMediaRefusal(admitReq, berr)
 		}
 		s.countMediaRefusal(validation.AccountID)
+		clipCool = berr.status < http.StatusInternalServerError
 		writeVideoBillingError(w, berr)
 		return
 	}
 	if strings.TrimSpace(hold.HoldID) == "" || hold.Status != "active" || hold.MaxUnits != int64(req.seconds) {
+		clipCool = false
 		if hold.HoldID != "" && hold.Status == "active" {
 			s.closeMediaHold(r.Context(), validation.AccountID, requestID, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: "failed"})
 		}
@@ -670,6 +679,7 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	ctx := context.WithoutCancel(r.Context())
 	inserted, err := vs.InsertVideoJob(ctx, job, perAccount, total)
 	if err != nil || !inserted {
+		clipCool = false
 		s.closeMediaHold(ctx, validation.AccountID, requestID, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: "failed"})
 		if err != nil {
 			slog.Error("video job row write failed; the hold was refunded", "account_id", validation.AccountID, "request_id", requestID, "error", err)
@@ -693,7 +703,6 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	}
 	if req.clip != nil {
 		s.inputClips.bind(req.clip, job.JobID)
-		clipBound = true
 	}
 
 	createTimeout := videoUpstreamCreateTimeout
@@ -710,10 +719,16 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 		// for it: refund. A refused create counts toward the account's
 		// refusal budget, like a refused admit.
 		s.countMediaRefusal(validation.AccountID)
+		// An upstream 4xx refused the buyer's clip or request; a 5xx or
+		// timeout is not the buyer's doing.
+		clipCool = upErr.status < http.StatusInternalServerError
 		s.decideVideoClose(ctx, vs, &job, "failed", upErr.code)
 		writeError(w, upErr.status, upErr.typ, upErr.code, upErr.msg)
 		return
 	}
+	// The upstream made the job: whatever happens to the row now is not
+	// a refusal of the clip.
+	clipCool = false
 	next := job
 	next.UpstreamID = createdUp.id
 	next.Status = createdUp.status

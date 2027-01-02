@@ -1125,7 +1125,7 @@ func TestVideoInputClipTrickleThenAbort(t *testing.T) {
 	waitClips(t, vr, 0)
 	// The aborting account is cooled down for the full time, and told so.
 	rec := vr.createWithClip(t, testClipMP4(5000, 0))
-	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "paused after a failed upload; retry in 601 s") {
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "paused after a recent input_video request was refused or its upload broke off; retry in 601 s") {
 		t.Fatalf("aborting account right after: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := vr.createWithClipKey(t, otherKey, testClipMP4(5000, 0)); rec.Code != http.StatusOK {
@@ -1167,10 +1167,11 @@ func TestVideoInputClipSlowCompleteUploadRefused(t *testing.T) {
 				break
 			}
 		}
-		_, _ = w.Write(append([]byte("\r\n"), tail.Bytes()...))
+		// Close writes the closing boundary, CRLF first.
+		_, _ = w.Write(tail.Bytes())
 		_ = w.Close()
 	})
-	if c := <-status; c != 0 && c != http.StatusRequestTimeout {
+	if c := <-status; c != http.StatusRequestTimeout {
 		t.Fatalf("slow complete upload answered %d", c)
 	}
 	if d := time.Since(start); d > 3*time.Second {
@@ -1206,7 +1207,7 @@ func TestVideoInputClipDeclaredSizeFloor(t *testing.T) {
 		tail.Reset()
 		_ = mw.SetBoundary(mwBoundary(string(head)))
 		_ = mw.Close()
-		return append([]byte("\r\n"), tail.Bytes()...)
+		return append([]byte{}, tail.Bytes()...) // Close begins with CRLF
 	}
 	status := slowClipUploadLen(t, ts, vr.key, func(head []byte) int64 {
 		return int64(len(head) + len(clip) + len(trailer(head)))
@@ -1223,7 +1224,7 @@ func TestVideoInputClipDeclaredSizeFloor(t *testing.T) {
 		_, _ = w.Write(end)
 		_ = w.Close()
 	})
-	if c := <-status; c != 0 && c != http.StatusRequestTimeout {
+	if c := <-status; c != http.StatusRequestTimeout {
 		t.Fatalf("slow declared upload answered %d", c)
 	}
 	waitClips(t, vr, 0)
@@ -1271,4 +1272,66 @@ func TestVideoInputClipFFmpegFiles(t *testing.T) {
 			t.Fatalf("%s: admits %+v creates %+v; want %d s", name, vr.admits, vr.up.creates, want)
 		}
 	}
+}
+
+// The cooldown after a refused clip is 4 x the time its reservation was
+// held: an upload that takes 30 s (on the server clock) and is then
+// refused by the probe cools its account down for 2 min.
+func TestVideoInputClipRefusedCooldownScalesWithHold(t *testing.T) {
+	vr := clipRig(t)
+	ts := httptest.NewServer(vr.srv.Handler())
+	t.Cleanup(ts.Close)
+	junk := bytes.Repeat([]byte("not a video "), 64)
+	var tail bytes.Buffer
+	mw := multipart.NewWriter(&tail)
+	status := slowClipUpload(t, ts, vr.key, func(w *io.PipeWriter, head []byte) {
+		_ = mw.SetBoundary(mwBoundary(string(head)))
+		_ = mw.Close()
+		_, _ = w.Write(append(head, junk[:100]...))
+		// Reserved; 30 s pass on the server clock before the rest.
+		waitClips(t, vr, 1)
+		vr.advance(30 * time.Second)
+		_, _ = w.Write(junk[100:])
+		_, _ = w.Write(tail.Bytes())
+		_ = w.Close()
+	})
+	if c := <-status; c != http.StatusBadRequest {
+		t.Fatalf("junk clip answered %d", c)
+	}
+	waitClips(t, vr, 0)
+	vr.passClipCooldown(t, "acct-img", 4*30*time.Second)
+}
+
+// After the job row is written, an upstream 4xx refused the buyer's clip
+// or request and cools the account down; a fault on this side (billing
+// unavailable, an upstream 5xx) does not.
+func TestVideoInputClipCooldownOnlyForBuyerRefusals(t *testing.T) {
+	t.Run("upstream refuses the clip", func(t *testing.T) {
+		vr := clipRig(t)
+		vr.up.createCode = http.StatusBadRequest
+		vr.up.createErrBody = `{"error":{"code":"video_input_rejected"}}`
+		if rec := vr.createWithClip(t, testClipMP4(5000, 0)); rec.Code != http.StatusBadRequest {
+			t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+		}
+		vr.passClipCooldown(t, "acct-img", inputClipRefusedCooldown)
+	})
+	t.Run("upstream 502", func(t *testing.T) {
+		vr := clipRig(t)
+		vr.up.createCode = http.StatusBadGateway
+		if rec := vr.createWithClip(t, testClipMP4(5000, 0)); rec.Code == http.StatusOK {
+			t.Fatal("create succeeded")
+		}
+		vr.assertNoClipCooldown(t, "acct-img")
+	})
+	t.Run("billing unavailable", func(t *testing.T) {
+		vr := clipRig(t)
+		vr.admitFn = func(mediaBillingAdmitRequest, int) (int, any) {
+			return http.StatusServiceUnavailable, map[string]any{"error": map[string]string{"code": "unavailable", "message": "unavailable"}}
+		}
+		if rec := vr.createWithClip(t, testClipMP4(5000, 0)); rec.Code == http.StatusOK || len(vr.up.creates) != 0 {
+			t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
+		}
+		assertInputClipsEmpty(t, vr, "after billing unavailable")
+		vr.assertNoClipCooldown(t, "acct-img")
+	})
 }

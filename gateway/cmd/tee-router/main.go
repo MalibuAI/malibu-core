@@ -534,7 +534,11 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	defer clear(plainBody)
+	// A closure, not defer clear(plainBody): the deferred call must see the
+	// variable, so setting plainBody = nil below lets the buffer go while a
+	// streamed answer is still being relayed, and every earlier return
+	// (and a panic) still zeroes it.
+	defer func() { clear(plainBody) }()
 
 	// A gated request (gateway hop header, set for every gated key) is
 	// sealed chat only, with reply text only.
@@ -628,8 +632,15 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path, plainBody, expectedModel, upstreamModel, maxOutputCap, tr.strictZDR || isEncrypted,
 		loopbackUpstream, cacheSalt,
 	)
+	if testHookRequestBuffers != nil {
+		testHookRequestBuffers(plainBody, preparedBody)
+	}
 	clear(plainBody)
-	defer clear(preparedBody)
+	plainBody = nil
+	// As above: a closure, so releasing preparedBody below also ends this
+	// defer's hold on it. It zeroes the body on every return before the
+	// upstream call.
+	defer func() { clear(preparedBody) }()
 	if status != 0 {
 		writeJSONError(w, status, "invalid_request_error", errCode, errMsg)
 		return
@@ -646,12 +657,25 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	if attestedMode {
 		var ok bool
 		upResp, evidence, ok = tr.doAttested(w, r, preparedBody, isStream)
+		// The adapter does not retain Body after Do returns
+		// (attestedupstream.Request), so the prompt is zeroed and dropped
+		// before the answer is relayed.
+		clear(preparedBody)
+		preparedBody = nil
 		if !ok {
 			return
 		}
 	} else {
+		// From here the transport may still be reading the body after the
+		// response headers arrive: upBody zeroes it once the transport has
+		// closed every reader of it (upstream_body.go), and preparedBody
+		// stops referring to it.
+		upBody := newZeroingUpstreamBody(preparedBody)
+		preparedBody = nil
+		defer upBody.release()
 		var sent bool
-		upResp, sent = tr.doPlainUpstream(w, r, activeUpstreamBase, preparedBody, isStream, isEncrypted)
+		upResp, sent = tr.doPlainUpstream(w, r, activeUpstreamBase, upBody, isStream, isEncrypted)
+		upBody.release()
 		if !sent {
 			return
 		}
@@ -660,9 +684,10 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	tr.relayInferenceResponse(w, upResp, evidence, id, respCtx, isEncrypted, isStream, expectedModel)
 }
 
-// doPlainUpstream forwards preparedBody to the configured upstream URL. On
-// failure it has already written the error.
-func (tr *teeRouter) doPlainUpstream(w http.ResponseWriter, r *http.Request, activeUpstreamBase *url.URL, preparedBody []byte, isStream, isEncrypted bool) (*http.Response, bool) {
+// doPlainUpstream forwards the prepared body to the configured upstream URL.
+// On failure it has already written the error. It does not release body; the
+// caller does once the response (or the failure) is in hand.
+func (tr *teeRouter) doPlainUpstream(w http.ResponseWriter, r *http.Request, activeUpstreamBase *url.URL, body *zeroingUpstreamBody, isStream, isEncrypted bool) (*http.Response, bool) {
 	if activeUpstreamBase == nil {
 		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_unavailable", "Inference enclave backend unavailable")
 		return nil, false
@@ -670,10 +695,22 @@ func (tr *teeRouter) doPlainUpstream(w http.ResponseWriter, r *http.Request, act
 	targetURL := activeUpstreamBase.ResolveReference(&url.URL{
 		Path: r.URL.Path,
 	})
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL.String(), bytes.NewReader(preparedBody))
+	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL.String(), http.NoBody)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "server_error", "upstream_request_error", "Failed to build upstream request")
 		return nil, false
+	}
+	if body.size > 0 {
+		rc, bodyErr := body.newReader()
+		if bodyErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "server_error", "upstream_request_error", "Failed to build upstream request")
+			return nil, false
+		}
+		// Set last, with nothing that can return in between, so the
+		// transport (which closes it on every path) owns the reader.
+		upReq.Body = rc
+		upReq.GetBody = body.newReader
+		upReq.ContentLength = body.size
 	}
 	upReq.Header.Set("Content-Type", "application/json")
 	if tr.strictZDR || isEncrypted {

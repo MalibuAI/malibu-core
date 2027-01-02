@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -220,7 +221,21 @@ func toolContentNonEmpty(raw json.RawMessage, depth int) bool {
 	}
 }
 
+// keepToolLoopShape records the message shape requestHasToolLoop reads, so
+// the Pass telemetry of a committed stream stays the same once forgetPrompt
+// drops Messages.
+func (c *chatRequest) keepToolLoopShape() {
+	if c.toolLoopKnown {
+		return
+	}
+	c.toolLoop = requestHasToolLoop(*c, math.MaxInt64)
+	c.toolLoopKnown = true
+}
+
 func requestHasToolLoop(chat chatRequest, promptTok int64) bool {
+	if chat.toolLoopKnown {
+		return promptTok >= passTelemetryMinToolPromptTok && chat.toolLoop
+	}
 	if promptTok < passTelemetryMinToolPromptTok || len(chat.Messages) < 3 {
 		return false
 	}

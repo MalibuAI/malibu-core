@@ -57,11 +57,21 @@ func (m *routerBackendManager) gzipRelayRequest(req *http.Request, target routed
 		return
 	}
 	compressed := out.buf.Bytes()
-	req.Body = io.NopCloser(bytes.NewReader(compressed))
-	req.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(bytes.NewReader(compressed)), nil
+	if !requestBodyReleaseFrom(req.Context()).chargeCopy(int64(len(compressed))) {
+		// The compressed copy does not fit the request-body budget: send
+		// the body uncompressed.
+		m.uploads.gzipBusy.Add(1)
+		return
 	}
-	req.ContentLength = int64(len(compressed))
+	if p := upstreamPayloadFrom(req.Context()); p != nil {
+		p.set(req, compressed, nil)
+	} else {
+		req.Body = io.NopCloser(bytes.NewReader(compressed))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(compressed)), nil
+		}
+		req.ContentLength = int64(len(compressed))
+	}
 	req.Header.Set("Content-Encoding", "gzip")
 	m.uploads.gzipApplied.Add(1)
 }

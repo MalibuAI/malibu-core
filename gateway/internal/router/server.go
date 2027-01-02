@@ -228,7 +228,10 @@ type Server struct {
 	// imageBodyBudget bounds image uploads held for their jobs, apart from
 	// requestBodyBudget so long image jobs never take chat's room
 	// (body_budget.go).
-	imageBodyBudget    *byteBudget
+	imageBodyBudget *byteBudget
+	// sealedBodyBudget bounds sealed (EHBP) bodies in flight to tee-router,
+	// apart from and within requestBodyBudget (body_budget.go).
+	sealedBodyBudget   *byteBudget
 	demandQueueMu      sync.RWMutex
 	demandQueue        chan storage.DemandEvent
 	demandFlushCh      chan chan struct{}
@@ -617,7 +620,13 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 	}
 	s.createdAt = s.now().Unix()
 	s.requestBodyBudget = newKeyedByteBudget(cfg.Limits.InflightRequestBodyBytes)
-	s.imageBodyBudget = newKeyedByteBudget(cfg.Limits.InflightRequestBodyBytes / 3)
+	// One request, with its copies, holds at most half the budget, and
+	// never less than the largest body it may read with its usual copies
+	// (requestHoldBodyCopies): only fields that expand far past their bytes
+	// when decoded take a request past that.
+	s.requestBodyBudget.maxHold = max(cfg.Limits.InflightRequestBodyBytes/2, requestHoldBodyCopies*cfg.Limits.RequestBodyBytes)
+	s.imageBodyBudget = newKeyedByteBudget(imageBodyBudgetBytes(cfg.Limits.InflightRequestBodyBytes))
+	s.sealedBodyBudget = newKeyedByteBudget(sealedBodyBudgetBytes(cfg.Limits.InflightRequestBodyBytes))
 	s.demandRetention = resolveDemandTelemetryRetention(s.demandRetention, cfg.Storage.DemandRetentionHours)
 	s.startDemandTelemetryWriter()
 	s.pruneDemandTelemetryRetention(context.Background(), demandTelemetryStartupPruneBudget)

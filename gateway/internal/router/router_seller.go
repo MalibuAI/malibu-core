@@ -686,6 +686,11 @@ func (s *Server) sellerAttempt(buyerCtx, upCtx context.Context, sr *sellerRoutin
 	if err == nil && !p.modelCfg.AllowRemoteImageURLs {
 		err = assertNoRawRemoteImageURLs(body)
 	}
+	// The offer's own payload is one more copy of the body: charge it, or
+	// leave the request to the routed targets.
+	if err == nil && !requestBodyReleaseFrom(upCtx).chargeCopy(int64(len(body))) {
+		err = errRequestBodyBudget
+	}
 	if err != nil {
 		return nil, sellerAttemptFailed
 	}
@@ -783,10 +788,14 @@ func newSellerChatRequest(ctx context.Context, baseURL, apiKey string, body []by
 		},
 	})
 	upURL := strings.TrimRight(baseURL, "/") + "/chat/completions" // allowlisted seller host, not the coordinator
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upURL, bytes.NewReader(body))
+	// A served seller stream keeps this request reachable; the payload lets
+	// go of body once the request body is released (body_budget.go).
+	ctx, payload := withUpstreamPayload(ctx)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, upURL, http.NoBody)
 	if err != nil {
 		return nil, err
 	}
+	payload.set(req, body, nil)
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 	if stream {

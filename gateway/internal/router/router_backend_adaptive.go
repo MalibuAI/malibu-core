@@ -1547,7 +1547,7 @@ func (s *Server) tryHedgedStreamPair(
 		if target.upstreamID != primaryUpstreamID {
 			var nativeHints *anthropicNativeHints
 			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
-				nativeHints = adapter.nativeHints
+				nativeHints = adapter.nativeHints.Load()
 			}
 			attemptCacheKey := s.routerBackend.cacheKeyFor(cacheScope, target.upstreamID, now)
 			rebuilt, err := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, target.upstreamID, effectiveMaxTokens, attemptCacheKey, nativeHints, cacheSalt(attemptCacheKey))
@@ -1556,6 +1556,11 @@ func (s *Server) tryHedgedStreamPair(
 			}
 			if err == nil && !modelCfg.AllowRemoteImageURLs {
 				err = assertNoRawRemoteImageURLs(rebuilt)
+			}
+			if err == nil && !requestBodyReleaseFrom(r.Context()).chargeCopy(int64(len(rebuilt))) {
+				// This leg's own payload does not fit the request-body
+				// budget: the leg is not sent, the other one runs alone.
+				err = errRequestBodyBudget
 			}
 			if err != nil {
 				out.reqErr = err

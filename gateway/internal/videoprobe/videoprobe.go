@@ -1,5 +1,6 @@
 // Package videoprobe identifies an uploaded video clip's container and
 // reads its duration from the container metadata, in pure Go (no ffmpeg).
+// It accepts MP4 and QuickTime MOV only.
 //
 // It is built for untrusted input held in memory: every read is a small,
 // bounded ReadAt, every loop has an element cap, and it never panics or
@@ -14,25 +15,21 @@
 //     its size table (stsz/stz2). A fragmented file (a moof or mfra box,
 //     or moov/mvex) is refused (ErrFragmented): its length lives in the
 //     fragments, not in a header.
-//   - WebM: an EBML header with DocType "webm", then one Segment with one
-//     Info carrying Duration (scaled by TimecodeScale) and at least one
-//     Cluster, all of known size. A Segment without a Duration, or with an
-//     unknown-size child (a live recording), is refused (ErrNoDuration).
 //
 // Headers are written by the uploader, so the stated duration is checked
 // against the media's own timing: for an MP4 track, its single edit
 // (edts/elst) when it has one, else the sum of its stts sample durations
-// plus its widest ctts composition offsets (positive and negative); for a WebM, the latest Block
-// end (Cluster Timecode plus Block timecode, plus BlockDuration or the
-// track's DefaultDuration per frame). A clip whose media runs longer than
+// plus its widest ctts composition offsets (positive and negative). A
+// clip whose media runs longer than
 // it states by more than DurationTolerance is refused
 // (ErrDurationMismatch), so the reported duration is never more than
-// DurationTolerance short of the media. Timing that can replay or stretch
-// media is refused outright (ErrUnsupportedTiming), and so is any MP4
-// timing box outside its canonical place, wherever in moov it hides
-// (checkTimingPlacement).
+// DurationTolerance short of the media. An edit list that can replay or
+// stretch media is refused (ErrUnsupportedTiming), and so is any box a
+// demuxer could read as timing outside the checked layout: at the top
+// level, or anywhere in moov outside its canonical place
+// (ErrUnsupportedStructure, checkTimingPlacement).
 //
-// Anything else, including trailing bytes after the last box or element,
+// Anything else, including trailing bytes after the last box,
 // is refused, so a file cannot pass as a video while also being another
 // format.
 package videoprobe
@@ -42,7 +39,7 @@ import (
 	"errors"
 	"io"
 	"math"
-	"math/bits"
+	"slices"
 	"time"
 )
 
@@ -50,14 +47,12 @@ import (
 const (
 	ContentTypeMP4       = "video/mp4"
 	ContentTypeQuickTime = "video/quicktime"
-	ContentTypeWebM      = "video/webm"
 )
 
 // Containers reported for accepted clips.
 const (
-	ContainerMP4  = "mp4"
-	ContainerMOV  = "mov"
-	ContainerWebM = "webm"
+	ContainerMP4 = "mp4"
+	ContainerMOV = "mov"
 )
 
 // MaxDuration is the longest duration Probe reports; a longer stated
@@ -70,13 +65,12 @@ const MaxDuration = 24 * time.Hour
 const DurationTolerance = 500 * time.Millisecond
 
 var (
-	// ErrUnknownContainer: the bytes are not an MP4, MOV or WebM file.
-	ErrUnknownContainer = errors.New("videoprobe: not an MP4, MOV or WebM file")
+	// ErrUnknownContainer: the bytes are not an MP4 or MOV file.
+	ErrUnknownContainer = errors.New("videoprobe: not an MP4 or MOV file")
 	// ErrMalformed: the container is recognized but its structure is
 	// invalid, truncated or out of bounds.
 	ErrMalformed = errors.New("videoprobe: malformed video container")
-	// ErrNoDuration: the container states no usable duration (for example
-	// a fragmented MP4 without mehd, or a WebM without Info/Duration).
+	// ErrNoDuration: the container states no usable duration.
 	ErrNoDuration = errors.New("videoprobe: video container states no duration")
 	// ErrFragmented: a fragmented MP4, whose length is only in its
 	// fragments.
@@ -84,12 +78,16 @@ var (
 	// ErrDurationMismatch: the media's own timing runs past the stated
 	// duration by more than DurationTolerance.
 	ErrDurationMismatch = errors.New("videoprobe: media runs longer than the stated duration")
-	// ErrUnsupportedTiming: timing the probe does not measure and would
-	// stretch playback: an MP4 edit list other than one rate-1 edit
-	// (after an optional empty lead-in), an MP4 timing box outside its
-	// canonical place or a compressed movie, a WebM TrackTimecodeScale
-	// other than 1, or laced WebM video.
-	ErrUnsupportedTiming = errors.New("videoprobe: unsupported container timing (edit list, track time scale or laced video)")
+	// ErrUnsupportedTiming: an edit list the probe does not measure and
+	// that would replay or stretch playback: anything but one rate-1
+	// edit after an optional empty lead-in.
+	ErrUnsupportedTiming = errors.New("videoprobe: unsupported edit list")
+	// ErrUnsupportedStructure: a box outside the layout the probe checks,
+	// which a demuxer could read as timing or a second movie: a top-level
+	// box other than ftyp, moov, mdat, free, skip and wide (or a free box
+	// that opens with a movie box), or a timing, fragment or compressed
+	// movie box anywhere in moov outside its canonical place.
+	ErrUnsupportedStructure = errors.New("videoprobe: unsupported MP4 structure (a box outside the standard layout)")
 )
 
 // Info describes an accepted clip.
@@ -103,19 +101,11 @@ const (
 	maxTopLevelBoxes = 64
 	maxChildBoxes    = 256
 	maxTracks        = 16
-	maxEBMLElements  = 256
 	// maxSttsEntries bounds one track's time-to-sample table (8 bytes an
 	// entry); a variable-frame-rate 15 s clip needs a few thousand.
 	maxSttsEntries = 1 << 18
 	// maxEditEntries: an empty lead-in plus one edit.
 	maxEditEntries = 2
-	// maxWebMTracks bounds a WebM's TrackEntry elements.
-	maxWebMTracks = 16
-	// maxSegmentChildren and maxClusterChildren bound the WebM walk;
-	// maxWebMElements bounds every element it reads in a Segment.
-	maxSegmentChildren = 8192
-	maxClusterChildren = 8192
-	maxWebMElements    = 1 << 17
 )
 
 // Probe identifies the clip in r (size bytes) and returns its container
@@ -131,8 +121,6 @@ func Probe(r io.ReaderAt, size int64) (Info, error) {
 	switch {
 	case string(head[4:8]) == "ftyp":
 		return probeMP4(r, size)
-	case binary.BigEndian.Uint32(head[0:4]) == ebmlIDHeader:
-		return probeWebM(r, size)
 	}
 	return Info{}, ErrUnknownContainer
 }
@@ -176,8 +164,24 @@ type box struct {
 	end       int64 // offset just past the box
 }
 
-// nextBox reads the box header at off, which must lie inside [off, limit).
+// nextBox reads the box header at off, which must lie inside [off, limit),
+// and requires a printable type.
 func nextBox(r io.ReaderAt, size, off, limit int64) (box, error) {
+	b, err := nextAnyBox(r, size, off, limit)
+	if err != nil {
+		return box{}, err
+	}
+	for i := 0; i < 4; i++ {
+		if c := b.typ[i]; c < 0x20 || c > 0x7e {
+			return box{}, ErrMalformed
+		}
+	}
+	return b, nil
+}
+
+// nextAnyBox is nextBox for metadata, whose types may hold any byte
+// (QuickTime and iTunes tags start with 0xA9).
+func nextAnyBox(r io.ReaderAt, size, off, limit int64) (box, error) {
 	var h [8]byte
 	if limit-off < 8 {
 		return box{}, ErrMalformed
@@ -213,12 +217,6 @@ func nextBox(r io.ReaderAt, size, off, limit int64) (box, error) {
 	if b.end < b.bodyStart {
 		return box{}, ErrMalformed
 	}
-	for i := 0; i < 4; i++ {
-		c := h[4+i]
-		if c < 0x20 || c > 0x7e {
-			return box{}, ErrMalformed
-		}
-	}
 	return b, nil
 }
 
@@ -249,18 +247,30 @@ func probeMP4(r io.ReaderAt, size int64) (Info, error) {
 		} else if b.typ == "ftyp" {
 			return Info{}, ErrMalformed
 		}
-		if b.typ == "moof" || b.typ == "mfra" {
+		// Only these boxes may sit at the top level: a demuxer applies a
+		// top-level trak, udta (holding fragments), cmov or hoov to the
+		// movie.
+		switch b.typ {
+		case "ftyp":
+		case "moof", "mfra":
 			return Info{}, ErrFragmented
-		}
-		if b.typ == "mdat" && b.end > b.bodyStart {
-			haveMdat = true
-		}
-		if b.typ == "moov" {
+		case "mdat":
+			if b.end > b.bodyStart {
+				haveMdat = true
+			}
+		case "moov":
 			if moov != nil {
 				return Info{}, ErrMalformed
 			}
 			bb := b
 			moov = &bb
+		case "free", "skip", "wide":
+			// ffmpeg reads a movie hidden in a free box.
+			if err := checkFreeBox(r, size, b); err != nil {
+				return Info{}, err
+			}
+		default:
+			return Info{}, ErrUnsupportedStructure
 		}
 		off = b.end
 	}
@@ -635,6 +645,8 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 			if !unknown {
 				movieTicks = d
 			}
+		case "mvex":
+			return ErrFragmented
 		case "trak":
 			if len(tracks) >= maxTracks {
 				return ErrMalformed
@@ -767,37 +779,35 @@ func moovDuration(r io.ReaderAt, size int64, moov box) (time.Duration, error) {
 
 // Demuxers look timing boxes up by type wherever they appear inside moov
 // (ffmpeg's mov demuxer applies an elst found in udta, tref, sinf, wave
-// or a sample entry's extensions to the current track), and a compressed
-// moov (cmov) hides a whole second movie. So the probe refuses every
-// timing box outside its canonical place:
+// or a sample entry's extensions to the current track), clamp an
+// oversized child to its parent instead of skipping it, and inflate a
+// compressed moov (cmov). So the probe refuses every timing box outside
+// its canonical place:
 //
 //	moov > mvhd
 //	moov > trak > {tkhd, edts > elst, mdia > {mdhd, minf > stbl > {stts, ctts, stsz | stz2}}}
 //
-// and the fragment and compressed-movie types of placementTypes anywhere
-// in moov. Because boxes can hide inside payloads the probe does not parse
-// (sample entries, metadata) and demuxers clamp an oversized child to its
-// parent, moov's payload is scanned byte by byte: any occurrence of one
-// of these types whose preceding size field is 0, 1 or at least 8 (a box
-// a demuxer would read), other than the canonical boxes, is refused.
-const (
-	placementCanonical = iota + 1
-	placementFragmented
-	placementForbidden
-)
-
+// and every fragment or compressed-movie box in moov, with
+// ErrUnsupportedStructure. Boxes can hide in payloads the probe does not
+// parse (sample entries, metadata), so moov's payload is scanned byte by
+// byte: an occurrence of one of placementTypes whose size field is 0, 1
+// or at least 8 (a box a demuxer would read) is refused unless it is a
+// canonical box or lies in metadata text (textPayloads).
 var (
-	placementTypes = map[string]int{
-		"mvhd": placementCanonical, "trak": placementCanonical, "tkhd": placementCanonical,
-		"edts": placementCanonical, "elst": placementCanonical, "mdia": placementCanonical,
-		"mdhd": placementCanonical, "minf": placementCanonical, "stbl": placementCanonical,
-		"stts": placementCanonical, "ctts": placementCanonical, "stsz": placementCanonical,
-		"stz2": placementCanonical, "moov": placementCanonical,
-		"mvex": placementFragmented, "moof": placementFragmented, "traf": placementFragmented,
-		"trun": placementFragmented, "tfdt": placementFragmented, "sidx": placementFragmented,
-		"mfra": placementFragmented,
-		"cmov": placementForbidden, "rmra": placementForbidden,
+	placementTypes = map[string]bool{
+		"mvhd": true, "trak": true, "tkhd": true, "edts": true, "elst": true, "mdia": true, "mdhd": true,
+		"minf": true, "stbl": true, "stts": true, "ctts": true, "stsz": true, "stz2": true, "moov": true,
+		"mvex": true, "moof": true, "traf": true, "trun": true, "tfdt": true, "sidx": true, "mfra": true,
+		"trex": true, "tfhd": true, "mehd": true, "hoov": true, "cmov": true, "rmra": true,
 	}
+	// placementSorted holds placementTypes as big-endian words, sorted.
+	placementSorted = func() (w []uint32) {
+		for t := range placementTypes {
+			w = append(w, binary.BigEndian.Uint32([]byte(t)))
+		}
+		slices.Sort(w)
+		return w
+	}()
 	// placementFirst marks the first bytes of placementTypes.
 	placementFirst = func() (f [256]bool) {
 		for t := range placementTypes {
@@ -838,621 +848,141 @@ func canonicalTimingBoxes(r io.ReaderAt, size int64, moov box) (map[int64]bool, 
 	return seen, walk(moov, top)
 }
 
+// isPlacementType reports whether the big-endian word v is one of
+// placementTypes.
+func isPlacementType(v uint32) bool {
+	_, ok := slices.BinarySearch(placementSorted, v)
+	return ok
+}
+
+// checkFreeBox refuses a top-level free, skip or wide box whose payload
+// opens with a movie box (ffmpeg reads a moov hidden there).
+func checkFreeBox(r io.ReaderAt, size int64, b box) error {
+	if b.end-b.bodyStart < 8 {
+		return nil
+	}
+	var h [8]byte
+	if err := readAt(r, size, b.bodyStart, h[:]); err != nil {
+		return err
+	}
+	if placementTypes[string(h[4:8])] {
+		return ErrUnsupportedStructure
+	}
+	return nil
+}
+
 // checkTimingPlacement scans moov's payload for timing box types outside
-// their canonical places (see placementTypes).
+// their canonical places (see placementTypes), skipping only the text
+// payloads of metadata atoms (textPayloads), which demuxers read as
+// strings.
 func checkTimingPlacement(r io.ReaderAt, size int64, moov box) error {
 	canonical, err := canonicalTimingBoxes(r, size, moov)
 	if err != nil {
 		return err
 	}
+	text := textPayloads(r, size, moov)
 	const block = 64 << 10
-	var buf [block + 3]byte
+	// buf holds 4 bytes before the block (a type's size field) and 3
+	// after (a type that straddles the block's end).
+	var buf [4 + block + 3]byte
 	for base := moov.bodyStart; base < moov.end; base += block {
-		n := min(int64(len(buf)), moov.end-base)
-		if err := readAt(r, size, base, buf[:n]); err != nil {
+		from := max(base-4, moov.bodyStart)
+		n := min(base+block+3, moov.end) - from
+		if err := readAt(r, size, from, buf[:n]); err != nil {
 			return err
 		}
-		for i := int64(0); i+4 <= n && i < block; i++ {
-			if !placementFirst[buf[i]] {
+		lead := base - from // 0 for the first block, else 4
+		for i := lead; i+4 <= n && i < lead+block; i++ {
+			if !placementFirst[buf[i]] || !isPlacementType(binary.BigEndian.Uint32(buf[i:i+4])) {
 				continue
 			}
-			kind := placementTypes[string(buf[i:i+4])]
-			if kind == 0 {
-				continue
+			off := from + i
+			if i < 4 || canonical[off] || inRanges(text, off) {
+				continue // i < 4: the size field would lie before moov's payload
 			}
-			off := base + i
-			if off-4 < moov.bodyStart || canonical[off] {
-				continue
-			}
-			var sz [4]byte
-			if err := readAt(r, size, off-4, sz[:]); err != nil {
-				return err
-			}
-			if v := binary.BigEndian.Uint32(sz[:]); v != 0 && v != 1 && v < 8 {
+			if v := binary.BigEndian.Uint32(buf[i-4 : i]); v != 0 && v != 1 && v < 8 {
 				continue // no demuxer reads a box of this size
 			}
-			if kind == placementFragmented {
-				return ErrFragmented
-			}
-			return ErrUnsupportedTiming
+			return ErrUnsupportedStructure
 		}
 	}
 	return nil
 }
 
-// ---- WebM -----------------------------------------------------------------
-
-const (
-	ebmlIDHeader         = 0x1A45DFA3
-	ebmlIDDocType        = 0x4282
-	ebmlIDSegment        = 0x18538067
-	ebmlIDInfo           = 0x1549A966
-	ebmlIDTimecodeScale  = 0x2AD7B1
-	ebmlIDDuration       = 0x4489
-	ebmlIDVoid           = 0xEC
-	ebmlIDCluster        = 0x1F43B675
-	ebmlIDTimecode       = 0xE7
-	ebmlIDSimpleBlock    = 0xA3
-	ebmlIDBlockGroup     = 0xA0
-	ebmlIDBlock          = 0xA1
-	ebmlIDBlockDuration  = 0x9B
-	ebmlIDTracks         = 0x1654AE6B
-	ebmlIDTrackEntry     = 0xAE
-	ebmlIDTrackNumber    = 0xD7
-	ebmlIDTrackType      = 0x83
-	ebmlIDDefaultDur     = 0x23E383
-	ebmlIDTrackTimeScale = 0x23314F
-	webmTrackTypeVideo   = 1
-	defaultTimecodeScale = 1_000_000 // ns per tick
-)
-
-type element struct {
-	id        uint32
-	dataStart int64
-	end       int64 // an unknown size resolves to the enclosing bound
-	unknown   bool
-}
-
-// readVint reads an EBML variable-length integer at off. keepMarker keeps
-// the length-marker bit (element IDs); otherwise it is cleared (sizes).
-// allOnes reports a size whose value bits are all ones ("unknown").
-func readVint(r io.ReaderAt, size, off, limit int64, keepMarker bool) (val uint64, n int, allOnes bool, err error) {
-	var first [1]byte
-	if off >= limit {
-		return 0, 0, false, ErrMalformed
-	}
-	if err := readAt(r, size, off, first[:]); err != nil {
-		return 0, 0, false, err
-	}
-	b := first[0]
-	if b == 0 {
-		return 0, 0, false, ErrMalformed
-	}
-	n = 1
-	for mask := byte(0x80); b&mask == 0; mask >>= 1 {
-		n++
-	}
-	if n > 8 || int64(n) > limit-off {
-		return 0, 0, false, ErrMalformed
-	}
-	var buf [8]byte
-	if err := readAt(r, size, off, buf[:n]); err != nil {
-		return 0, 0, false, err
-	}
-	if !keepMarker {
-		buf[0] &^= byte(0x80) >> (n - 1)
-	}
-	for i := 0; i < n; i++ {
-		val = val<<8 | uint64(buf[i])
-	}
-	if !keepMarker {
-		allOnes = val == (uint64(1)<<(7*n))-1
-	}
-	return val, n, allOnes, nil
-}
-
-// nextElement reads the element header at off inside [off, limit).
-func nextElement(r io.ReaderAt, size, off, limit int64) (element, error) {
-	id, idLen, _, err := readVint(r, size, off, limit, true)
-	if err != nil {
-		return element{}, err
-	}
-	if idLen > 4 {
-		return element{}, ErrMalformed
-	}
-	sz, szLen, unknown, err := readVint(r, size, off+int64(idLen), limit, false)
-	if err != nil {
-		return element{}, err
-	}
-	e := element{id: uint32(id), dataStart: off + int64(idLen) + int64(szLen)}
-	if unknown {
-		e.unknown = true
-		e.end = limit
-		return e, nil
-	}
-	if sz > uint64(limit-e.dataStart) {
-		return element{}, ErrMalformed
-	}
-	e.end = e.dataStart + int64(sz)
-	return e, nil
-}
-
-func probeWebM(r io.ReaderAt, size int64) (Info, error) {
-	hdr, err := nextElement(r, size, 0, size)
-	if err != nil || hdr.id != ebmlIDHeader || hdr.unknown {
-		return Info{}, ErrMalformed
-	}
-	docType := ""
-	off := hdr.dataStart
-	for i := 0; off < hdr.end; i++ {
-		if i >= maxEBMLElements {
-			return Info{}, ErrMalformed
-		}
-		e, err := nextElement(r, size, off, hdr.end)
-		if err != nil || e.unknown {
-			return Info{}, ErrMalformed
-		}
-		if e.id == ebmlIDDocType {
-			if e.end-e.dataStart > 16 {
-				return Info{}, ErrMalformed
+// textPayloads returns the byte ranges of metadata text that demuxers
+// read as strings, never as boxes: the value of each data atom under
+// udta > meta > ilst > item, and the strings of QuickTime udta atoms
+// whose type starts with 0xA9 (after their 2-byte length and language).
+// It looks only in moov > udta and moov > trak > udta, and only where
+// its walk and a demuxer's must agree on every box boundary; a box it
+// cannot walk ends the search in that container, so the ranges it
+// misses are simply scanned.
+func textPayloads(r io.ReaderAt, size int64, moov box) [][2]int64 {
+	var out [][2]int64
+	walk := func(parent box, start int64, fn func(box) bool) {
+		off := start
+		for i := 0; off < parent.end && i < maxChildBoxes; i++ {
+			b, err := nextAnyBox(r, size, off, parent.end)
+			if err != nil || !fn(b) {
+				return
 			}
-			buf := make([]byte, e.end-e.dataStart)
-			if err := readAt(r, size, e.dataStart, buf); err != nil {
-				return Info{}, err
-			}
-			for len(buf) > 0 && buf[len(buf)-1] == 0 {
-				buf = buf[:len(buf)-1]
-			}
-			docType = string(buf)
+			off = b.end
 		}
-		off = e.end
 	}
-	if off != hdr.end || docType != "webm" {
-		return Info{}, ErrUnknownContainer
-	}
-	// Top level after the header: Void elements, then exactly one Segment
-	// reaching the end of the file.
-	var seg *element
-	for i := 0; off < size; i++ {
-		if i >= maxEBMLElements {
-			return Info{}, ErrMalformed
-		}
-		e, err := nextElement(r, size, off, size)
-		if err != nil {
-			return Info{}, err
-		}
-		switch e.id {
-		case ebmlIDVoid:
-			if e.unknown {
-				return Info{}, ErrMalformed
-			}
-		case ebmlIDSegment:
-			if seg != nil {
-				return Info{}, ErrMalformed
-			}
-			ee := e
-			seg = &ee
-		default:
-			return Info{}, ErrMalformed
-		}
-		off = e.end
-	}
-	if seg == nil || off != size {
-		return Info{}, ErrMalformed
-	}
-	d, err := segmentDuration(r, size, *seg)
-	if err != nil {
-		return Info{}, err
-	}
-	return Info{Container: ContainerWebM, ContentType: ContentTypeWebM, Duration: d}, nil
-}
-
-// webmTrack is what the Block walk needs from a TrackEntry.
-type webmTrack struct {
-	video           bool
-	defaultDuration uint64 // ns per frame, 0 unknown
-}
-
-// segmentDuration reads Segment/Info's Duration x TimecodeScale and
-// checks it against the Blocks: the latest Block end may not run past it
-// by more than DurationTolerance. Info and Tracks must come before the
-// first Cluster, and every Segment child must have a known size: a live
-// recording (unknown-size Clusters) has no trustworthy length.
-func segmentDuration(r io.ReaderAt, size int64, seg element) (time.Duration, error) {
-	var (
-		stated   time.Duration
-		scale    uint64
-		haveInfo bool
-		tracks   map[uint64]webmTrack
-		clusters int
-		lastEnd  uint64 // latest block end, ns
-		budget   = maxWebMElements
-	)
-	off := seg.dataStart
-	for i := 0; off < seg.end; i++ {
-		if i >= maxSegmentChildren {
-			return 0, ErrMalformed
-		}
-		e, err := nextElement(r, size, off, seg.end)
-		if err != nil {
-			return 0, err
-		}
-		if e.unknown {
-			return 0, ErrNoDuration
-		}
-		switch e.id {
-		case ebmlIDInfo:
-			if haveInfo {
-				return 0, ErrMalformed
-			}
-			haveInfo = true
-			if stated, scale, err = infoDuration(r, size, e); err != nil {
-				return 0, err
-			}
-		case ebmlIDTracks:
-			if tracks != nil {
-				return 0, ErrMalformed
-			}
-			if tracks, err = readWebMTracks(r, size, e); err != nil {
-				return 0, err
-			}
-		case ebmlIDCluster:
-			if !haveInfo {
-				return 0, ErrNoDuration
-			}
-			if tracks == nil {
-				return 0, ErrMalformed
-			}
-			clusters++
-			end, err := clusterEnd(r, size, e, scale, tracks, &budget)
-			if err != nil {
-				return 0, err
-			}
-			lastEnd = max(lastEnd, end)
-		}
-		off = e.end
-	}
-	if !haveInfo {
-		return 0, ErrNoDuration
-	}
-	if clusters == 0 {
-		return 0, ErrMalformed
-	}
-	if lastEnd > uint64(MaxDuration) || time.Duration(lastEnd) > stated+DurationTolerance {
-		return 0, ErrDurationMismatch
-	}
-	return stated, nil
-}
-
-// readWebMUint reads an unsigned integer element's value.
-func readWebMUint(r io.ReaderAt, size int64, e element) (uint64, error) {
-	n := e.end - e.dataStart
-	if n < 1 || n > 8 {
-		return 0, ErrMalformed
-	}
-	var buf [8]byte
-	if err := readAt(r, size, e.dataStart, buf[8-n:]); err != nil {
-		return 0, err
-	}
-	return binary.BigEndian.Uint64(buf[:]), nil
-}
-
-// readWebMFloat reads a 4- or 8-byte float element's value.
-func readWebMFloat(r io.ReaderAt, size int64, e element) (float64, error) {
-	switch e.end - e.dataStart {
-	case 4:
-		var buf [4]byte
-		if err := readAt(r, size, e.dataStart, buf[:]); err != nil {
-			return 0, err
-		}
-		return float64(math.Float32frombits(binary.BigEndian.Uint32(buf[:]))), nil
-	case 8:
-		var buf [8]byte
-		if err := readAt(r, size, e.dataStart, buf[:]); err != nil {
-			return 0, err
-		}
-		return math.Float64frombits(binary.BigEndian.Uint64(buf[:])), nil
-	}
-	return 0, ErrMalformed
-}
-
-// walkElements calls fn for each known-size child of parent, charging
-// budget per element.
-func walkElements(r io.ReaderAt, size int64, parent element, limit int, budget *int, fn func(element) error) error {
-	off := parent.dataStart
-	for i := 0; off < parent.end; i++ {
-		*budget--
-		if i >= limit || *budget < 0 {
-			return ErrMalformed
-		}
-		e, err := nextElement(r, size, off, parent.end)
-		if err != nil || e.unknown {
-			return ErrMalformed
-		}
-		if err := fn(e); err != nil {
-			return err
-		}
-		off = e.end
-	}
-	return nil
-}
-
-// readWebMTracks reads each TrackEntry's number, type and DefaultDuration,
-// refusing a TrackTimecodeScale other than 1 (it stretches block times).
-func readWebMTracks(r io.ReaderAt, size int64, tracks element) (map[uint64]webmTrack, error) {
-	out := map[uint64]webmTrack{}
-	budget := maxEBMLElements * maxWebMTracks
-	err := walkElements(r, size, tracks, maxWebMTracks*2, &budget, func(te element) error {
-		if te.id != ebmlIDTrackEntry {
-			return nil
-		}
-		if len(out) >= maxWebMTracks {
-			return ErrMalformed
-		}
-		var (
-			num uint64
-			t   webmTrack
-		)
-		err := walkElements(r, size, te, maxEBMLElements, &budget, func(c element) error {
-			var err error
-			switch c.id {
-			case ebmlIDTrackNumber:
-				num, err = readWebMUint(r, size, c)
-			case ebmlIDTrackType:
-				var typ uint64
-				typ, err = readWebMUint(r, size, c)
-				t.video = typ == webmTrackTypeVideo
-			case ebmlIDDefaultDur:
-				t.defaultDuration, err = readWebMUint(r, size, c)
-				if err == nil && t.defaultDuration > uint64(MaxDuration) {
-					err = ErrMalformed
+	udta := func(u box) {
+		walk(u, u.bodyStart, func(c box) bool {
+			switch {
+			case c.typ[0] == 0xA9 && c.end-c.bodyStart >= 4:
+				out = append(out, [2]int64{c.bodyStart + 4, c.end})
+			case c.typ == "meta":
+				// An ISO meta (version and flags 0) whose first child is
+				// hdlr: ffmpeg finds hdlr at the same offset.
+				var h [12]byte
+				if c.end-c.bodyStart < 12 || readAt(r, size, c.bodyStart, h[:]) != nil ||
+					binary.BigEndian.Uint32(h[0:4]) != 0 || string(h[8:12]) != "hdlr" {
+					return true
 				}
-			case ebmlIDTrackTimeScale:
-				var f float64
-				if f, err = readWebMFloat(r, size, c); err == nil && f != 1 {
-					err = ErrUnsupportedTiming
-				}
-			}
-			return err
-		})
-		if err != nil {
-			return err
-		}
-		if num == 0 {
-			return ErrMalformed
-		}
-		if _, dup := out[num]; dup {
-			return ErrMalformed
-		}
-		out[num] = t
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if len(out) == 0 {
-		return nil, ErrMalformed
-	}
-	return out, nil
-}
-
-// clusterEnd returns a Cluster's latest block end in ns: the Cluster's
-// Timecode plus the block's timecode, scaled, plus its BlockDuration or
-// its frames x the track's DefaultDuration. Laced video is refused: its
-// frames carry no timecodes of their own.
-func clusterEnd(r io.ReaderAt, size int64, cl element, scale uint64, tracks map[uint64]webmTrack, budget *int) (uint64, error) {
-	var (
-		tc     uint64
-		haveTC bool
-		last   uint64
-	)
-	// blockEnd reads a SimpleBlock or Block header: the track number (a
-	// vint), a signed 16-bit timecode relative to the Cluster's, flags,
-	// and with lacing the frame count - 1. blockDur is a BlockDuration in
-	// ticks, or 0.
-	type block struct {
-		rel    int64
-		frames uint64
-		track  webmTrack
-	}
-	var pending []block
-	readBlock := func(e element) (block, error) {
-		num, n, _, err := readVint(r, size, e.dataStart, e.end, false)
-		if err != nil {
-			return block{}, err
-		}
-		var h [4]byte // timecode(2), flags, lace count
-		if e.end-e.dataStart < int64(n)+3 {
-			return block{}, ErrMalformed
-		}
-		if err := readAt(r, size, e.dataStart+int64(n), h[:3]); err != nil {
-			return block{}, err
-		}
-		t, ok := tracks[num]
-		if !ok {
-			return block{}, ErrMalformed
-		}
-		b := block{rel: int64(int16(binary.BigEndian.Uint16(h[:2]))), frames: 1, track: t}
-		if h[2]&0x06 != 0 {
-			if t.video {
-				return block{}, ErrUnsupportedTiming
-			}
-			if e.end-e.dataStart < int64(n)+4 {
-				return block{}, ErrMalformed
-			}
-			if err := readAt(r, size, e.dataStart+int64(n)+3, h[3:4]); err != nil {
-				return block{}, err
-			}
-			b.frames = uint64(h[3]) + 1
-		}
-		return b, nil
-	}
-	end := func(b block, durTicks uint64) error {
-		if b.rel < 0 {
-			b.rel = 0
-		}
-		start := tc + uint64(b.rel)
-		if start < tc {
-			return ErrMalformed
-		}
-		hi, ns := bits.Mul64(start, scale)
-		if hi != 0 {
-			return ErrDurationMismatch
-		}
-		var dur uint64
-		if durTicks != 0 {
-			h2, d := bits.Mul64(durTicks, scale)
-			if h2 != 0 {
-				return ErrDurationMismatch
-			}
-			dur = d
-		} else {
-			h2, d := bits.Mul64(b.frames, b.track.defaultDuration)
-			if h2 != 0 {
-				return ErrDurationMismatch
-			}
-			dur = d
-		}
-		if ns > math.MaxUint64-dur {
-			return ErrDurationMismatch
-		}
-		last = max(last, ns+dur)
-		return nil
-	}
-	type groupBlock struct {
-		b   block
-		dur uint64
-	}
-	var groups []groupBlock
-	err := walkElements(r, size, cl, maxClusterChildren, budget, func(e element) error {
-		switch e.id {
-		case ebmlIDTimecode:
-			if haveTC {
-				return ErrMalformed
-			}
-			v, err := readWebMUint(r, size, e)
-			if err != nil {
-				return err
-			}
-			tc, haveTC = v, true
-		case ebmlIDSimpleBlock:
-			b, err := readBlock(e)
-			if err != nil {
-				return err
-			}
-			pending = append(pending, b)
-		case ebmlIDBlockGroup:
-			var (
-				gb      groupBlock
-				haveBlk bool
-			)
-			err := walkElements(r, size, e, maxEBMLElements, budget, func(c element) error {
-				var err error
-				switch c.id {
-				case ebmlIDBlock:
-					if haveBlk {
-						return ErrMalformed
+				walk(c, c.bodyStart+4, func(m box) bool {
+					if m.typ == "ilst" {
+						walk(m, m.bodyStart, func(item box) bool {
+							walk(item, item.bodyStart, func(d box) bool {
+								if d.typ == "data" && d.end-d.bodyStart >= 8 {
+									out = append(out, [2]int64{d.bodyStart + 8, d.end})
+								}
+								return true
+							})
+							return true
+						})
 					}
-					haveBlk = true
-					gb.b, err = readBlock(c)
-				case ebmlIDBlockDuration:
-					gb.dur, err = readWebMUint(r, size, c)
+					return true
+				})
+			}
+			return true
+		})
+	}
+	walk(moov, moov.bodyStart, func(b box) bool {
+		switch b.typ {
+		case "udta":
+			udta(b)
+		case "trak":
+			walk(b, b.bodyStart, func(c box) bool {
+				if c.typ == "udta" {
+					udta(c)
 				}
-				return err
+				return true
 			})
-			if err != nil {
-				return err
-			}
-			if !haveBlk {
-				return ErrMalformed
-			}
-			groups = append(groups, gb)
 		}
-		return nil
+		return true
 	})
-	if err != nil {
-		return 0, err
-	}
-	if !haveTC {
-		return 0, ErrMalformed
-	}
-	for _, b := range pending {
-		if err := end(b, 0); err != nil {
-			return 0, err
-		}
-	}
-	for _, g := range groups {
-		if err := end(g.b, g.dur); err != nil {
-			return 0, err
-		}
-	}
-	return last, nil
+	return out
 }
 
-func infoDuration(r io.ReaderAt, size int64, info element) (time.Duration, uint64, error) {
-	scale := uint64(defaultTimecodeScale)
-	var (
-		dur     float64
-		haveDur bool
-	)
-	off := info.dataStart
-	for i := 0; off < info.end; i++ {
-		if i >= maxEBMLElements {
-			return 0, 0, ErrMalformed
+// inRanges reports whether a 4-byte type at off lies inside one range.
+func inRanges(ranges [][2]int64, off int64) bool {
+	for _, rg := range ranges {
+		if off >= rg[0] && off+4 <= rg[1] {
+			return true
 		}
-		e, err := nextElement(r, size, off, info.end)
-		if err != nil || e.unknown {
-			return 0, 0, ErrMalformed
-		}
-		n := e.end - e.dataStart
-		switch e.id {
-		case ebmlIDTimecodeScale:
-			if n < 1 || n > 8 {
-				return 0, 0, ErrMalformed
-			}
-			var buf [8]byte
-			if err := readAt(r, size, e.dataStart, buf[8-n:]); err != nil {
-				return 0, 0, err
-			}
-			scale = binary.BigEndian.Uint64(buf[:])
-			if scale == 0 {
-				return 0, 0, ErrMalformed
-			}
-		case ebmlIDDuration:
-			switch n {
-			case 4:
-				var buf [4]byte
-				if err := readAt(r, size, e.dataStart, buf[:]); err != nil {
-					return 0, 0, err
-				}
-				dur = float64(math.Float32frombits(binary.BigEndian.Uint32(buf[:])))
-			case 8:
-				var buf [8]byte
-				if err := readAt(r, size, e.dataStart, buf[:]); err != nil {
-					return 0, 0, err
-				}
-				dur = math.Float64frombits(binary.BigEndian.Uint64(buf[:]))
-			default:
-				return 0, 0, ErrMalformed
-			}
-			haveDur = true
-		}
-		off = e.end
 	}
-	if off != info.end {
-		return 0, 0, ErrMalformed
-	}
-	if !haveDur {
-		return 0, 0, ErrNoDuration
-	}
-	ns := dur * float64(scale)
-	if math.IsNaN(ns) || math.IsInf(ns, 0) || ns <= 0 || ns > float64(MaxDuration) {
-		return 0, 0, ErrMalformed
-	}
-	// A positive duration under one nanosecond truncates to 0.
-	d := time.Duration(ns)
-	if d <= 0 {
-		return 0, 0, ErrMalformed
-	}
-	return d, scale, nil
+	return false
 }

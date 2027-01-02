@@ -569,11 +569,14 @@ func TestOneRequestCannotTakeTheBodyBudget(t *testing.T) {
 			}
 			if tc.status == http.StatusOK {
 				readFirstEvent(t, a)
-				if used := h.budgetUsed(); used > 1<<20 {
-					t.Fatalf("committed stream keeps %d MiB charged for fields the adapter dropped", used>>20)
+				// That event may come before the commit, see heldPromptBytes.
+				for deadline := time.Now().Add(5 * time.Second); h.budgetUsed() > 1<<20; time.Sleep(5 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatalf("committed stream keeps %d bytes charged for fields the adapter dropped", h.budgetUsed())
+					}
 				}
-			} else if used := h.budgetUsed(); used != 0 {
-				t.Fatalf("refused request left %d bytes charged", used)
+			} else {
+				waitBudgetUsed(t, h, 0, "after a refused request")
 			}
 			b := postBearerJSON(t, gw.URL+"/v1/chat/completions", keyB, `{"model":"`+m+`","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hello"}]}`)
 			defer b.Body.Close()

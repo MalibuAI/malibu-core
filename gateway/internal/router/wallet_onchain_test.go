@@ -236,7 +236,13 @@ func TestWalletOnChainTimeoutRedirectCapsAndThrottle(t *testing.T) {
 		calls.Add(1)
 		switch mode.Load() {
 		case 0:
-			time.Sleep(150 * time.Millisecond)
+			// Answers only after the gateway gave up. The body must be read for
+			// the server to notice that.
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(10 * time.Second):
+			}
 			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`))
 		case 1:
 			http.Redirect(w, r, "https://redirect.example.invalid/", http.StatusFound)
@@ -261,7 +267,7 @@ func TestWalletOnChainTimeoutRedirectCapsAndThrottle(t *testing.T) {
 		}, WithHTTPClient(zeroBalanceClient()), WithNow(nowFn))
 		return hh, ss, cc
 	}
-	h, store, cfg := mkH(2, 40, func() time.Time { return time.Unix(0, nowNano.Load()).UTC() })
+	h, store, cfg := mkH(2, 1000, func() time.Time { return time.Unix(0, nowNano.Load()).UTC() })
 
 	priv, addr, first := loginNewEVM(t, h)
 	mode.Store(1)

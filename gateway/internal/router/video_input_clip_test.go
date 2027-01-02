@@ -10,6 +10,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -67,7 +69,9 @@ func testClipWebM(ms float64) []byte {
 	head := el([]byte{0x1A, 0x45, 0xDF, 0xA3}, el([]byte{0x42, 0x82}, []byte("webm")))
 	info := el([]byte{0x15, 0x49, 0xA9, 0x66}, el([]byte{0x44, 0x89}, dur))
 	cluster := el([]byte{0x1F, 0x43, 0xB6, 0x75}, el([]byte{0xE7}, []byte{0}), el([]byte{0xA3}, []byte{0x81, 0, 0, 0x80}, make([]byte, 16)))
-	return append(head, el([]byte{0x18, 0x53, 0x80, 0x67}, info, cluster)...)
+	// Tracks: track 1, video.
+	tracks := el([]byte{0x16, 0x54, 0xAE, 0x6B}, el([]byte{0xAE}, el([]byte{0xD7}, []byte{1}), el([]byte{0x83}, []byte{1})))
+	return append(head, el([]byte{0x18, 0x53, 0x80, 0x67}, info, tracks, cluster)...)
 }
 
 // ---- rig ----------------------------------------------------------------------
@@ -192,6 +196,8 @@ func TestVideoInputClipClientSecondsCannotLowerHold(t *testing.T) {
 		t.Fatalf("admits %+v creates %d", vr.admits, len(vr.up.creates))
 	}
 	assertInputClipsEmpty(t, vr, "after the refused seconds")
+	// The refused clip cools the account down for the minimum.
+	vr.passClipCooldown(t, "acct-img", inputClipRefusedCooldown)
 	// Sent before the clip, too.
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
@@ -207,6 +213,7 @@ func TestVideoInputClipClientSecondsCannotLowerHold(t *testing.T) {
 	if len(vr.admits) != 0 {
 		t.Fatalf("admits = %+v", vr.admits)
 	}
+	vr.passClipCooldown(t, "acct-img", inputClipRefusedCooldown)
 	// A matching value is accepted.
 	if rec := vr.createWithClip(t, testClipMP4(7000, 0), "seconds", "7"); rec.Code != http.StatusOK {
 		t.Fatalf("matching seconds: %d %s", rec.Code, rec.Body.String())
@@ -249,7 +256,9 @@ func TestVideoInputClipLengthBounds(t *testing.T) {
 // Every refusal after the clip is reserved drops it; nothing reaches
 // billing or the upstream.
 func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
-	refused := func(t *testing.T, vr *videoRig, rec *httptest.ResponseRecorder, status int, want string) {
+	// Every refusal of a reserved clip cools the account down;
+	// cooldown 0 means nothing was reserved.
+	refused := func(t *testing.T, vr *videoRig, rec *httptest.ResponseRecorder, status int, want string, cooldown time.Duration) {
 		t.Helper()
 		if rec.Code != status || !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("got %d %s; want %d %q", rec.Code, rec.Body.String(), status, want)
@@ -258,37 +267,51 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 			t.Fatalf("admits %d creates %d", len(vr.admits), len(vr.up.creates))
 		}
 		assertInputClipsEmpty(t, vr, "after the refusal")
+		if cooldown == 0 {
+			vr.assertNoClipCooldown(t, "acct-img")
+		} else {
+			vr.passClipCooldown(t, "acct-img", cooldown)
+		}
 	}
+	const cool = inputClipRefusedCooldown
 	t.Run("not a video", func(t *testing.T) {
 		vr := clipRig(t)
-		refused(t, vr, vr.createWithClip(t, framePNG(t)), http.StatusBadRequest, "input_video must be an MP4, MOV or WebM video")
+		refused(t, vr, vr.createWithClip(t, framePNG(t)), http.StatusBadRequest, "input_video must be an MP4, MOV or WebM video", cool)
 	})
 	t.Run("malformed container", func(t *testing.T) {
 		vr := clipRig(t)
 		clip := testClipMP4(5000, 0)
-		refused(t, vr, vr.createWithClip(t, append(clip, 'x')), http.StatusBadRequest, "input_video is not a valid MP4, MOV or WebM file")
+		refused(t, vr, vr.createWithClip(t, append(clip, 'x')), http.StatusBadRequest, "input_video is not a valid MP4, MOV or WebM file", cool)
 	})
 	t.Run("no duration", func(t *testing.T) {
 		vr := clipRig(t)
-		refused(t, vr, vr.createWithClip(t, testClipMP4(0, 0)), http.StatusBadRequest, "input_video must state its duration")
+		refused(t, vr, vr.createWithClip(t, testClipMP4(0, 0)), http.StatusBadRequest, "input_video must state its duration", cool)
 	})
 	t.Run("fragmented", func(t *testing.T) {
 		vr := clipRig(t)
 		clip := append(testClipMP4(2000, 0), clipBox("moof", clipBox("mfhd", make([]byte, 8)))...)
 		clip = append(clip, clipBox("mdat", make([]byte, 64))...)
-		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "fragmented MP4 is not supported; re-export input_video as a standard MP4")
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "fragmented MP4 is not supported; re-export input_video as a standard MP4", cool)
 	})
 	t.Run("media longer than stated", func(t *testing.T) {
 		vr := clipRig(t)
-		refused(t, vr, vr.createWithClip(t, testClipMP4Samples(2000, 15000, 0)), http.StatusBadRequest, "input_video's media runs longer than the duration it states")
+		refused(t, vr, vr.createWithClip(t, testClipMP4Samples(2000, 15000, 0)), http.StatusBadRequest, "input_video's media runs longer than the duration it states", cool)
+	})
+	t.Run("edit list replays", func(t *testing.T) {
+		vr := clipRig(t)
+		clip, err := os.ReadFile("../videoprobe/testdata/elst22.mp4")
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused(t, vr, vr.createWithClip(t, clip), http.StatusBadRequest, "input_video uses timing the gateway cannot measure", cool)
 	})
 	t.Run("empty", func(t *testing.T) {
 		vr := clipRig(t)
-		refused(t, vr, vr.createWithClip(t, []byte{}), http.StatusBadRequest, "input_video must not be empty")
+		refused(t, vr, vr.createWithClip(t, []byte{}), http.StatusBadRequest, "input_video must not be empty", cool)
 	})
 	t.Run("oversized", func(t *testing.T) {
 		vr := clipRig(t, func(c *config.Config) { c.RouterBackend.VideoInputMaxBytes = config.MinVideoInputBytes })
-		refused(t, vr, vr.createWithClip(t, testClipMP4(5000, config.MinVideoInputBytes)), http.StatusRequestEntityTooLarge, "input_video must be at most 1 MB")
+		refused(t, vr, vr.createWithClip(t, testClipMP4(5000, config.MinVideoInputBytes)), http.StatusRequestEntityTooLarge, "input_video must be at most 1 MB", cool)
 	})
 	t.Run("clip before the model", func(t *testing.T) {
 		vr := clipRig(t)
@@ -298,7 +321,7 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 		_, _ = fw.Write(testClipMP4(5000, 0))
 		_ = mw.WriteField("model", "test/video-model")
 		_ = mw.Close()
-		refused(t, vr, vr.do(http.MethodPost, "/v1/videos", vr.key, mw.FormDataContentType(), &body), http.StatusBadRequest, "send the model field before input_video")
+		refused(t, vr, vr.do(http.MethodPost, "/v1/videos", vr.key, mw.FormDataContentType(), &body), http.StatusBadRequest, "send the model field before input_video", 0)
 	})
 	t.Run("bad prompt after the clip", func(t *testing.T) {
 		vr := clipRig(t)
@@ -308,7 +331,7 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 		fw, _ := mw.CreateFormFile("input_video", "c.mp4")
 		_, _ = fw.Write(testClipMP4(5000, 0))
 		_ = mw.Close()
-		refused(t, vr, vr.do(http.MethodPost, "/v1/videos", vr.key, mw.FormDataContentType(), &body), http.StatusBadRequest, "prompt is required")
+		refused(t, vr, vr.do(http.MethodPost, "/v1/videos", vr.key, mw.FormDataContentType(), &body), http.StatusBadRequest, "prompt is required", cool)
 	})
 	t.Run("clip sent twice", func(t *testing.T) {
 		vr := clipRig(t)
@@ -321,7 +344,7 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 			_, _ = fw.Write(testClipMP4(5000, 0))
 		}
 		_ = mw.Close()
-		refused(t, vr, vr.do(http.MethodPost, "/v1/videos", vr.key, mw.FormDataContentType(), &body), http.StatusBadRequest, "input_video must be sent once")
+		refused(t, vr, vr.do(http.MethodPost, "/v1/videos", vr.key, mw.FormDataContentType(), &body), http.StatusBadRequest, "input_video must be sent once", cool)
 	})
 	t.Run("connection drops mid clip", func(t *testing.T) {
 		vr := clipRig(t)
@@ -344,6 +367,7 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 			t.Fatalf("dropped body: %d, admits %d, creates %d", rec.Code, len(vr.admits), len(vr.up.creates))
 		}
 		assertInputClipsEmpty(t, vr, "after the dropped connection")
+		vr.passClipCooldown(t, "acct-img", inputClipSlowCooldown)
 	})
 	t.Run("billing refuses the admit", func(t *testing.T) {
 		vr := clipRig(t)
@@ -357,6 +381,7 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 			t.Fatalf("creates = %d", len(vr.up.creates))
 		}
 		assertInputClipsEmpty(t, vr, "after the refused admit")
+		vr.passClipCooldown(t, "acct-img", cool)
 	})
 	t.Run("upstream create fails", func(t *testing.T) {
 		vr := clipRig(t)
@@ -374,6 +399,8 @@ func TestVideoInputClipReleasedOnEveryFailure(t *testing.T) {
 			t.Fatalf("closes = %+v (the hold must be refunded)", vr.closes)
 		}
 		assertInputClipsEmpty(t, vr, "after the failed upstream create")
+		// The upstream's failure is not the buyer's: no cooldown.
+		vr.assertNoClipCooldown(t, "acct-img")
 	})
 	t.Run("cancel", func(t *testing.T) {
 		vr := clipRig(t)
@@ -970,6 +997,33 @@ func TestVideoInputClipSlowUploadAborted(t *testing.T) {
 	}
 }
 
+func (vr *videoRig) assertNoClipCooldown(t *testing.T, account string) {
+	t.Helper()
+	if until, ok := vr.srv.inputClips.cooledUntil(account, vr.srv.now().UTC()); ok {
+		t.Fatalf("cooling down until %v", until)
+	}
+}
+
+// passClipCooldown asserts account is cooling down for want (to the
+// millisecond: the fake clock does not move during a request), that a
+// clip upload is refused meanwhile without reserving, then moves the
+// clock past it.
+func (vr *videoRig) passClipCooldown(t *testing.T, account string, want time.Duration) {
+	t.Helper()
+	now := vr.srv.now().UTC()
+	until, ok := vr.srv.inputClips.cooledUntil(account, now)
+	if !ok || until.Sub(now) != want {
+		t.Fatalf("cooldown = %v (running %v), want %v", until.Sub(now), ok, want)
+	}
+	if h := vr.srv.inputClips.reserveWith(account, 1<<40, now, vr.srv.inputClipLimits(1)); h != nil {
+		t.Fatal("reserved while cooling down")
+	}
+	vr.advance(want)
+	if _, ok := vr.srv.inputClips.cooledUntil(account, vr.srv.now().UTC()); ok {
+		t.Fatal("cooldown outlived its time")
+	}
+}
+
 func (vr *videoRig) createWithClipKey(t *testing.T, key string, clip []byte) *httptest.ResponseRecorder {
 	t.Helper()
 	var body bytes.Buffer
@@ -989,5 +1043,232 @@ func TestInputRefServeTimeout(t *testing.T) {
 	}
 	if got := inputRefServeTimeout(50<<20, true); got < inputRefWriteTimeout+50*time.Second {
 		t.Fatalf("50 MiB clip = %v", got)
+	}
+}
+
+// slowClipUpload starts a clip create against ts from key whose body is
+// written by feed (multipart head first), and returns its status (0 if
+// the connection was dropped) once feed and the response are done.
+func slowClipUpload(t *testing.T, ts *httptest.Server, key string, feed func(w *io.PipeWriter, head []byte)) <-chan int {
+	return slowClipUploadLen(t, ts, key, nil, feed)
+}
+
+// slowClipUploadLen is slowClipUpload with a declared Content-Length:
+// size(head) returns it (nil sends the body chunked).
+func slowClipUploadLen(t *testing.T, ts *httptest.Server, key string, size func(head []byte) int64, feed func(w *io.PipeWriter, head []byte)) <-chan int {
+	t.Helper()
+	pr, pw := io.Pipe()
+	var mwBuf bytes.Buffer
+	mw := multipart.NewWriter(&mwBuf)
+	_ = mw.WriteField("model", "test/video-model")
+	_ = mw.WriteField("prompt", "x")
+	_, _ = mw.CreateFormFile("input_video", "c.mp4")
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/videos", pr)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+key)
+	if size != nil {
+		req.ContentLength = size(mwBuf.Bytes())
+	}
+	status := make(chan int, 1)
+	go func() {
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			status <- 0
+			return
+		}
+		_ = resp.Body.Close()
+		status <- resp.StatusCode
+	}()
+	go feed(pw, mwBuf.Bytes())
+	return status
+}
+
+// An upload that keeps above the progress floor and then aborts cools
+// its account down as long as a stalled one; another account gets the
+// slot once it is gone.
+func TestVideoInputClipTrickleThenAbort(t *testing.T) {
+	old := inputClipProgressWindow
+	inputClipProgressWindow = 300 * time.Millisecond
+	t.Cleanup(func() { inputClipProgressWindow = old })
+	vr := clipRig(t, func(c *config.Config) {
+		c.RouterBackend.VideoInputMaxBytes = 4 << 20
+		c.RouterBackend.VideoInputMaxTotalBytes = 4<<20 + config.VideoInputReadChunk
+	})
+	ts := httptest.NewServer(vr.srv.Handler())
+	t.Cleanup(ts.Close)
+	otherKey := createAccountAndKey(t, vr.store, vr.cfg, "acct-other")
+	abort := make(chan struct{})
+	status := slowClipUpload(t, ts, vr.key, func(w *io.PipeWriter, head []byte) {
+		_, _ = w.Write(append(head, testClipMP4(5000, 0)[:64]...))
+		// Progress on time for three windows, then the client gives up.
+		for i := 0; i < 6; i++ {
+			time.Sleep(inputClipProgressWindow / 2)
+			if _, err := w.Write(make([]byte, inputClipProgressBytes)); err != nil {
+				break
+			}
+		}
+		<-abort
+		_ = w.CloseWithError(io.ErrUnexpectedEOF)
+	})
+	waitClips(t, vr, 1)
+	time.Sleep(3 * inputClipProgressWindow)
+	if rec := vr.createWithClipKey(t, otherKey, testClipMP4(5000, 0)); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("other account while the trickle holds the slot: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, n := vr.srv.inputClips.stats(); n != 1 {
+		t.Fatalf("the trickle lost its slot early: %d clips", n)
+	}
+	close(abort)
+	if c := <-status; c != 0 && c != http.StatusBadRequest {
+		t.Fatalf("aborted upload answered %d", c)
+	}
+	waitClips(t, vr, 0)
+	// The aborting account is cooled down for the full time, and told so.
+	rec := vr.createWithClip(t, testClipMP4(5000, 0))
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "paused after a failed upload; retry in 601 s") {
+		t.Fatalf("aborting account right after: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := vr.createWithClipKey(t, otherKey, testClipMP4(5000, 0)); rec.Code != http.StatusOK {
+		t.Fatalf("other account after the abort: %d %s", rec.Code, rec.Body.String())
+	}
+	if len(vr.admits) != 1 || vr.admits[0].AccountID != "acct-other" {
+		t.Fatalf("admits = %+v", vr.admits)
+	}
+	vr.passClipCooldown(t, "acct-img", inputClipSlowCooldown)
+}
+
+// A complete upload that takes longer than its rate floor allows is
+// refused and cools its account down, though it never stalled.
+func TestVideoInputClipSlowCompleteUploadRefused(t *testing.T) {
+	oldMin, oldRate, oldSlack := inputClipMinReadTime, inputClipMinRate, inputClipReadSlack
+	inputClipMinReadTime, inputClipMinRate, inputClipReadSlack = 400*time.Millisecond, 1<<40, 0
+	t.Cleanup(func() { inputClipMinReadTime, inputClipMinRate, inputClipReadSlack = oldMin, oldRate, oldSlack })
+	vr := clipRig(t, func(c *config.Config) {
+		c.RouterBackend.VideoInputMaxBytes = config.MinVideoInputBytes
+		c.RouterBackend.VideoInputMaxTotalBytes = config.MinVideoInputBytes + config.VideoInputReadChunk
+	})
+	ts := httptest.NewServer(vr.srv.Handler())
+	t.Cleanup(ts.Close)
+	otherKey := createAccountAndKey(t, vr.store, vr.cfg, "acct-other")
+	clip := testClipMP4(5000, 0)
+	var tail bytes.Buffer
+	mw := multipart.NewWriter(&tail)
+	start := time.Now()
+	status := slowClipUpload(t, ts, vr.key, func(w *io.PipeWriter, head []byte) {
+		_ = mw.SetBoundary(mwBoundary(string(head)))
+		_ = mw.Close()
+		_, _ = w.Write(head)
+		// The whole clip, in ten pieces over a second: never stalled
+		// for a progress window, but over the 400 ms floor.
+		step := len(clip)/10 + 1
+		for off := 0; off < len(clip); off += step {
+			time.Sleep(100 * time.Millisecond)
+			if _, err := w.Write(clip[off:min(off+step, len(clip))]); err != nil {
+				break
+			}
+		}
+		_, _ = w.Write(append([]byte("\r\n"), tail.Bytes()...))
+		_ = w.Close()
+	})
+	if c := <-status; c != 0 && c != http.StatusRequestTimeout {
+		t.Fatalf("slow complete upload answered %d", c)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("the slow upload took %v", d)
+	}
+	waitClips(t, vr, 0)
+	if len(vr.admits) != 0 {
+		t.Fatalf("admits = %+v", vr.admits)
+	}
+	if rec := vr.createWithClipKey(t, otherKey, clip); rec.Code != http.StatusOK {
+		t.Fatalf("other account: %d %s", rec.Code, rec.Body.String())
+	}
+	vr.passClipCooldown(t, "acct-img", inputClipSlowCooldown)
+}
+
+// A declared body gets the floor for its own size, not the clip cap's:
+// at 1 MiB/s with 300 ms slack, a few-KiB clip declared as such must
+// arrive within about 300 ms (the cap would allow about 1.4 s).
+func TestVideoInputClipDeclaredSizeFloor(t *testing.T) {
+	oldMin, oldRate, oldSlack := inputClipMinReadTime, inputClipMinRate, inputClipReadSlack
+	inputClipMinReadTime, inputClipMinRate, inputClipReadSlack = 0, 1<<20, 300*time.Millisecond
+	t.Cleanup(func() { inputClipMinReadTime, inputClipMinRate, inputClipReadSlack = oldMin, oldRate, oldSlack })
+	vr := clipRig(t, func(c *config.Config) {
+		c.RouterBackend.VideoInputMaxBytes = config.MinVideoInputBytes
+		c.RouterBackend.VideoInputMaxTotalBytes = config.MinVideoInputBytes + config.VideoInputReadChunk
+	})
+	ts := httptest.NewServer(vr.srv.Handler())
+	t.Cleanup(ts.Close)
+	clip := testClipMP4(5000, 0)
+	var tail bytes.Buffer
+	mw := multipart.NewWriter(&tail)
+	trailer := func(head []byte) []byte {
+		tail.Reset()
+		_ = mw.SetBoundary(mwBoundary(string(head)))
+		_ = mw.Close()
+		return append([]byte("\r\n"), tail.Bytes()...)
+	}
+	status := slowClipUploadLen(t, ts, vr.key, func(head []byte) int64 {
+		return int64(len(head) + len(clip) + len(trailer(head)))
+	}, func(w *io.PipeWriter, head []byte) {
+		end := trailer(head)
+		_, _ = w.Write(head)
+		step := len(clip)/8 + 1
+		for off := 0; off < len(clip); off += step {
+			time.Sleep(100 * time.Millisecond)
+			if _, err := w.Write(clip[off:min(off+step, len(clip))]); err != nil {
+				break
+			}
+		}
+		_, _ = w.Write(end)
+		_ = w.Close()
+	})
+	if c := <-status; c != 0 && c != http.StatusRequestTimeout {
+		t.Fatalf("slow declared upload answered %d", c)
+	}
+	waitClips(t, vr, 0)
+	if len(vr.admits) != 0 {
+		t.Fatalf("admits = %+v", vr.admits)
+	}
+	vr.passClipCooldown(t, "acct-img", inputClipSlowCooldown)
+}
+
+// The rate floor scales with the declared body; a refusal's cooldown
+// with the time the reservation was held.
+func TestInputClipBudgets(t *testing.T) {
+	for size, want := range map[int64]time.Duration{
+		1 << 20:  30 * time.Second, // the 20 s minimum + slack
+		50 << 20: 60 * time.Second, // 50 s at 1 MiB/s + slack
+	} {
+		if got := inputClipReadBudget(size); got != want {
+			t.Fatalf("budget(%d) = %v, want %v", size, got, want)
+		}
+	}
+	for held, want := range map[time.Duration]time.Duration{
+		0:                inputClipRefusedCooldown,
+		30 * time.Second: 2 * time.Minute,
+		time.Hour:        inputClipSlowCooldown,
+	} {
+		if got := inputClipRefusedCooldownFor(held); got != want {
+			t.Fatalf("cooldown(%v) = %v, want %v", held, got, want)
+		}
+	}
+}
+
+// Real ffmpeg clips are billed by their true length: a stream-copy trim
+// by its edit (2.4 s, billed 3), not by the pre-roll samples it keeps.
+func TestVideoInputClipFFmpegFiles(t *testing.T) {
+	for name, want := range map[string]int64{"base.mp4": 2, "trim.mp4": 3, "base.webm": 2} {
+		clip, err := os.ReadFile("../videoprobe/testdata/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vr := clipRig(t)
+		if rec := vr.createWithClip(t, clip); rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", name, rec.Code, rec.Body.String())
+		}
+		if len(vr.admits) != 1 || vr.admits[0].Units != want || vr.up.creates[0]["seconds"] != strconv.FormatInt(want, 10) {
+			t.Fatalf("%s: admits %+v creates %+v; want %d s", name, vr.admits, vr.up.creates, want)
+		}
 	}
 }

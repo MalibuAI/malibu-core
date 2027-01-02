@@ -493,6 +493,8 @@ type videoRequest struct {
 	// ceil(clipDuration).
 	clip         *inputRefHandle
 	clipDuration time.Duration
+	// clipAt is when the clip was reserved.
+	clipAt time.Time
 	// accountID keys the relay buyer reference; empty sends none.
 	accountID string
 }
@@ -563,12 +565,17 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	w.Header().Del("Connection")
 	// Held frames are dropped on every path but a successful upstream
 	// create, which hands them to the job.
-	keepRef := false
+	keepRef, clipBound := false, false
 	defer func() {
 		if !keepRef {
 			s.inputRefs.release(req.ref)
 			s.inputRefs.release(req.endRef)
 			s.inputClips.release(req.clip)
+			if req.clip != nil && !clipBound {
+				// Refused before it became a job (key, limits, admit):
+				// a failed upstream create is not the buyer's doing.
+				s.coolDownRefusedClip(validation.AccountID, req.clipAt)
+			}
 		}
 	}()
 
@@ -686,6 +693,7 @@ func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJob
 	}
 	if req.clip != nil {
 		s.inputClips.bind(req.clip, job.JobID)
+		clipBound = true
 	}
 
 	createTimeout := videoUpstreamCreateTimeout
@@ -804,11 +812,17 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 	var size *string
 	var ref, endRef, clip *inputRefHandle
 	var clipDuration time.Duration
+	var clipAt time.Time
 	defer func() {
 		if reqErr != nil && (ref != nil || endRef != nil || clip != nil) {
 			s.inputRefs.release(ref)
 			s.inputRefs.release(endRef)
 			s.inputClips.release(clip)
+			if clip != nil {
+				// A clip read that ends without an accepted clip cools
+				// the account down (a broken-off read already did).
+				s.coolDownRefusedClip(accountID, clipAt)
+			}
 			// A request that reserved frame memory and then failed counts
 			// toward the account's refusal budget, so slots cannot be
 			// held by failing uploads for free.
@@ -898,6 +912,7 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 						return videoRequest{}, perr
 					}
 				}
+				clipAt = s.now().UTC()
 				h, d, perr := s.readInputClip(w, r, part, body, accountID)
 				// Owned by the parse from here on: the deferred release
 				// drops it on any error.
@@ -1066,7 +1081,7 @@ func (s *Server) parseVideoCreate(w http.ResponseWriter, r *http.Request, accoun
 			return videoRequest{}, clipLengthRefusal(m, billed, clipDuration)
 		}
 		out.seconds = int(billed)
-		out.clip, out.clipDuration = clip, clipDuration
+		out.clip, out.clipDuration, out.clipAt = clip, clipDuration, clipAt
 	} else if seconds != "" {
 		n, err := strconv.Atoi(seconds)
 		if err != nil || !m.HasSeconds(n) {

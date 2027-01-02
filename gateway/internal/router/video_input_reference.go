@@ -122,14 +122,25 @@ type inputRefStore struct {
 	cooldown map[string]time.Time
 }
 
-// coolDown bars accountID from reserving until until.
+// coolDown bars accountID from reserving until until, or a later
+// cooldown it already has.
 func (st *inputRefStore) coolDown(accountID string, until time.Time) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.cooldown == nil {
 		st.cooldown = map[string]time.Time{}
 	}
-	st.cooldown[accountID] = until
+	if until.After(st.cooldown[accountID]) {
+		st.cooldown[accountID] = until
+	}
+}
+
+// cooledUntil reports accountID's cooldown end, if one is running at now.
+func (st *inputRefStore) cooledUntil(accountID string, now time.Time) (time.Time, bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	until, ok := st.cooldown[accountID]
+	return until, ok && now.Before(until)
 }
 
 // inputRefHandle is a reservation, and after store a held frame. Its

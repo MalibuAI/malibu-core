@@ -36,23 +36,50 @@ import (
 const (
 	// inputClipPerAccount is the clips one account may reserve or hold.
 	inputClipPerAccount = 1
-	// inputClipReadTimeout bounds reading a create body that carries a
-	// clip.
-	inputClipReadTimeout = 120 * time.Second
 	// inputClipProgressBytes must arrive within every
 	// inputClipProgressWindow of a clip upload, so a slow upload cannot
 	// hold its reservation for the whole read timeout.
 	inputClipProgressBytes = 256 << 10
 	// inputClipSlowCooldown is how long an account whose clip upload
-	// timed out may not reserve another clip.
+	// broke off (timed out, aborted, ended early or ran past its rate
+	// floor) may not reserve another clip.
 	inputClipSlowCooldown = 10 * time.Minute
+	// A clip that was read but refused (too large, not a video, the wrong
+	// length, a bad field after it, a refused admit) cools its account
+	// down for inputClipRefusedFactor times the reservation was held,
+	// within [inputClipRefusedCooldown, inputClipSlowCooldown]: a
+	// reservation can be held at most 1/(1+factor) of the time by
+	// uploads that never become jobs.
+	inputClipRefusedCooldown = time.Minute
+	inputClipRefusedFactor   = 4
 	// inputClipServeRate is the slowest upstream fetch a served clip
 	// allows, on top of inputRefWriteTimeout.
 	inputClipServeRate = 1 << 20 // bytes per second
 )
 
-// inputClipProgressWindow is a variable for tests.
-var inputClipProgressWindow = 10 * time.Second
+// The whole clip upload must finish within inputClipMinReadTime or at
+// inputClipMinRate for its size (the declared body, else the clip cap),
+// whichever is longer, plus inputClipReadSlack: a slow upload that keeps
+// just above the progress floor cannot hold its reservation for long.
+// Variables for tests, like inputClipProgressWindow.
+var (
+	inputClipProgressWindow = 10 * time.Second
+	inputClipMinReadTime    = 20 * time.Second
+	inputClipMinRate        = int64(1 << 20) // bytes per second
+	inputClipReadSlack      = 10 * time.Second
+)
+
+// inputClipReadBudget is the time a clip upload of size bytes may take.
+func inputClipReadBudget(size int64) time.Duration {
+	d := time.Duration(float64(size) / float64(inputClipMinRate) * float64(time.Second))
+	return max(inputClipMinReadTime, d) + inputClipReadSlack
+}
+
+// inputClipRefusedCooldownFor is the cooldown after a clip reservation
+// held for held ended without a job.
+func inputClipRefusedCooldownFor(held time.Duration) time.Duration {
+	return min(inputClipSlowCooldown, max(inputClipRefusedCooldown, inputClipRefusedFactor*held))
+}
 
 // inputClipFormats are the containers a clip may use, as advertised.
 var inputClipFormats = []string{videoprobe.ContainerMP4, videoprobe.ContainerMOV, videoprobe.ContainerWebM}
@@ -77,15 +104,21 @@ func (s *Server) inputClipLimits(declared int64) inputRefLimits {
 }
 
 // clipProgressReader calls arm each time another inputClipProgressBytes
-// of the clip has arrived.
+// of the clip has arrived. err keeps the first error other than io.EOF
+// (a part that ends cleanly): readChunksMax takes io.ErrUnexpectedEOF,
+// which a cut-off body also gives, for a short last chunk.
 type clipProgressReader struct {
 	r       io.Reader
 	n, next int64
 	arm     func()
+	err     error
 }
 
 func (p *clipProgressReader) Read(b []byte) (int, error) {
 	k, err := p.r.Read(b)
+	if err != nil && err != io.EOF && p.err == nil {
+		p.err = err
+	}
 	p.n += int64(k)
 	for p.n >= p.next {
 		p.next += inputClipProgressBytes
@@ -95,11 +128,18 @@ func (p *clipProgressReader) Read(b []byte) (int, error) {
 }
 
 // readInputClip reserves memory for the clip part, reads it within the
-// byte cap and the progress deadline, and probes it. A returned handle
-// is the caller's to release, also with an error.
+// byte cap, the progress deadline and the rate floor, and probes it. A
+// returned handle is the caller's to release, also with an error; the
+// caller also cools the account down when the clip does not become a
+// job (coolDownRefusedClip). A read that breaks off cools it down here
+// for inputClipSlowCooldown.
 func (s *Server) readInputClip(w http.ResponseWriter, r *http.Request, part io.Reader, body *createBodyLimit, accountID string) (*inputRefHandle, time.Duration, *imageRequestError) {
 	maxBytes := s.routerBackend.cfg.VideoInputClipBytes()
 	now := s.now().UTC()
+	if until, ok := s.inputClips.cooledUntil(accountID, now); ok {
+		return nil, 0, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "rate_limited",
+			msg: fmt.Sprintf("input_video uploads from this account are paused after a failed upload; retry in %d s", int64(until.Sub(now)/time.Second)+1)}
+	}
 	h := s.inputClips.reserveWith(accountID, s.routerBackend.cfg.VideoInputTotalBytes(), now, s.inputClipLimits(r.ContentLength))
 	if h == nil {
 		return nil, 0, &imageRequestError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "routed_backend_busy", msg: "Too many input videos are being processed; retry shortly"}
@@ -107,9 +147,13 @@ func (s *Server) readInputClip(w http.ResponseWriter, r *http.Request, part io.R
 	body.raiseBy(maxBytes + inputRefMultipartOverhead)
 	// The upload must keep making progress: every
 	// inputClipProgressBytes re-arms a short read deadline, within the
-	// overall inputClipReadTimeout.
+	// overall rate floor for the declared size.
+	size := maxBytes + inputRefMultipartOverhead
+	if r.ContentLength >= 0 && r.ContentLength < size {
+		size = r.ContentLength
+	}
 	rc := http.NewResponseController(w)
-	end := time.Now().Add(inputClipReadTimeout)
+	end := time.Now().Add(inputClipReadBudget(size))
 	var deadline time.Time
 	arm := func() {
 		deadline = time.Now().Add(inputClipProgressWindow)
@@ -119,7 +163,11 @@ func (s *Server) readInputClip(w http.ResponseWriter, r *http.Request, part io.R
 		_ = rc.SetReadDeadline(deadline)
 	}
 	arm()
-	chunks, _, tooLarge, rerr := readChunksMax(&clipProgressReader{r: part, next: inputClipProgressBytes, arm: arm}, maxBytes)
+	pr := &clipProgressReader{r: part, next: inputClipProgressBytes, arm: arm}
+	chunks, _, tooLarge, rerr := readChunksMax(pr, maxBytes)
+	if rerr == nil && !tooLarge {
+		rerr = pr.err
+	}
 	if c, ok := part.(io.Closer); ok {
 		_ = c.Close()
 	}
@@ -127,10 +175,11 @@ func (s *Server) readInputClip(w http.ResponseWriter, r *http.Request, part io.R
 		return h, 0, &imageRequestError{status: http.StatusRequestEntityTooLarge, typ: "invalid_request_error", code: "request_too_large", msg: fmt.Sprintf("input_video must be at most %d MB", maxBytes>>20)}
 	}
 	if rerr != nil {
+		// The upload broke off: too slow, aborted or cut short. The
+		// account may not reserve another clip for a while, so uploads
+		// that never finish cannot keep the store full.
+		s.inputClips.coolDown(accountID, s.now().UTC().Add(inputClipSlowCooldown))
 		if errors.Is(rerr, os.ErrDeadlineExceeded) || !time.Now().Before(deadline) {
-			// Too slow: the account may not reserve another clip for a
-			// while, so slow uploads cannot keep the store full.
-			s.inputClips.coolDown(accountID, s.now().UTC().Add(inputClipSlowCooldown))
 			return h, 0, &imageRequestError{status: http.StatusRequestTimeout, typ: "invalid_request_error", code: "request_timeout", msg: "input_video upload was too slow"}
 		}
 		return h, 0, badImageRequest("request body must be multipart form fields model, prompt, and optional seconds, size and input_video")
@@ -145,6 +194,13 @@ func (s *Server) readInputClip(w http.ResponseWriter, r *http.Request, part io.R
 	}
 	s.inputClips.store(h, chunks, info.ContentType)
 	return h, info.Duration, nil
+}
+
+// coolDownRefusedClip cools accountID down after a clip reservation made
+// at reservedAt ended without a job.
+func (s *Server) coolDownRefusedClip(accountID string, reservedAt time.Time) {
+	now := s.now().UTC()
+	s.inputClips.coolDown(accountID, now.Add(inputClipRefusedCooldownFor(now.Sub(reservedAt))))
 }
 
 // videoInputEnabled reports whether model m accepts an input video clip
@@ -235,6 +291,8 @@ func probeInputClip(chunks [][]byte) (videoprobe.Info, *imageRequestError) {
 		return videoprobe.Info{}, badImageRequest("input_video must state its duration; export it as a regular MP4 or MOV, or a WebM with a duration")
 	case errors.Is(err, videoprobe.ErrFragmented):
 		return videoprobe.Info{}, badImageRequest("fragmented MP4 is not supported; re-export input_video as a standard MP4")
+	case errors.Is(err, videoprobe.ErrUnsupportedTiming):
+		return videoprobe.Info{}, badImageRequest("input_video uses timing the gateway cannot measure (an edit list, track time scale or laced video); re-export the clip")
 	case errors.Is(err, videoprobe.ErrDurationMismatch):
 		return videoprobe.Info{}, badImageRequest("input_video's media runs longer than the duration it states; re-export the clip")
 	case errors.Is(err, videoprobe.ErrUnknownContainer):

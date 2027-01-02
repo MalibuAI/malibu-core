@@ -140,9 +140,12 @@ its status check) stops with `the primary has not finished adopting the
 former primary's settlement journal (journal_adoption_pending); it is NOT
 fenced and still serves`: the primary
 still serves, nothing needs undoing. Wait until `journal_adoption.state` is
-`done`, then roll again. `--mode switch` and `--mode roll` check the primary's status first and stop
-before deploying or fencing anything while `journal_adoption.state` is
-`pending` (`Nothing was deployed or fenced`). If the script instead says the
+`done`, then roll again. `--mode switch` and the zero-SSH `--mode roll` (with `--standby-url`) check
+the primary's status first and stop before deploying or fencing anything
+while `journal_adoption.state` is `pending` (`Nothing was deployed or
+fenced`). The older roll and rollback path without `--standby-url` only
+warns in its preflight and is refused at the fence, after it deployed the
+standby. If the script instead says the
 primary `did not report itself unfenced` (the primary was already fenced,
 for example by an earlier attempt, or an adoption was started during the
 fence's preparation), read `/admin/replication/status` and either fence
@@ -179,7 +182,11 @@ and `409` with `journal_adoption_running`, `journal_adoption_done`,
 `replication_not_primary`, `replication_fenced`. `500 adopt_journal_failed`
 means writing the marker or renaming failed (the log has the cause).
 
-To discard a blocked mirror instead (its effects are then settled by hand):
+To discard a blocked mirror instead (its effects are then settled by hand),
+first copy its `adopt.blocked` somewhere safe: the discard removes it, and
+its `db_watermark` and `revalidate_margin_seconds` bound the sealed effects
+to settle by hand (section 3). Without them every sealed settle effect and
+video admit of the mirror is in that set.
 
 ```
 {"confirm":"discard-blocked-journal-mirror","discard":true}

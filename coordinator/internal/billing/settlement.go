@@ -15,6 +15,195 @@ const settlementCatchUpMaxWindowsPerPass = 4
 
 var ErrSettlementCatchUpIncomplete = errors.New("settlement catch-up has more unmarked windows")
 
+// #355 P1.5 follow-up: the settlement quarantine watermark.
+//
+// The two quarantine sweeps used to re-check every unsettled, unquarantined
+// credit before the window end on every run, walking the whole unsettled
+// history. They now check only credits above a persisted checked-through id
+// (ledger_request_credits.id is AUTOINCREMENT, and the run holds the write
+// lock, so a credit committed later always has a larger id).
+//
+// The watermark moves to just below the first credit above it that this run
+// could not check (ts_utc at or after the window end, but one a later window
+// can still reach), or to the largest id when there is none. It never moves
+// back. A run for an older window therefore leaves later credits above it.
+//
+// A credit's columns can change after it was checked (a verified receipt
+// rewrites its credits and its operator row). So the operator split check
+// also runs on every credit the run is about to settle
+// (quarantineEligibleSplitMismatchesTx): no credit settles with a split that
+// does not add up, whatever the watermark says. A credit in the
+// conflicting_settlement_id state has a settlement_id, so it is never
+// eligible; no code path creates that state for a credit below the watermark.
+const (
+	settlementQuarantineWatermarkReadSQL = `SELECT COALESCE((SELECT checked_through_credit_id FROM ledger_settlement_quarantine_watermark WHERE id = 1), 0)`
+
+	// The unary + keeps SQLite on the rowid range instead of
+	// idx_lrc_quarantine, which walks every unquarantined credit before the
+	// window end.
+	settlementQuarantineConflictingSQL = `
+UPDATE ledger_request_credits
+   SET quarantined = 1,
+       quarantine_reason = COALESCE(quarantine_reason, 'conflicting_settlement_id'),
+       updated_at_utc = ?
+ WHERE id > ?
+   AND +ts_utc < ?
+   AND settled = 0
+   AND settlement_id IS NOT NULL
+   AND +quarantined = 0`
+
+	settlementQuarantineSplitSQL = `
+UPDATE ledger_request_credits
+   SET quarantined = 1,
+       quarantine_reason = COALESCE(quarantine_reason, 'operator_split_mismatch'),
+       updated_at_utc = ?
+ WHERE id > ?
+   AND +ts_utc < ?
+   AND settled = 0
+   AND settlement_id IS NULL
+   AND +quarantined = 0
+   AND ` + settlementSplitMismatchSQL
+
+	settlementSplitMismatchSQL = `(
+       (
+           SELECT COUNT(*)
+             FROM ledger_operator_credits
+            WHERE request_credit_id = ledger_request_credits.id
+       ) != 1
+       OR (
+           SELECT COALESCE(SUM(operator_credits), 0)
+             FROM ledger_operator_credits
+            WHERE request_credit_id = ledger_request_credits.id
+       ) + provider_credits != gross_credits
+   )`
+
+	// The first credit above the watermark that the run did not check and a
+	// later window can still reach: ts_utc at or after this window's end
+	// and before the latest window end a run can be given.
+	settlementQuarantineBlockerSQL = `SELECT MIN(id) FROM ledger_request_credits WHERE id > ? AND +ts_utc >= ? AND +ts_utc < ?`
+
+	settlementQuarantineMaxCreditSQL = `SELECT COALESCE(MAX(id), 0) FROM ledger_request_credits`
+
+	settlementQuarantineWatermarkWriteSQL = `
+INSERT INTO ledger_settlement_quarantine_watermark (id, checked_through_credit_id, updated_at_utc)
+VALUES (1, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    checked_through_credit_id = MAX(checked_through_credit_id, excluded.checked_through_credit_id),
+    updated_at_utc = excluded.updated_at_utc`
+
+	// The operator split check over the credits the run is about to settle.
+	// Force-credited quarantined credits keep settling as before.
+	settlementEligibleSplitMismatchSQL = `
+SELECT ledger_request_credits.id
+  FROM settlement_eligible_request_credits eligible
+  JOIN ledger_request_credits ON ledger_request_credits.id = eligible.id
+ WHERE ledger_request_credits.quarantined = 0
+   AND ` + settlementSplitMismatchSQL
+)
+
+// settlementQuarantineWatermarkTableSQL creates the watermark's single-row
+// table, inside the settlement's write transaction (a no-op once it exists).
+// It is additive: older binaries never read it, and a missing row means
+// nothing was checked yet (the next run sweeps every credit once).
+const settlementQuarantineWatermarkTableSQL = `
+CREATE TABLE IF NOT EXISTS ledger_settlement_quarantine_watermark (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    checked_through_credit_id INTEGER NOT NULL CHECK(checked_through_credit_id >= 0),
+    updated_at_utc TEXT NOT NULL
+)`
+
+// settlementLatestWindowEnd is the latest window end sqliteTimeText can
+// write: a credit at or after it is never before any window end.
+var settlementLatestWindowEnd = sqliteTimeText(time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC))
+
+// runSettlementQuarantineSweepsTx runs the two quarantine sweeps over the
+// credits above the watermark and moves the watermark, inside the
+// settlement's write transaction.
+func runSettlementQuarantineSweepsTx(ctx context.Context, conn *sql.Conn, now string, windowEnd time.Time) error {
+	end := sqliteTimeText(windowEnd)
+	if _, err := conn.ExecContext(ctx, settlementQuarantineWatermarkTableSQL); err != nil {
+		return fmt.Errorf("settlement quarantine watermark table: %w", err)
+	}
+	var checkedThrough int64
+	if err := conn.QueryRowContext(ctx, settlementQuarantineWatermarkReadSQL).Scan(&checkedThrough); err != nil {
+		return fmt.Errorf("settlement quarantine watermark: %w", err)
+	}
+	began := time.Now()
+	res, err := conn.ExecContext(ctx, settlementQuarantineConflictingSQL, now, checkedThrough, end)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil {
+		sqliteutil.ObserveSlowStep("settlement_quarantine_conflicting_settlement_id", time.Since(began), n)
+	}
+	began = time.Now()
+	res, err = conn.ExecContext(ctx, settlementQuarantineSplitSQL, now, checkedThrough, end)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil {
+		sqliteutil.ObserveSlowStep("settlement_quarantine_operator_split_mismatch", time.Since(began), n)
+	}
+	var blocker sql.NullInt64
+	if err := conn.QueryRowContext(ctx, settlementQuarantineBlockerSQL, checkedThrough, end, settlementLatestWindowEnd).Scan(&blocker); err != nil {
+		return fmt.Errorf("settlement quarantine watermark: %w", err)
+	}
+	next := checkedThrough
+	if blocker.Valid {
+		next = blocker.Int64 - 1
+	} else if err := conn.QueryRowContext(ctx, settlementQuarantineMaxCreditSQL).Scan(&next); err != nil {
+		return fmt.Errorf("settlement quarantine watermark: %w", err)
+	}
+	if next <= checkedThrough {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, settlementQuarantineWatermarkWriteSQL, next, now); err != nil {
+		return fmt.Errorf("settlement quarantine watermark: %w", err)
+	}
+	return nil
+}
+
+// quarantineEligibleSplitMismatchesTx quarantines, and drops from the
+// eligible set, every unquarantined credit about to settle whose operator
+// split does not add up.
+func quarantineEligibleSplitMismatchesTx(ctx context.Context, conn *sql.Conn, now string) error {
+	began := time.Now()
+	rows, err := conn.QueryContext(ctx, settlementEligibleSplitMismatchSQL)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, id := range ids {
+		if _, err := conn.ExecContext(ctx, `
+UPDATE ledger_request_credits
+   SET quarantined = 1,
+       quarantine_reason = COALESCE(quarantine_reason, 'operator_split_mismatch'),
+       updated_at_utc = ?
+ WHERE id = ?
+   AND quarantined = 0`, now, id); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM settlement_eligible_request_credits WHERE id = ?`, id); err != nil {
+			return err
+		}
+	}
+	sqliteutil.ObserveSlowStep("settlement_quarantine_eligible_split_mismatch", time.Since(began), int64(len(ids)))
+	return nil
+}
+
 func (s *Store) RunSettlement(ctx context.Context, cfg SettlementConfig, windowStart, windowEnd time.Time) error {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
@@ -44,55 +233,8 @@ func (s *Store) RunSettlement(ctx context.Context, cfg SettlementConfig, windowS
 	defer func() {
 		_, _ = conn.ExecContext(context.Background(), `DROP TABLE IF EXISTS temp.settlement_eligible_request_credits`)
 	}()
-	began := time.Now()
-	res, err := conn.ExecContext(ctx, `
-UPDATE ledger_request_credits
-   SET quarantined = 1,
-       quarantine_reason = COALESCE(quarantine_reason, 'conflicting_settlement_id'),
-       updated_at_utc = ?
- WHERE `+sqliteTimeBefore("ts_utc")+`
-   AND settled = 0
-   AND settlement_id IS NOT NULL
-   AND quarantined = 0`,
-		now,
-		sqliteTimeText(windowEnd),
-	)
-	if err != nil {
+	if err := runSettlementQuarantineSweepsTx(ctx, conn, now, windowEnd); err != nil {
 		return err
-	}
-	if n, err := res.RowsAffected(); err == nil {
-		sqliteutil.ObserveSlowStep("settlement_quarantine_conflicting_settlement_id", time.Since(began), n)
-	}
-	began = time.Now()
-	res, err = conn.ExecContext(ctx, `
-UPDATE ledger_request_credits
-   SET quarantined = 1,
-       quarantine_reason = COALESCE(quarantine_reason, 'operator_split_mismatch'),
-       updated_at_utc = ?
- WHERE `+sqliteTimeBefore("ts_utc")+`
-   AND settled = 0
-   AND settlement_id IS NULL
-   AND quarantined = 0
-   AND (
-       (
-           SELECT COUNT(*)
-             FROM ledger_operator_credits
-            WHERE request_credit_id = ledger_request_credits.id
-       ) != 1
-       OR (
-           SELECT COALESCE(SUM(operator_credits), 0)
-             FROM ledger_operator_credits
-            WHERE request_credit_id = ledger_request_credits.id
-       ) + provider_credits != gross_credits
-   )`,
-		now,
-		sqliteTimeText(windowEnd),
-	)
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err == nil {
-		sqliteutil.ObserveSlowStep("settlement_quarantine_operator_split_mismatch", time.Since(began), n)
 	}
 	if _, err := conn.ExecContext(ctx, `
 CREATE TEMP TABLE IF NOT EXISTS settlement_eligible_request_credits (
@@ -210,6 +352,9 @@ SELECT lrc.id, lrc.provider_id
 		sqliteTimeText(windowStart),
 		sqliteTimeText(windowEnd),
 	); err != nil {
+		return err
+	}
+	if err := quarantineEligibleSplitMismatchesTx(ctx, conn, now); err != nil {
 		return err
 	}
 	// SPEC-005 §7.10: credits released from a voided row met the minimum once, so

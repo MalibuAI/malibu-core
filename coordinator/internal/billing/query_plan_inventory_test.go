@@ -269,17 +269,19 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 			want:    []string{"(request_id=? AND attempt_n=?)"}},
 
 		// --- periodic: settlement run (settlement.go) ---
-		// TODO(#355 follow-up: settlement quarantine watermark): the two
-		// RunSettlement quarantine UPDATEs search idx_lrc_quarantine by
-		// (quarantined = 0, ts_utc < window end), re-checking every unsettled
-		// credit before the window end inside the settlement's write
-		// transaction. Most credits stay unsettled, so no index on settled = 0
-		// narrows it; bounding it needs a checked-through watermark in the
-		// settlement run (formally modelled), not an index.
-		{name: "settlement conflicting id quarantine", class: "periodic", src: "settlement.go",
-			srcText: "`\nUPDATE ledger_request_credits\n   SET quarantined = 1,\n       quarantine_reason = COALESCE(quarantine_reason, 'conflicting_settlement_id'),\n       updated_at_utc = ?\n WHERE `+sqliteTimeBefore(\"ts_utc\")+`\n   AND settled = 0\n   AND settlement_id IS NOT NULL\n   AND quarantined = 0`"},
-		{name: "settlement operator split quarantine", class: "periodic", src: "settlement.go",
-			srcText: "`\nUPDATE ledger_request_credits\n   SET quarantined = 1,\n       quarantine_reason = COALESCE(quarantine_reason, 'operator_split_mismatch'),\n       updated_at_utc = ?\n WHERE `+sqliteTimeBefore(\"ts_utc\")+`\n   AND settled = 0\n   AND settlement_id IS NULL\n   AND quarantined = 0\n   AND (\n       (\n           SELECT COUNT(*)\n             FROM ledger_operator_credits\n            WHERE request_credit_id = ledger_request_credits.id\n       ) != 1\n       OR (\n           SELECT COALESCE(SUM(operator_credits), 0)\n             FROM ledger_operator_credits\n            WHERE request_credit_id = ledger_request_credits.id\n       ) + provider_credits != gross_credits\n   )`"},
+		// The two quarantine sweeps walk the rowid range above the
+		// persisted checked-through watermark (#355 P1.5 follow-up), never idx_lrc_quarantine,
+		// which holds every unquarantined credit before the window end.
+		{name: "settlement quarantine watermark read", class: "periodic", sql: settlementQuarantineWatermarkReadSQL,
+			want: []string{"ledger_settlement_quarantine_watermark USING INTEGER PRIMARY KEY (rowid=?)"}},
+		{name: "settlement conflicting id quarantine", class: "periodic", sql: settlementQuarantineConflictingSQL,
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid>?)"}},
+		{name: "settlement operator split quarantine", class: "periodic", src: "code", sql: settlementQuarantineSplitSQL,
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid>?)"}},
+		{name: "settlement quarantine watermark blocker", class: "periodic", sql: settlementQuarantineBlockerSQL,
+			want: []string{"SEARCH ledger_request_credits USING INTEGER PRIMARY KEY (rowid>?)"}},
+		{name: "settlement quarantine max credit", class: "periodic", sql: settlementQuarantineMaxCreditSQL},
+		{name: "settlement quarantine watermark write", class: "periodic", sql: settlementQuarantineWatermarkWriteSQL},
 		{name: "settlement missed window probe", class: "periodic", src: "settlement.go",
 			sql: `SELECT (SELECT MIN(ts_utc) FROM ledger_request_credits WHERE ts_utc < ?), (SELECT MIN(window_end_utc) FROM ledger_settlement_windows WHERE cadence_days = ?)`},
 		// --- periodic: prepaid hold charging (prepaid.go) ---
@@ -777,6 +779,10 @@ func openPlanInventoryDBs(t *testing.T) map[string]*sql.DB {
 	}
 	// The payout pipeline tables the ledger rollup's abandoned rule reads.
 	createAbandonedRuleTables(t, store.db)
+	// The settlement run creates its quarantine watermark table (#355 P1.5 follow-up).
+	if _, err := store.db.Exec(settlementQuarantineWatermarkTableSQL); err != nil {
+		t.Fatal(err)
+	}
 	return map[string]*sql.DB{"": store.db, "journal": journalDB}
 }
 
@@ -878,6 +884,7 @@ var planCoordinatorDynamicWriteAllow = map[string]string{
 	"seller_freeze.go: `UPDATE seller_accounts SET trust_level=CASE WHEN track='ope #9be71d43":                 "keyed by the seller account primary key",
 	"seller_ledger.go: `UPDATE seller_worker_controls SET ` + set + `,actor=?,reaso #ebc6ebd8":                 "keyed by treasury, the primary key; set clause from fixed columns",
 	"settlement.go: UPDATE ledger_request_credits SET settled = 1, settlement_id #3f3b80a6":                    "joins the TEMP eligible set of the running settlement, keyed by provider and id",
+	"settlement.go: DELETE FROM settlement_eligible_request_credits WHERE id = ? #c7872839":                    "TEMP eligible set of the running settlement, by id (its primary key)",
 	"settlement_output.go: ` UPDATE ledger_request_credits SET quarantined = 1, quarant #86822c94":             "settlement output quarantine keyed by request ids",
 	"store.go: DELETE FROM request_idempotency_keys WHERE rowid IN ( #44b8ca5e":                                "request_log retention: rowid batches built by the caller",
 	"store.go: DELETE FROM request_log WHERE rowid IN ( #58f9049a":                                             "request_log retention: rowid batches built by the caller",

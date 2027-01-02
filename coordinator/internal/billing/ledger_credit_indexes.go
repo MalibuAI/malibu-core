@@ -22,10 +22,8 @@ import (
 //     settlement_id IS NOT NULL, which "settlement_id = ?" implies, so
 //     unsettled credits cost nothing.
 //
-// The settlement run's quarantine UPDATEs are not served here: they re-check
-// every unsettled credit before the window end, and most credits are
-// unsettled, so an index on settled = 0 would not narrow them (and would draw
-// other settled = 0 lookups off their primary-key plans).
+// The settlement run's quarantine UPDATEs are not served here: they walk the
+// rowid range above the settlement quarantine watermark (#355 P1.5 follow-up).
 var ledgerCreditIndexes = []operatorIndex{
 	{
 		key:     "ledger_credits_settlement_request",
@@ -37,7 +35,9 @@ var ledgerCreditIndexes = []operatorIndex{
 }
 
 // LedgerCreditIndexStates reports the operator-built ledger credit indexes
-// without changing the database, in the `migrate-indexes --check` schema.
+// without changing the database, in the `migrate-indexes --check` schema. A
+// key whose schema read fails is reported as unknown; the error is always
+// nil.
 func LedgerCreditIndexStates(ctx context.Context, db *sql.DB) ([]OperatorIndexState, error) {
 	return operatorIndexStates(ctx, db, "ledger credit indexes", ledgerCreditIndexes)
 }

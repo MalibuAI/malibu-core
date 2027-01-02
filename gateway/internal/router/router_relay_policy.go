@@ -1006,6 +1006,6 @@ func (m *routerBackendManager) applyDynamicRoutesWithCommit(
 		now.UTC(),
 		normFn,
 	)
-	m.state.Store(next)
+	m.storeStateLocked(next)
 	return nil
 }

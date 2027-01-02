@@ -118,7 +118,7 @@ func (m *routerBackendManager) matchFreeAccessModel(model string) (cfg config.Ro
 			if !paidOK {
 				return expiredFreeAccessModelConfig(config.RouterBackendModelConfig{ID: entry.PaidModelID}, lower), true, true
 			}
-			return freeAccessModelConfig(paid, entry), true, true
+			return applyFreeAccessDiscoveredVision(freeAccessModelConfig(paid, entry), m.discoveredFreeVision(entry)), true, true
 		}
 	}
 	// 2. Any "-free" spelling whose base resolves to a configured entry's paid
@@ -137,7 +137,7 @@ func (m *routerBackendManager) matchFreeAccessModel(model string) (cfg config.Ro
 	}
 	for _, entry := range entries {
 		if paid, paidOK := m.matchModelBase(entry.PaidModelID); paidOK && paid.ID == baseCfg.ID {
-			return freeAccessModelConfig(paid, entry), true, true
+			return applyFreeAccessDiscoveredVision(freeAccessModelConfig(paid, entry), m.discoveredFreeVision(entry)), true, true
 		}
 	}
 	// Unconfigured / expired "*-free" spelling of a known paid model: claim it
@@ -421,4 +421,141 @@ func (m *routerBackendManager) isFreeAccessSpelling(id, norm string) bool {
 	}
 	_, ok := m.matchModelBase(base)
 	return ok
+}
+
+type discoveredFreeVisionEntry struct {
+	id     string
+	vision bool
+}
+
+// freeDiscoveredVisionMap stores immutable vision capabilities explicitly
+// reported by relay discovery for -free model spellings. Exact keys
+// (StripMalibuModelPrefix) always win over bare-suffix fallbacks, and
+// conflicting bare suffixes across distinct vendor prefixes are dropped so
+// cross-vendor collisions never misclassify a model.
+type freeDiscoveredVisionMap struct {
+	exact map[string]bool
+	bare  map[string]bool
+}
+
+type freeDiscoveredVisionBuilder struct {
+	exact        map[string]bool
+	bare         map[string]bool
+	bareConflict map[string]bool
+}
+
+func newFreeDiscoveredVisionBuilder() *freeDiscoveredVisionBuilder {
+	return &freeDiscoveredVisionBuilder{
+		exact:        make(map[string]bool),
+		bare:         make(map[string]bool),
+		bareConflict: make(map[string]bool),
+	}
+}
+
+func (b *freeDiscoveredVisionBuilder) add(id string, vision bool) {
+	exactKey := config.StripMalibuModelPrefix(id)
+	if exactKey == "" {
+		return
+	}
+	if _, exists := b.exact[exactKey]; exists {
+		// Duplicate exact key (same vendor/model): first-seen wins on exact and
+		// must never fall through to poison b.bare.
+		return
+	}
+	insertedExact := false
+	if len(b.exact) < maxDiscoveredModels {
+		b.exact[exactKey] = vision
+		insertedExact = true
+	}
+	if slash := strings.LastIndexByte(exactKey, '/'); slash >= 0 && slash+1 < len(exactKey) {
+		bareKey := exactKey[slash+1:]
+		if b.bareConflict[bareKey] {
+			return
+		}
+		if prev, exists := b.bare[bareKey]; !exists {
+			if insertedExact {
+				b.bare[bareKey] = vision
+			}
+		} else if prev != vision {
+			delete(b.bare, bareKey)
+			b.bareConflict[bareKey] = true
+		}
+	}
+}
+
+func (b *freeDiscoveredVisionBuilder) build() *freeDiscoveredVisionMap {
+	if b == nil || (len(b.exact) == 0 && len(b.bare) == 0) {
+		return nil
+	}
+	for k := range b.exact {
+		delete(b.bare, k)
+	}
+	return &freeDiscoveredVisionMap{
+		exact: b.exact,
+		bare:  b.bare,
+	}
+}
+
+func (v *freeDiscoveredVisionMap) lookup(entry config.RouterBackendFreeAccessModelConfig) *bool {
+	if v == nil {
+		return nil
+	}
+	upKey := config.StripMalibuModelPrefix(entry.UpstreamID)
+	modelKey := config.StripMalibuModelPrefix(entry.ModelID)
+	// 1. Exact match on UpstreamID, then ModelID.
+	for _, key := range []string{upKey, modelKey} {
+		if key == "" {
+			continue
+		}
+		if val, ok := v.exact[key]; ok {
+			res := val
+			return &res
+		}
+	}
+	// 2. Bare-suffix fallback without cross-vendor bleeding:
+	//    - If lookup key has '/', match its bare suffix only against exact bare IDs.
+	//    - If lookup key has no '/', match against bare suffixes derived from
+	//      vendor-prefixed discovered IDs, unless UpstreamID pins a different vendor.
+	upHasVendor := strings.Contains(upKey, "/")
+	for _, key := range []string{upKey, modelKey} {
+		if key == "" {
+			continue
+		}
+		if slash := strings.LastIndexByte(key, '/'); slash >= 0 && slash+1 < len(key) {
+			bare := key[slash+1:]
+			if val, ok := v.exact[bare]; ok {
+				res := val
+				return &res
+			}
+		} else if key == upKey || !upHasVendor {
+			if val, ok := v.bare[key]; ok {
+				res := val
+				return &res
+			}
+		}
+	}
+	return nil
+}
+
+func (m *routerBackendManager) discoveredFreeVision(entry config.RouterBackendFreeAccessModelConfig) *bool {
+	st := m.currentState()
+	if st == nil || st.freeDiscoveredVision == nil {
+		return nil
+	}
+	return st.freeDiscoveredVision.lookup(entry)
+}
+
+// applyFreeAccessDiscoveredVision narrows a free-access route's vision flags
+// when relay discovery explicitly reported vision: false. It never widens
+// Vision above the paid parent's configured capability.
+func applyFreeAccessDiscoveredVision(cfg config.RouterBackendModelConfig, discovered *bool) config.RouterBackendModelConfig {
+	if discovered == nil {
+		return cfg
+	}
+	if !*discovered {
+		cfg.Vision = false
+		cfg.AllowRemoteImageURLs = false
+		cfg.InlineRemoteImageURLs = nil
+	}
+	return cfg
 }

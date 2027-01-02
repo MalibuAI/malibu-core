@@ -1588,7 +1588,7 @@ func (s *Server) tryHedgedStreamPair(
 		if resp.StatusCode != http.StatusOK {
 			out.httpStatus = resp.StatusCode
 			out.retryAfter = parseRetryAfterDuration(resp.Header.Get("Retry-After"), s.now().UTC())
-			if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge {
+			if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge || resp.StatusCode == http.StatusUnprocessableEntity {
 				out.errBody, _ = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			} else {
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))

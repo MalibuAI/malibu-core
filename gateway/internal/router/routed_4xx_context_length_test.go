@@ -114,6 +114,60 @@ func TestScrubRoutedUpstreamErrorWithBody(t *testing.T) {
 			wantCode:   "routed_backend_error",
 			wantMsg:    "Invalid request. Please check your parameters and try again.",
 		},
+		{
+			name:       "400 image_input_unsupported normalized to canonical 400 unsupported_media",
+			status:     http.StatusBadRequest,
+			body:       `{"error":{"code":"image_input_unsupported","message":"secret upstream detail"}}`,
+			wantStatus: http.StatusBadRequest,
+			wantType:   "invalid_request_error",
+			wantCode:   "unsupported_media",
+			wantMsg:    "Image input is not supported for this model.",
+		},
+		{
+			name:       "422 image_input_unsupported normalized to canonical 400 unsupported_media",
+			status:     http.StatusUnprocessableEntity,
+			body:       `{"error":{"code":" image_input_unsupported ","message":"secret upstream detail"}}`,
+			wantStatus: http.StatusBadRequest,
+			wantType:   "invalid_request_error",
+			wantCode:   "unsupported_media",
+			wantMsg:    "Image input is not supported for this model.",
+		},
+		{
+			name:       "400 unsupported_media normalized to canonical 400 unsupported_media without raw message",
+			status:     http.StatusBadRequest,
+			body:       `{"error":{"code":"unsupported_media","message":"secret upstream detail"}}`,
+			wantStatus: http.StatusBadRequest,
+			wantType:   "invalid_request_error",
+			wantCode:   "unsupported_media",
+			wantMsg:    "Image input is not supported for this model.",
+		},
+		{
+			name:       "500 image_input_unsupported scrubbed to 502",
+			status:     http.StatusInternalServerError,
+			body:       `{"error":{"code":"image_input_unsupported","message":"secret upstream detail"}}`,
+			wantStatus: http.StatusBadGateway,
+			wantType:   "api_error",
+			wantCode:   "routed_backend_unavailable",
+			wantMsg:    "Service temporarily unavailable. Please try again shortly.",
+		},
+		{
+			name:       "502 image_input_unsupported scrubbed to 502",
+			status:     http.StatusBadGateway,
+			body:       `{"error":{"code":"image_input_unsupported","message":"secret upstream detail"}}`,
+			wantStatus: http.StatusBadGateway,
+			wantType:   "api_error",
+			wantCode:   "routed_backend_unavailable",
+			wantMsg:    "Service temporarily unavailable. Please try again shortly.",
+		},
+		{
+			name:       "503 image_input_unsupported scrubbed to 502",
+			status:     http.StatusServiceUnavailable,
+			body:       `{"error":{"code":"image_input_unsupported","message":"secret upstream detail"}}`,
+			wantStatus: http.StatusBadGateway,
+			wantType:   "api_error",
+			wantCode:   "routed_backend_unavailable",
+			wantMsg:    "Service temporarily unavailable. Please try again shortly.",
+		},
 	}
 
 	for _, tc := range tests {
@@ -989,5 +1043,275 @@ func TestUnlimited503CapacityUnavailableStillReturns503(t *testing.T) {
 	}
 	if srv.routerBackend.breakerOpen(upstreamSrv.URL, srv.now().UTC()) {
 		t.Fatal("genuine unlimited_capacity_unavailable 503 must not trip target breaker")
+	}
+}
+
+func TestRoutedImageInputUnsupportedSanitizedE2E(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		freeAccess bool
+	}{
+		{name: "paid 400", status: http.StatusBadRequest},
+		{name: "paid 422", status: http.StatusUnprocessableEntity},
+		{name: "free 400", status: http.StatusBadRequest, freeAccess: true},
+		{name: "free 422", status: http.StatusUnprocessableEntity, freeAccess: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, `{"error":{"code":"image_input_unsupported","message":"secret upstream detail","retryable":true}}`)
+			}))
+			defer upstreamSrv.Close()
+
+			var mu sync.Mutex
+			var closes []routedBillingCloseRequest
+			coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/poolz":
+					writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+				case routedBillingAdmitPath:
+					var req routedBillingAdmitRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					bound := int64(500)
+					if req.FreeAccess {
+						bound = 0
+					}
+					writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+						HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+						Model: req.Model, Funding: "prepaid", Day: req.Day,
+						BoundCredits: bound, FreeAccessApplied: req.FreeAccess,
+					})
+				case routedBillingClosePath:
+					var req routedBillingCloseRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					mu.Lock()
+					closes = append(closes, req)
+					mu.Unlock()
+					writeJSON(w, http.StatusOK, map[string]any{"settled": true, "gross_credits": 0})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer coordSrv.Close()
+
+			modelID := paygTestModel
+			var srv *Server
+			h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+				c.Coordinator.BuyerURL = coordSrv.URL
+				c.Coordinator.OperatorURL = coordSrv.URL
+				c.Coordinator.ServiceToken = "svc-tok"
+				c.Settlement.JournalRecoveryGraceSeconds = 10
+				c.Quotas.AccountConcurrency = 8
+				c.RouterBackend = config.RouterBackendConfig{
+					Enabled: true, BaseURL: upstreamSrv.URL + "/_relay/or", APIKey: "sk-up", TimeoutSeconds: 10,
+					MaxConcurrency: 16, PerModelConcurrency: 8, BreakerFailureThreshold: 1, BreakerCooldownSeconds: 60,
+					CacheKeySecret: "img-unsupported-secret",
+					Models: []config.RouterBackendModelConfig{{
+						ID: paygTestModel, UpstreamID: paygTestModel, ContextWindow: 128000, MaxOutputTokens: 4096,
+						Vision: true, BaseURL: upstreamSrv.URL + "/_relay/or", APIKey: "sk-up",
+					}},
+					FreeAccess: config.RouterBackendFreeAccessConfig{
+						Enabled: tc.freeAccess,
+						Models: []config.RouterBackendFreeAccessModelConfig{{
+							ModelID:     paygTestModel + "-free",
+							PaidModelID: paygTestModel,
+							UpstreamID:  paygTestModel + "-free",
+							MinTier:     config.FreeAccessTierEntryPaid,
+						}},
+					},
+				}
+			}, func(s *Server) { srv = s })
+			if tc.freeAccess {
+				modelID = paygTestModel + "-free"
+			}
+			key := createAccountAndKey(t, store, cfg, "acct_img_unsupported")
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+modelID+`","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`))
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), "secret upstream detail") {
+				t.Fatalf("response leaked raw upstream message: %s", rec.Body.String())
+			}
+			var env struct {
+				Error struct {
+					Type      string `json:"type"`
+					Code      string `json:"code"`
+					Message   string `json:"message"`
+					Retryable *bool  `json:"retryable"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+				t.Fatalf("decode error envelope: %v; body=%s", err, rec.Body.String())
+			}
+			if env.Error.Type != "invalid_request_error" || env.Error.Code != "unsupported_media" || env.Error.Message != unsupportedImageInputMessage {
+				t.Fatalf("unexpected error envelope: %+v", env.Error)
+			}
+			if env.Error.Retryable == nil || *env.Error.Retryable {
+				t.Fatalf("retryable = %v, want false", env.Error.Retryable)
+			}
+			if srv.routerBackend.breakerOpen(upstreamSrv.URL+"/_relay/or", srv.now().UTC()) {
+				t.Fatal("image_input_unsupported must not trip upstream circuit breaker")
+			}
+			mu.Lock()
+			gotCloses := append([]routedBillingCloseRequest(nil), closes...)
+			mu.Unlock()
+			if len(gotCloses) != 1 {
+				t.Fatalf("expected 1 billing close, got %d", len(gotCloses))
+			}
+			if gotCloses[0].PromptTokens != 0 || gotCloses[0].CompletionTokens != 0 || gotCloses[0].UseBound {
+				t.Fatalf("expected zero-charge close, got %+v", gotCloses[0])
+			}
+		})
+	}
+}
+
+func TestHedgedStream422ImageInputUnsupportedPrefersUnsupportedMedia(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		primaryStatus     int
+		primaryBody       string
+		wantPrimaryBroken bool
+	}{
+		{
+			name:              "generic 422 primary vs 422 image_input_unsupported secondary",
+			primaryStatus:     http.StatusUnprocessableEntity,
+			primaryBody:       `{"error":{"message":"generic unprocessable"}}`,
+			wantPrimaryBroken: false,
+		},
+		{
+			name:              "502 primary vs 422 image_input_unsupported secondary preserves breaker strike",
+			primaryStatus:     http.StatusBadGateway,
+			primaryBody:       `{"error":{"message":"upstream boom"}}`,
+			wantPrimaryBroken: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bothArrived := make(chan struct{})
+			var arrivals atomic.Int32
+			signalArrival := func() {
+				if arrivals.Add(1) == 2 {
+					close(bothArrived)
+				}
+				select {
+				case <-bothArrived:
+				case <-time.After(2 * time.Second):
+				}
+			}
+
+			pSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				signalArrival()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.primaryStatus)
+				_, _ = io.WriteString(w, tc.primaryBody)
+			}))
+			defer pSrv.Close()
+
+			sSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				signalArrival()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = io.WriteString(w, `{"error":{"code":"image_input_unsupported","message":"secret upstream detail","retryable":true}}`)
+			}))
+			defer sSrv.Close()
+
+			var mu sync.Mutex
+			var closes []routedBillingCloseRequest
+			coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/poolz":
+					writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+				case routedBillingAdmitPath:
+					var req routedBillingAdmitRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+						HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+						Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000,
+					})
+				case routedBillingClosePath:
+					var req routedBillingCloseRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					mu.Lock()
+					closes = append(closes, req)
+					mu.Unlock()
+					writeJSON(w, http.StatusOK, map[string]any{"settled": true, "charged_credits": 0})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer coordSrv.Close()
+
+			var srv *Server
+			h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+				c.Coordinator.BuyerURL = coordSrv.URL
+				c.Coordinator.OperatorURL = coordSrv.URL
+				c.Coordinator.ServiceToken = "svc-tok"
+				c.Settlement.JournalRecoveryGraceSeconds = 10
+				c.Quotas.AccountConcurrency = 8
+				c.RouterBackend = config.RouterBackendConfig{
+					Enabled: true, TimeoutSeconds: 10, HedgedRacingDelayMs: 5,
+					MaxConcurrency: 16, PerModelConcurrency: 8, BreakerFailureThreshold: 1, BreakerCooldownSeconds: 60,
+					CacheKeySecret: "hedged-422-img-secret",
+					Models: []config.RouterBackendModelConfig{{
+						ID: paygTestModel, UpstreamID: paygTestModel, ContextWindow: 262144, MaxOutputTokens: 4096,
+						Vision: true,
+						Upstreams: []config.RouterBackendUpstreamConfig{
+							{BaseURL: pSrv.URL, APIKey: "sk-p", UpstreamID: paygTestModel},
+							{BaseURL: sSrv.URL, APIKey: "sk-s", UpstreamID: paygTestModel},
+						},
+					}},
+				}
+			}, func(s *Server) { srv = s })
+			key := createAccountAndKey(t, store, cfg, "acct_hedged_422_img")
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+paygTestModel+`","stream":true,"max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]}`))
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), "secret upstream detail") {
+				t.Fatalf("response leaked raw upstream message: %s", rec.Body.String())
+			}
+			var env struct {
+				Error struct {
+					Type      string `json:"type"`
+					Code      string `json:"code"`
+					Message   string `json:"message"`
+					Retryable *bool  `json:"retryable"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+				t.Fatalf("decode error envelope: %v; body=%s", err, rec.Body.String())
+			}
+			if env.Error.Type != "invalid_request_error" || env.Error.Code != "unsupported_media" || env.Error.Message != unsupportedImageInputMessage {
+				t.Fatalf("unexpected error envelope: %+v", env.Error)
+			}
+			if env.Error.Retryable == nil || *env.Error.Retryable {
+				t.Fatalf("retryable = %v, want false", env.Error.Retryable)
+			}
+			if srv.routerBackend.breakerOpen(sSrv.URL, srv.now().UTC()) {
+				t.Fatal("secondary 422 image_input_unsupported must not trip secondary breaker")
+			}
+			if gotBroken := srv.routerBackend.breakerOpen(pSrv.URL, srv.now().UTC()); gotBroken != tc.wantPrimaryBroken {
+				t.Fatalf("primary breakerOpen = %v, want %v", gotBroken, tc.wantPrimaryBroken)
+			}
+			mu.Lock()
+			gotCloses := append([]routedBillingCloseRequest(nil), closes...)
+			mu.Unlock()
+			if len(gotCloses) != 1 || gotCloses[0].PromptTokens != 0 || gotCloses[0].CompletionTokens != 0 || gotCloses[0].UseBound {
+				t.Fatalf("expected single zero-charge close, got %+v", gotCloses)
+			}
+		})
 	}
 }

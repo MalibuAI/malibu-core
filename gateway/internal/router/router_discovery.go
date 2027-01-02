@@ -296,14 +296,14 @@ func convertDiscoveredModelWithPresence(raw upstreamDiscoveredModel, src config.
 	}, pres
 }
 
-func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *http.Client, src config.RouterBackendDiscoverySourceConfig, discCfg config.RouterBackendDiscoveryConfig) ([]config.RouterBackendModelConfig, map[string]discoveredFieldPresence, error) {
+func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *http.Client, src config.RouterBackendDiscoverySourceConfig, discCfg config.RouterBackendDiscoveryConfig) ([]config.RouterBackendModelConfig, map[string]discoveredFieldPresence, []discoveredFreeVisionEntry, error) {
 	endpoint, err := discoveryModelsURL(src.BaseURL)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	apiKey := strings.TrimSpace(src.APIKey)
@@ -315,25 +315,26 @@ func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *ht
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("discovery endpoint returned HTTP %d", resp.StatusCode)
+		return nil, nil, nil, fmt.Errorf("discovery endpoint returned HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryModelsBodyBytes+1))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if int64(len(body)) > maxDiscoveryModelsBodyBytes {
-		return nil, nil, fmt.Errorf("discovery response exceeds %d bytes", maxDiscoveryModelsBodyBytes)
+		return nil, nil, nil, fmt.Errorf("discovery response exceeds %d bytes", maxDiscoveryModelsBodyBytes)
 	}
 	var parsed upstreamModelsListResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, nil, fmt.Errorf("decode discovery response: %w", err)
+		return nil, nil, nil, fmt.Errorf("decode discovery response: %w", err)
 	}
 	out := make([]config.RouterBackendModelConfig, 0, min(len(parsed.Data), maxDiscoveredModels))
 	presMap := make(map[string]discoveredFieldPresence, min(len(parsed.Data), maxDiscoveredModels))
+	var freeVision []discoveredFreeVisionEntry
 	for _, raw := range parsed.Data {
 		if len(out) >= maxDiscoveredModels {
 			break
@@ -342,10 +343,15 @@ func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *ht
 			continue
 		}
 		m, pres := convertDiscoveredModelWithPresence(raw, src, discCfg)
+		// Capture per-entry explicit vision for -free spellings before presMap
+		// overwrite so duplicate IDs in one response never drop or invert flags.
+		if pres.Vision && strings.HasSuffix(config.StripMalibuModelPrefix(m.ID), "-free") {
+			freeVision = append(freeVision, discoveredFreeVisionEntry{id: m.ID, vision: m.Vision})
+		}
 		out = append(out, m)
 		presMap[strings.ToLower(strings.TrimSpace(m.ID))] = pres
 	}
-	return out, presMap, nil
+	return out, presMap, freeVision, nil
 }
 
 func (s *Server) loadPublicRateCardCacheForDiscovery(ctx context.Context) (*publicRateCardDerivedCache, bool) {
@@ -404,17 +410,18 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 	}
 
 	type sourceFetchResult struct {
-		key      string
-		models   []config.RouterBackendModelConfig
-		presence map[string]discoveredFieldPresence
-		ok       bool
+		key        string
+		models     []config.RouterBackendModelConfig
+		presence   map[string]discoveredFieldPresence
+		freeVision []discoveredFreeVisionEntry
+		ok         bool
 	}
 	results := make([]sourceFetchResult, 0, len(sources))
 	var firstErr error
 	succeededSources := 0
 	for i, src := range sources {
 		srcKey := fmt.Sprintf("%d:%s", i, normalizeDiscoveryBaseURL(src.BaseURL))
-		models, presMap, err := s.fetchDiscoveredModelsFromSource(reqCtx, client, src, discCfg)
+		models, presMap, freeVision, err := s.fetchDiscoveredModelsFromSource(reqCtx, client, src, discCfg)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -432,7 +439,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 			}
 			filtered = append(filtered, m)
 		}
-		results = append(results, sourceFetchResult{key: srcKey, models: filtered, presence: presMap, ok: true})
+		results = append(results, sourceFetchResult{key: srcKey, models: filtered, presence: presMap, freeVision: freeVision, ok: true})
 	}
 	if succeededSources == 0 {
 		if firstErr != nil {
@@ -448,28 +455,42 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 	if mgr.discoveredPresenceSrc == nil {
 		mgr.discoveredPresenceSrc = make(map[string]map[string]discoveredFieldPresence, len(sources))
 	}
+	if mgr.discoveredFreeVisionSrc == nil {
+		mgr.discoveredFreeVisionSrc = make(map[string][]discoveredFreeVisionEntry, len(sources))
+	}
 	for _, res := range results {
 		if res.ok {
 			mgr.discoveredBySource[res.key] = res.models
 			mgr.discoveredPresenceSrc[res.key] = res.presence
+			mgr.discoveredFreeVisionSrc[res.key] = res.freeVision
 		}
 	}
 	pol := mgr.currentPolicy()
 	normFn := func(id string) string { return normalizeDynamicRelayModel(id, pol) }
 	discoveredByNorm := make(map[string]config.RouterBackendModelConfig)
 	mergedPresence := make(map[string]discoveredFieldPresence)
+	freeVisionBuilder := newFreeDiscoveredVisionBuilder()
 	for _, res := range results {
+		// Record explicit vision flags reported for -free spellings even if
+		// RequireRateCardRow filtered them out of discoveredBySource.
+		for _, fv := range mgr.discoveredFreeVisionSrc[res.key] {
+			if mgr.isFreeAccessSpelling(fv.id, normFn(fv.id)) {
+				freeVisionBuilder.add(fv.id, fv.vision)
+			}
+		}
 		srcPres := mgr.discoveredPresenceSrc[res.key]
 		for _, m := range mgr.discoveredBySource[res.key] {
-			if len(discoveredByNorm) >= maxDiscoveredModels {
-				break
-			}
 			norm := normFn(m.ID)
 			// A discovered -free spelling of the free access paid model
 			// normalizes onto the paid key; first-seen must never let it
 			// replace (or enrich) the paid entry. The free route is built
-			// from the paid entry instead (free_access.go).
+			// from the paid entry instead (free_access.go), with explicit
+			// vision capability narrowed via freeDiscoveredVision (populated
+			// above from discoveredFreeVisionSrc).
 			if mgr.isFreeAccessSpelling(m.ID, norm) {
+				continue
+			}
+			if len(discoveredByNorm) >= maxDiscoveredModels {
 				continue
 			}
 			if _, exists := discoveredByNorm[norm]; !exists {
@@ -493,6 +514,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 
 	mgr.discoveredModels = discovered
 	mgr.discoveredPresence = mergedPresence
+	mgr.freeDiscoveredVision = freeVisionBuilder.build()
 	cur := mgr.state.Load()
 	var prevSlots map[string]*routedModelSlots
 	var snapVer int64
@@ -526,7 +548,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 		s.now().UTC(),
 		normFn,
 	)
-	mgr.state.Store(next)
+	mgr.storeStateLocked(next)
 	mgr.reloadMu.Unlock()
 
 	s.invalidateDerivedRateCardCache()

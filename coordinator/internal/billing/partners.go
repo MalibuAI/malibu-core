@@ -182,7 +182,7 @@ func createPartnerTx(ctx context.Context, conn *sql.Conn, in Partner, now time.T
 	if err != nil || !unlimitedAccountIDPattern.MatchString(in.AccountID) || !validPartnerTerms(in.UnlimitedShareBps, in.AttributionTermDays, in.Notes) {
 		return Partner{}, ErrPartnerInvalid
 	}
-	if closed, err := hasRow(ctx, conn, "partner closed account", `SELECT EXISTS(SELECT 1 FROM account_closures WHERE account_id = ?)`, in.AccountID); err != nil {
+	if closed, err := accountClosedQ(ctx, conn, in.AccountID); err != nil {
 		return Partner{}, err
 	} else if closed {
 		return Partner{}, ErrPartnerAccountClosed

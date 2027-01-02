@@ -1004,6 +1004,10 @@ func TestMediaBillingResellerIsolation(t *testing.T) {
 	if b := mustBalance(t, store, mixedReseller); b.PromoAvailable() != 500 || b.PromoSpent != 0 {
 		t.Fatalf("promo balance touched by reseller media settle: %+v", b)
 	}
+	var keySpent int64
+	if err := store.db.QueryRowContext(ctx, `SELECT spent_credits FROM prepaid_key_budgets WHERE account_id = ? AND key_id = ?`, mixedReseller, "key_child_rm_ok").Scan(&keySpent); err != nil || keySpent != 40 {
+		t.Fatalf("child key spent_credits after media settle = %d (err=%v), want 40", keySpent, err)
+	}
 
 	// Suspended reseller is rejected with ErrResellerNotApproved even with remaining crypto headroom.
 	if _, err := store.SetResellerAccountStatus(ctx, mixedReseller, ResellerStatusSuspended, "audit suspend", now); err != nil {

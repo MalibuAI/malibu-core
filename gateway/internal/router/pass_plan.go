@@ -139,8 +139,8 @@ func (s *Server) notePassNegativeIfUnentitled(accountID, modelID string) {
 // during a coordinator outage without leaking slots past live requests that
 // were already streaming when the outage began.
 type passOfflineSlots struct {
-	mu     sync.Mutex
-	inUse  map[string]int
+	mu    sync.Mutex
+	inUse map[string]int
 }
 
 func (p *passOfflineSlots) track(accountID string) func() {

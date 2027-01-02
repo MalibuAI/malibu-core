@@ -72,12 +72,15 @@ const (
 	baseHDCatchUpScansPerTick = 6
 	tronWatchPerTick          = 20
 	// Tron addresses are checked every tick for 2 hours after the buyer viewed
-	// them, then every 10 minutes for 7 days. When more are due than fit in a
-	// tick, the recently viewed ones go first.
-	tronActiveWindow      = 2 * time.Hour
-	tronWatchWindow       = 7 * 24 * time.Hour
-	tronIdleCheckInterval = 10 * time.Minute
-	tronPendingTTL        = 5 * time.Minute
+	// them, then every 10 minutes for the rest of the first day, then every
+	// hour until 7 days have passed: providers also limit requests per day. When more are due
+	// than fit in a tick, the recently viewed ones go first.
+	tronActiveWindow        = 2 * time.Hour
+	tronWatchWindow         = 7 * 24 * time.Hour
+	tronRecentCheckInterval = 10 * time.Minute
+	tronRecentWindow        = 24 * time.Hour
+	tronOldCheckInterval    = time.Hour
+	tronPendingTTL          = 5 * time.Minute
 	// The most the listing API returns in one page.
 	tronDiscoverLimit           = 200
 	tronVerifyPerTick           = 10
@@ -130,7 +133,7 @@ type AffiliateMaturationStore interface {
 type TronDepositStore interface {
 	GetOrCreateTronDepositAddress(ctx context.Context, accountID string, derive func(index uint32) (string, string, error), now time.Time) (billing.TronDepositAddress, error)
 	GetTronDepositAddress(ctx context.Context, accountID string) (billing.TronDepositAddress, error)
-	RecentlyViewedTronDepositAddresses(ctx context.Context, since, activeSince, idleCheckedBefore time.Time, limit int) ([]billing.TronDepositAddress, error)
+	RecentlyViewedTronDepositAddresses(ctx context.Context, due billing.TronWatchDue, limit int) ([]billing.TronDepositAddress, error)
 	TouchTronDepositWatchCheck(ctx context.Context, accountID string, now time.Time) error
 	IsTronDepositCreditedToAccount(ctx context.Context, accountID, txidLower string) (bool, error)
 	CreditedTronDepositTxIDs(ctx context.Context, txids []string) (map[string]bool, error)
@@ -1462,7 +1465,7 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 
 	now := s.now().UTC()
 	s.pruneExpiredTronPending(s.now())
-	addrs, err := ts.RecentlyViewedTronDepositAddresses(tronCtx, now.Add(-tronWatchWindow), now.Add(-tronActiveWindow), now.Add(-tronIdleCheckInterval), tronWatchPerTick)
+	addrs, err := ts.RecentlyViewedTronDepositAddresses(tronCtx, tronWatchDue(now), tronWatchPerTick)
 	if err != nil {
 		if ctx.Err() == nil {
 			s.cfg.Logger.Warn().Err(err).Msg("tron watched addresses lookup failed")
@@ -1488,6 +1491,9 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 	// A transfer confirming on an address that is about to become idle must not
 	// wait for the first idle check.
 	idleSoon := now.Add(-tronActiveWindow + time.Minute).Format(time.RFC3339Nano)
+	// The same goes for an address about to be checked only every hour. The
+	// margin covers the recheck after a minute and the ticks around it.
+	oldSoon := now.Add(-tronRecentWindow + 2*time.Minute).Format(time.RFC3339Nano)
 	runGroup := func(groupCtx context.Context, group []billing.TronDepositAddress, verifyLimit int) {
 		refusedBefore := tick.refused
 		for i, addr := range group {
@@ -1515,12 +1521,16 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 				}
 			}
 			touchAt := s.now().UTC()
+			interval := tronRecentCheckInterval
+			if addr.ViewedAtUTC < oldSoon {
+				interval = tronOldCheckInterval
+			}
 			switch {
 			case res == tronCheckConfirming && (addr.IsIdle || addr.ViewedAtUTC < idleSoon):
 				// Due again next tick, behind idle addresses that waited longer.
-				touchAt = touchAt.Add(-tronIdleCheckInterval)
+				touchAt = touchAt.Add(-interval)
 			case res != tronCheckDone && addr.IsIdle:
-				touchAt = touchAt.Add(-tronIdleCheckInterval + tronUnresolvedRecheck)
+				touchAt = touchAt.Add(-interval + tronUnresolvedRecheck)
 			}
 			if err := ts.TouchTronDepositWatchCheck(ctx, addr.AccountID, touchAt); err != nil {
 				s.cfg.Logger.Warn().Err(err).Str("account_id", addr.AccountID).Msg("tron watch check update failed")
@@ -1542,6 +1552,16 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 	runGroup(activeCtx, activeAddrs, activeVerifyLimit)
 	activeCancel()
 	runGroup(tronCtx, idleAddrs, tronVerifyPerTick)
+}
+
+func tronWatchDue(now time.Time) billing.TronWatchDue {
+	return billing.TronWatchDue{
+		ActiveSince:         now.Add(-tronActiveWindow),
+		RecentSince:         now.Add(-tronRecentWindow),
+		RecentCheckedBefore: now.Add(-tronRecentCheckInterval),
+		Since:               now.Add(-tronWatchWindow),
+		OldCheckedBefore:    now.Add(-tronOldCheckInterval),
+	}
 }
 
 // tronTick counts the work and the problems of one background pass.

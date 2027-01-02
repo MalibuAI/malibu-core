@@ -1828,6 +1828,15 @@ PY
   esac
 }
 
+# refuse_pending_adoption_at URL: refuse_pending_adoption for a path that
+# does not run check_primary_status (the roll without --standby-url).
+refuse_pending_adoption_at() {
+  local code
+  code="$(curl_with_auth monitor primary GET "$1/admin/replication/status" "" "$tmp_root/repl-status.json")" || die "could not send the request"
+  [[ "$code" == "200" ]] || die "GET $1/admin/replication/status returned HTTP $code; nothing was deployed or fenced"
+  refuse_pending_adoption
+}
+
 do_fence() {
   local target_url="${1:-$primary_instance_url}"
   local save_gens_to="${2:-}"
@@ -2565,6 +2574,12 @@ PY
         report_deployed_target false
       fi
       exit 0
+    fi
+    # Before the standby deploy: the fence would refuse a pending adoption.
+    if [[ "$dry_run" == "true" ]]; then
+      printf '[gateway-roll] DRY-RUN GET %s/admin/replication/status: refuse while journal_adoption.state is pending\n' "$primary_instance_url"
+    else
+      refuse_pending_adoption_at "$primary_instance_url"
     fi
     target_lbl="${roll_target:-$standby_cvm_id}"
     write_roll_marker "$target_lbl"

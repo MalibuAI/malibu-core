@@ -282,10 +282,19 @@ func (c *standbyController) markJournalPlannedPromote() {
 	if c.journal == nil {
 		return
 	}
-	if err := c.journal.f.MarkPlannedPromote(); err != nil {
+	if dir := c.journal.f.Dir; c.adoptStaleHere(dir) {
+		// Found marked before the commit: stays blocked, never planned.
+		src, _, _ := replica.ReadJournalMirrorSource(dir)
+		blockStaleJournalMirror(dir, journalAdoptMarker{SourceDatabase: src.DatabaseID, PromotedAt: time.Now().UTC()})
+		return
+	}
+	if err := markJournalPlanned(c.journal.f); err != nil {
 		slog.Warn("replication standby: journal mirror planned-promote mark failed", "error", err)
 	}
 }
+
+// markJournalPlanned writes the planned-promote mark; a test seam.
+var markJournalPlanned = (*replica.JournalFollower).MarkPlannedPromote
 
 // clearJournalPlannedPromote drops a mark left from an earlier planned
 // promotion: a promote without a final sync may leave the mirror holding

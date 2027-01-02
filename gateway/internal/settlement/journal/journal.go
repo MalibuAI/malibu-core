@@ -65,6 +65,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -298,6 +299,13 @@ type Options struct {
 	// their name, so they can be told apart from segments the journal's own
 	// instance wrote (IsAdopterSegment).
 	Adopter bool
+	// InheritedAdopterSegments names adopter-tagged segments that came with
+	// the journal rather than from this adoption (a blue/green peer sweep
+	// wrote them into the instance directory the journal was copied from).
+	// Their seals count like the instance's own (ScanOptions.Revalidate) and
+	// their bytes like the instance's (adopter headroom); a handle never
+	// writes into one.
+	InheritedAdopterSegments []string
 }
 
 // AdopterSegmentTag is the segment-name tag of segments written by an
@@ -308,6 +316,29 @@ const AdopterSegmentTag = "-adopt"
 // adopting peer rather than by the journal's own instance.
 func IsAdopterSegment(name string) bool {
 	return strings.HasPrefix(name, segmentPrefix) && strings.HasSuffix(name, AdopterSegmentTag+segmentSuffix)
+}
+
+// ListAdopterSegments names the segments in dir that IsAdopterSegment
+// names, sorted.
+func ListAdopterSegments(dir string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	names := []string{}
+	for _, e := range entries {
+		if IsAdopterSegment(e.Name()) {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// isOwnAdopterSegment reports whether name is an adopter segment that is not
+// in inherited: one the adoption reading the journal wrote.
+func isOwnAdopterSegment(name string, inherited map[string]bool) bool {
+	return IsAdopterSegment(name) && !inherited[name]
 }
 
 // fileHandle is the narrow view of a segment file the journal writes
@@ -342,6 +373,8 @@ type Journal struct {
 	adopter         bool
 	// adopterLimit caps an adopter's seals and quarantines (see append).
 	adopterLimit int64
+	// inherited is Options.InheritedAdopterSegments; never changes.
+	inherited map[string]bool
 
 	mu           sync.Mutex
 	file         fileHandle
@@ -425,6 +458,12 @@ func Open(opts Options) (*Journal, error) {
 		adopter:         opts.Adopter,
 		wrapFile:        func(f fileHandle) fileHandle { return f },
 	}
+	if len(opts.InheritedAdopterSegments) > 0 {
+		j.inherited = make(map[string]bool, len(opts.InheritedAdopterSegments))
+		for _, name := range opts.InheritedAdopterSegments {
+			j.inherited[name] = true
+		}
+	}
 	j.syncCond = sync.NewCond(&j.mu)
 	if j.segmentMaxBytes <= 0 {
 		j.segmentMaxBytes = DefaultSegmentMaxBytes
@@ -445,17 +484,18 @@ func Open(opts Options) (*Journal, error) {
 	j.ix = ix
 	j.indexed = true
 	j.initDurable(files)
-	var total, own int64
+	var total, adopted int64
 	for _, f := range files {
 		total += f.size
-		if !IsAdopterSegment(f.name) {
-			own += f.size
+		if !isOwnAdopterSegment(f.name, j.inherited) {
+			adopted += f.size
 		}
 	}
 	j.totalBytes = total
-	// Based on the bytes the adopted instance wrote, so a reopen does not
-	// grant another cap over an earlier adopter's writes.
-	j.adopterLimit = adopterHeadroom(j.maxTotalBytes, own)
+	// Based on the bytes that came with the adopted journal (inherited
+	// adopter segments included), so a reopen does not grant another cap
+	// over this adoption's earlier writes.
+	j.adopterLimit = adopterHeadroom(j.maxTotalBytes, adopted)
 	j.metrics.setBytes(total)
 	j.metrics.setIndexKeys(int64(len(ix.keys)))
 	return j, nil
@@ -519,9 +559,10 @@ func (j *Journal) IsAdopter() bool { return j.adopter }
 func (j *Journal) append(rec Record, sync bool) error {
 	// An adopter resolves a journal another instance filled, possibly to its
 	// cap or past it (held segments): its seals and quarantines (about one
-	// per existing key) may use one more cap of headroom above what that
-	// instance wrote (adopter segments not counted, so reopening does not
-	// grow it), so the journal can drain; past that they are refused like
+	// per existing key) may use one more cap of headroom above what came
+	// with the journal (this adoption's own segments not counted, so
+	// reopening does not grow it), so the journal can drain; past that they
+	// are refused like
 	// anything else. New effects stay under the normal cap.
 	if j.adopter && rec.Kind != KindEffect {
 		return j.appendRecordLimit(rec, sync, true, j.adopterLimit)
@@ -531,7 +572,7 @@ func (j *Journal) append(rec Record, sync bool) error {
 
 // adopterHeadroom is max(2*capBytes, adopted+capBytes), saturated at
 // math.MaxInt64 (the cap has no configured upper bound); adopted is the
-// size of the non-adopter segments at open.
+// size at open of every segment but this adoption's own.
 func adopterHeadroom(capBytes, adopted int64) int64 {
 	if capBytes > math.MaxInt64/2 || adopted > math.MaxInt64-capBytes {
 		return math.MaxInt64
@@ -767,8 +808,10 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 	// with (segLess); only if every suffix is taken is the existing file
 	// reopened.
 	// A name Prune is unlinking is never used, even if it is still on disk:
-	// a record appended to it would be unlinked with it.
-	unlinking := func(n string) bool { return j.ix != nil && j.ix.unlinking[n] }
+	// a record appended to it would be unlinked with it. Nor is an inherited
+	// adopter segment's: a seal appended there would not count as this
+	// adoption's.
+	unlinking := func(n string) bool { return j.inherited[n] || (j.ix != nil && j.ix.unlinking[n]) }
 	var f *os.File
 	var err error = os.ErrExist
 	if !unlinking(name) {
@@ -995,7 +1038,8 @@ type ScanOptions struct {
 	// and EffectMediaAdmit effect that has no quarantine and whose seals
 	// were all written by the journal's own instance, the newest at or
 	// after SealedSince (zero: any time). A seal written in an adopter
-	// segment (IsAdopterSegment) takes the effect out of the list, and so
+	// segment (IsAdopterSegment) takes the effect out of the list, unless
+	// the segment is one of Options.InheritedAdopterSegments, and so
 	// does, for a media admit, an EffectMediaClose record in any state (the
 	// close decides the hold), and a media admit whose every seal is
 	// SealRefused (no hold exists). A seal only proves that the effect reached
@@ -1024,7 +1068,7 @@ func (j *Journal) ScanWith(opts ScanOptions) (ScanResult, error) {
 			return ScanResult{}, err
 		}
 		var refs []payloadRef
-		result, refs = ix.render(files, opts)
+		result, refs = ix.render(files, opts, nil)
 		if err = decodeUnsealed(j.dir, &result, refs); err != nil {
 			return ScanResult{}, err
 		}
@@ -1120,7 +1164,7 @@ func (j *Journal) scanIndex(opts ScanOptions) (ScanResult, []payloadRef, error) 
 
 func (j *Journal) renderLocked(files []segmentFile, opts ScanOptions) (ScanResult, []payloadRef) {
 	j.metrics.setIndexKeys(int64(len(j.ix.keys)))
-	return j.ix.render(files, opts)
+	return j.ix.render(files, opts, j.inherited)
 }
 
 // excludeUnlinkingLocked removes from ix the segments Prune already took

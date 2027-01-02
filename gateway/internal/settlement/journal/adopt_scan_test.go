@@ -4,8 +4,10 @@ import (
 	"errors"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -390,5 +392,159 @@ func TestAdopterHeadroomDoesNotGrowOnReopen(t *testing.T) {
 		if n := fill(); n > 2*limit || n > first+512 {
 			t.Fatalf("reopen %d: %d bytes after the first handle stopped at %d (cap %d)", i+1, n, first, limit)
 		}
+	}
+}
+
+func adopterSegmentNames(t *testing.T, dir string) []string {
+	t.Helper()
+	names, err := ListAdopterSegments(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+// Seals in adopter segments that came with the journal (a blue/green peer
+// sweep on the former primary wrote them) are re-checked like the
+// instance's own; only the seals this adoption writes take an effect out.
+// The handle never writes into an inherited segment, even one whose name it
+// would mint itself.
+func TestRevalidateRechecksInheritedAdopterSeals(t *testing.T) {
+	dir := t.TempDir()
+	at := time.Date(2027, 1, 2, 9, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return at }
+	j, err := Open(Options{Dir: dir, Fsync: true, Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]Key{}
+	for _, id := range []string{"swept", "own-sealed"} {
+		rec := Record{AccountID: "a", RequestID: id, Effect: EffectSettle, TotalTokens: 3}
+		if err := j.WriteEffect(rec); err != nil {
+			t.Fatal(err)
+		}
+		keys[id] = rec.Key()
+	}
+	if err := j.WriteSeal(keys["own-sealed"], SealSettled); err != nil {
+		t.Fatal(err)
+	}
+	_ = j.Close()
+	// The peer sweep seals one effect in an adopter segment.
+	at = at.Add(time.Minute)
+	sweep, err := Open(Options{Dir: dir, Fsync: true, Now: clock, Adopter: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sweep.WriteSeal(keys["swept"], SealSettled); err != nil {
+		t.Fatal(err)
+	}
+	_ = sweep.Close()
+	inherited := adopterSegmentNames(t, dir)
+	if len(inherited) != 1 {
+		t.Fatalf("setup: adopter segments %v, want one", inherited)
+	}
+	revalidate := func(a *Journal) []string {
+		t.Helper()
+		res, err := a.ScanWith(ScanOptions{Revalidate: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := []string{}
+		for _, r := range res.Revalidate {
+			out = append(out, r.RequestID)
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	// The adoption opens with the clock of the sweep: the first name it
+	// would mint is the inherited segment's.
+	a, err := Open(Options{Dir: dir, Fsync: true, Now: clock, Adopter: true, InheritedAdopterSegments: inherited})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := revalidate(a); !slices.Equal(got, []string{"own-sealed", "swept"}) {
+		t.Fatalf("Revalidate = %v, want the swept effect re-checked too", got)
+	}
+	if err := a.WriteSeal(keys["swept"], SealSettled); err != nil {
+		t.Fatal(err)
+	}
+	if got := revalidate(a); !slices.Equal(got, []string{"own-sealed"}) {
+		t.Fatalf("Revalidate after the adoption's own seal = %v, want only own-sealed", got)
+	}
+	_ = a.Close()
+	if own := adopterSegmentNames(t, dir); len(own) != 2 || !slices.Contains(own, inherited[0]) {
+		t.Fatalf("adopter segments %v: the adoption's seal must land in a segment of its own beside %s", own, inherited[0])
+	}
+	// Without the option every adopter segment is the reader's own (the
+	// peer sweep's view), as before.
+	b, err := Open(Options{Dir: dir, Fsync: true, Now: clock, Adopter: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := revalidate(b); !slices.Equal(got, []string{"own-sealed"}) {
+		t.Fatalf("Revalidate without inherited segments = %v", got)
+	}
+	_ = b.Close()
+	// An inherited name no longer on disk (pruned) is not minted again.
+	at = at.Add(time.Hour)
+	gone := strings.TrimSuffix(segmentName(at, os.Getpid()), segmentSuffix) + AdopterSegmentTag + segmentSuffix
+	c, err := Open(Options{Dir: dir, Fsync: true, Now: clock, Adopter: true, InheritedAdopterSegments: append(inherited, gone)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteSeal(keys["own-sealed"], SealSettled); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+	if _, err := os.Stat(filepath.Join(dir, gone)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the adoption wrote into the inherited name %s: %v", gone, err)
+	}
+}
+
+// The adopter headroom counts inherited adopter segments like the
+// instance's bytes: a journal a peer sweep filled past the cap still drains.
+func TestAdopterHeadroomCountsInheritedAdopterSegments(t *testing.T) {
+	dir := t.TempDir()
+	rec := Record{AccountID: "a", RequestID: "r", Effect: EffectSettle, TotalTokens: 3}
+	j, err := Open(Options{Dir: dir, Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.WriteEffect(rec); err != nil {
+		t.Fatal(err)
+	}
+	_ = j.Close()
+	const limit = 4096
+	sweep, err := Open(Options{Dir: dir, Fsync: false, Adopter: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ { // about 3 x limit of seals
+		if err := sweep.WriteSeal(rec.Key(), SealSettled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = sweep.Close()
+	var total int64
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && !e.IsDir() {
+			total += info.Size()
+		}
+	}
+	if total <= 2*limit {
+		t.Fatalf("setup: %d bytes, want more than twice the cap", total)
+	}
+	a, err := Open(Options{Dir: dir, Fsync: false, Adopter: true, MaxTotalBytes: limit, InheritedAdopterSegments: adopterSegmentNames(t, dir)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if a.adopterLimit != total+limit {
+		t.Fatalf("adopter limit %d, want %d (all inherited bytes + one cap)", a.adopterLimit, total+limit)
+	}
+	if err := a.WriteSeal(rec.Key(), SealSettled); err != nil {
+		t.Fatalf("adopter seal on a journal a peer sweep filled: %v", err)
 	}
 }
